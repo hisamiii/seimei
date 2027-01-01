@@ -19,11 +19,12 @@ use crate::app::{SeimeiApp, local_image_api_path, local_image_thumb_api_path};
 use crate::assets::{Icon, icon};
 use crate::components::markdown::{render_markdown, render_selectable_styled, render_selectable_text};
 use crate::components::widgets::{
-    apply_stateful_group_radii, count_badge, filled_pill, icon_btn, text_btn, tonal_pill,
+    StyledExt, apply_stateful_group_radii, composer_dock_shell, composer_field_shell, composer_send_button,
+    composer_stop_button, count_badge, filled_pill, icon_btn, text_btn, tonal_pill,
 };
 use crate::motion::{
     effects_fast, effects_slow, fade_in_fast_animation, flash_intensity, flash_ring_animation, is_reduced_motion,
-    pulse_opacity, pulse_repeat_animation, rise_enter_animation, spatial_fast, spring_standard_eval, stop_in_animation,
+    pulse_opacity, pulse_repeat_animation, rise_enter_animation, spatial_fast, spring_standard_eval,
 };
 use crate::shapes::{animated_chevron, morph_loader, pulsing_dots, shaped_badge};
 use crate::state::{ChatLane, MessageContextMenu, OffscreenPing, PendingMessage, QuoteReply};
@@ -257,8 +258,7 @@ pub fn render_chat_or_trajectory_with_window(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .px(px(16.0))
         .pt(px(12.0))
         .pb(px(48.0));
@@ -272,8 +272,7 @@ pub fn render_chat_or_trajectory_with_window(
                 .w_full()
                 .min_h(px(360.0))
                 .flex_1()
-                .flex()
-                .flex_col()
+                .col(0.0)
                 .items_center()
                 .justify_center()
                 .gap(px(12.0))
@@ -290,9 +289,7 @@ pub fn render_chat_or_trajectory_with_window(
             .min_w_0()
             .flex_shrink_0()
             .mx_auto()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
+            .col(14.0)
             .opacity(if offline { 0.45 } else { 1.0 });
         if !reduced_motion {
             thread = thread.transitions(|tr| tr.opacity(effects_slow()));
@@ -352,15 +349,7 @@ pub fn render_chat_or_trajectory_with_window(
         if visible_indices.is_empty() && !has_live_in_lane && pending_visible.is_empty() {
             if is_traj {
                 thread = thread.child(
-                    div()
-                        .w_full()
-                        .min_h(px(300.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.0))
-                        .text_color(t.text_3)
-                        .child("Nothing yet"),
+                    div().w_full().min_h(px(300.0)).flex_center().text_tone(14.0, t.text_3).child("Nothing yet"),
                 );
             } else {
                 thread = thread.child(render_hello(app));
@@ -525,22 +514,17 @@ pub fn render_chat_or_trajectory_with_window(
         let show_working = app.state.online && app.state.session.busy && !has_live_in_lane && open_approvals == 0;
         if show_working {
             thread = thread.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(morph_loader(40.0, t.primary_container, t.primary, app.freeze_motion))
-                    .child(
-                        div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(t.text_2).child(
-                            app.state
-                                .session
-                                .turn_doing
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| format!("{s}\u{2026}"))
-                                .unwrap_or_else(|| "Working\u{2026}".into()),
-                        ),
+                div().row(12.0).child(morph_loader(40.0, t.primary_container, t.primary, app.freeze_motion)).child(
+                    div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(t.text_2).child(
+                        app.state
+                            .session
+                            .turn_doing
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("{s}\u{2026}"))
+                            .unwrap_or_else(|| "Working\u{2026}".into()),
                     ),
+                ),
             );
         }
 
@@ -577,8 +561,7 @@ pub fn render_chat_or_trajectory_with_window(
         .relative()
         .flex_1()
         .min_h_0()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .on_drop::<ExternalPaths>(cx.listener(|app, paths: &ExternalPaths, _, cx| {
             app.attach_paths(paths.paths().to_vec(), cx);
         }))
@@ -615,9 +598,7 @@ fn render_offscreen_ping(ping: &OffscreenPing, t: &SeimeiTheme, cx: &mut Context
     let mut jump_btn = div()
         .id("offscreen-ping-jump")
         .bg(t.primary_container)
-        .flex()
-        .items_center()
-        .gap(px(6.0))
+        .row(6.0)
         .text_size(px(13.0))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
@@ -641,9 +622,7 @@ fn render_offscreen_ping(ping: &OffscreenPing, t: &SeimeiTheme, cx: &mut Context
         .bg(t.primary_container)
         .text_color(t.on_primary_container)
         .shadow_md()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
+        .row(6.0)
         .child(jump_btn)
         .child(
             icon_btn("offscreen-ping-dismiss", Icon::Close, 14.0, t.on_primary_container)
@@ -682,17 +661,14 @@ fn render_latest_jump_button(
         .occlude()
         .h(px(40.0))
         .px(px(14.0))
-        .rounded(px(20.0))
-        .bg(bg)
+        .surface(20.0, bg)
         .border_1()
         .border_color(t.outline_variant)
         .text_color(fg)
         .text_size(px(13.0))
         .font_weight(FontWeight::MEDIUM)
         .shadow_md()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
+        .row(6.0)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| {
@@ -728,6 +704,61 @@ fn render_latest_jump_button(
     div().absolute().right(px(20.0)).bottom(px(88.0)).child(animated)
 }
 
+pub(crate) fn ctx_menu_surface(left: f32, top: f32, width: f32, t: &SeimeiTheme) -> Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .p(px(6.0))
+        .surface(M3Shape::MD, t.container_high)
+        .border_1()
+        .border_color(t.outline_variant)
+        .shadow_lg()
+        .col(2.0)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(crate) fn ctx_menu_item(
+    id: &'static str,
+    ic: Icon,
+    icon_size: f32,
+    label: &str,
+    danger: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let fg = if danger { t.error } else { t.text };
+    let ic_col = if danger { t.error } else { t.text_2 };
+    let hover = state_layer_hover(fg, t.container_high);
+    div()
+        .id(id)
+        .w_full()
+        .pad_xy(12.0, 8.0)
+        .rounded(px(M3Shape::SM))
+        .row(10.0)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(ic, icon_size, ic_col))
+        .child(crate::theme::M3Type::BODY_MD.apply(div().text_color(fg)).child(label.to_string()))
+}
+
+pub(crate) fn ctx_menu_scrim(
+    id: &'static str,
+    menu_el: Div,
+    on_dismiss: impl Fn(&mut SeimeiApp, &mut Context<SeimeiApp>) + Clone + 'static,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let d1 = on_dismiss.clone();
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| d1(app, cx)))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |app, _, _, cx| on_dismiss(app, cx)))
+        .child(menu_el)
+}
+
 pub(crate) fn render_message_context_menu(
     menu: &MessageContextMenu,
     is_traj: bool,
@@ -751,117 +782,50 @@ pub(crate) fn render_message_context_menu(
         viewport.width.into(),
         viewport.height.into(),
     );
-    let hover = state_layer_hover(t.text, t.container_high);
-
-    let mut items = div()
-        .w(px(196.0))
-        .p(px(6.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.container_high)
-        .border_1()
-        .border_color(t.outline_variant)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let mut items = ctx_menu_surface(left, top, menu_w, t);
 
     if menu.can_reply {
-        items = items.child(
-            div()
-                .id("ctx-msg-reply")
-                .h(px(38.0))
-                .px(px(12.0))
-                .rounded(px(M3Shape::SM))
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(14.0))
-                .text_color(t.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.state.chat_context_menu = None;
-                    app.state.quote =
-                        Some(QuoteReply { event_id: eid, preview: preview.clone(), lane: lane_str.into() });
-                    app.state.lane = ChatLane::Chat;
-                    let focus = app.composer_input.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
-                    cx.notify();
-                }))
-                .child(icon(Icon::Reply, 17.0, t.text_2))
-                .child("Reply"),
-        );
+        items = items.child(ctx_menu_item("ctx-msg-reply", Icon::Reply, 17.0, "Reply", false, t).on_click(
+            cx.listener(move |app, _, window, cx| {
+                app.state.chat_context_menu = None;
+                app.state.quote = Some(QuoteReply { event_id: eid, preview: preview.clone(), lane: lane_str.into() });
+                app.state.lane = ChatLane::Chat;
+                let focus = app.composer_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+            }),
+        ));
     }
 
     if menu.can_quote_side {
-        items = items.child(
-            div()
-                .id("ctx-msg-side")
-                .h(px(38.0))
-                .px(px(12.0))
-                .rounded(px(M3Shape::SM))
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(14.0))
-                .text_color(t.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.state.chat_context_menu = None;
-                    app.open_draft_thread(
-                        Some(QuoteReply { event_id: eid, preview: preview_side.clone(), lane: lane_str.into() }),
-                        cx,
-                    );
-                }))
-                .child(icon(Icon::Thread, 17.0, t.text_2))
-                .child("Ask on the side"),
-        );
+        items = items.child(ctx_menu_item("ctx-msg-side", Icon::Thread, 17.0, "Ask on the side", false, t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                app.state.chat_context_menu = None;
+                app.open_draft_thread(
+                    Some(QuoteReply { event_id: eid, preview: preview_side.clone(), lane: lane_str.into() }),
+                    cx,
+                );
+            }),
+        ));
     }
 
-    items = items.child(
-        div()
-            .id("ctx-msg-copy")
-            .h(px(38.0))
-            .px(px(12.0))
-            .rounded(px(M3Shape::SM))
-            .hover(move |s| s.bg(hover))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .text_size(px(14.0))
-            .text_color(t.text)
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.state.chat_context_menu = None;
-                crate::app::chat_actions::write_clipboard_text(text_copy.clone(), cx);
-                app.show_snack("Copied".into(), None, cx);
-            }))
-            .child(icon(Icon::Copy, 17.0, t.text_2))
-            .child("Copy"),
-    );
+    items = items.child(ctx_menu_item("ctx-msg-copy", Icon::Copy, 17.0, "Copy", false, t).on_click(cx.listener(
+        move |app, _, _, cx| {
+            app.state.chat_context_menu = None;
+            crate::app::chat_actions::write_clipboard_text(text_copy.clone(), cx);
+            app.show_snack("Copied".into(), None, cx);
+        },
+    )));
 
-    div()
-        .id("chat-ctx-scrim")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
-                app.state.chat_context_menu = None;
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|app, _, _, cx| {
-                app.state.chat_context_menu = None;
-                cx.notify();
-            }),
-        )
-        .child(div().absolute().left(px(left)).top(px(top)).child(items))
+    ctx_menu_scrim(
+        "chat-ctx-scrim",
+        items,
+        |app, cx| {
+            app.state.chat_context_menu = None;
+            cx.notify();
+        },
+        cx,
+    )
 }
 
 fn wrap_rise_if_newest(el: Div, event_id: u64, newest_id: u64, reduced_motion: bool) -> AnyElement {
@@ -896,13 +860,10 @@ fn render_hover_reply_btn(
         .top(px(-4.0))
         .right_0()
         .size(px(32.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.surface)
+        .surface(M3Shape::LG, t.surface)
         .border_1()
         .border_color(t.outline)
-        .flex()
-        .items_center()
-        .justify_center()
+        .flex_center()
         .opacity(0.0)
         .group_hover(SharedString::from(group_name), |s| s.opacity(1.0))
         .hover(move |s| s.bg(hover))
@@ -1031,8 +992,7 @@ fn render_timeline_item(
             let display = if *count > 1 { format!("{text} \u{00D7}{count}") } else { text.clone() };
             let mut el = div()
                 .self_center()
-                .px(px(if *handoff { 10.0 } else { 0.0 }))
-                .py(px(if *handoff { 4.0 } else { 0.0 }))
+                .pad_xy(if *handoff { 10.0 } else { 0.0 }, if *handoff { 4.0 } else { 0.0 })
                 .rounded_full()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -1058,11 +1018,8 @@ fn render_sharer(app: &SeimeiApp, ev: &EventRecord, what: &str, cx: &mut Context
         return Some(
             div()
                 .id(ElementId::Name(SharedString::from(format!("sharer-{}", ev.id))))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(12.0))
-                .text_color(t.text_3)
+                .row(4.0)
+                .text_tone(12.0, t.text_3)
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.primary))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1099,11 +1056,9 @@ pub(crate) fn render_image_event(
     let mut card = div()
         .id(ElementId::Name(SharedString::from(format!("img-ev-{}", ev.id))))
         .w(px(disp_w))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container)
+        .surface(M3Shape::LG, t.container)
         .overflow_hidden()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
@@ -1135,9 +1090,7 @@ pub(crate) fn render_image_event(
                 .rounded_b(px(M3Shape::LG))
                 .when(!has_sharer, |el| el.rounded_t(px(M3Shape::LG)))
                 .bg(t.container_high)
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .child(icon(Icon::Files, 24.0, t.text_3)),
         );
     }
@@ -1145,6 +1098,110 @@ pub(crate) fn render_image_event(
         card = card.child(div().px(px(12.0)).py(px(8.0)).text_size(px(13.0)).text_color(t.text_2).child(caption));
     }
     card
+}
+
+pub(crate) fn event_pic_items(ev: &EventRecord) -> (Vec<(String, Option<String>)>, Vec<&Value>) {
+    let mut pic_items: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(arr) = ev.extra.get("images").and_then(Value::as_array) {
+        for fname in arr.iter().filter_map(Value::as_str) {
+            pic_items.push((format!("api/files/{fname}"), Some(format!("api/files/{fname}?w=thumb"))));
+        }
+    }
+    let mut doc_attachments: Vec<&Value> = Vec::new();
+    if let Some(atts) = ev.extra.get("attachments").and_then(Value::as_array) {
+        for a in atts {
+            if a["kind"].as_str() == Some("image")
+                && let Some(p) = a["path"].as_str()
+                && !p.is_empty()
+            {
+                pic_items.push((local_image_api_path(p), Some(local_image_thumb_api_path(p))));
+            } else {
+                doc_attachments.push(a);
+            }
+        }
+    }
+    (pic_items, doc_attachments)
+}
+
+pub(crate) fn render_thumb_grid(
+    app: &SeimeiApp,
+    pic_items: Vec<(String, Option<String>)>,
+    id_prefix: &str,
+    fixed_size: Option<f32>,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let (cell_w, cell_h) = match fixed_size {
+        Some(sz) => (sz, sz),
+        None => match pic_items.len() {
+            1 => (260.0, 220.0),
+            2 => (148.0, 148.0),
+            _ => (108.0, 108.0),
+        },
+    };
+    let mut grid = div().flex().flex_wrap().gap(px(6.0));
+    for (ii, (full_path, thumb_path)) in pic_items.into_iter().enumerate() {
+        let cached = thumb_path.as_deref().and_then(|p| app.media.get(p)).or_else(|| app.media.get(&full_path));
+        let mut thumb = div()
+            .id(ElementId::Name(SharedString::from(format!("{id_prefix}-{ii}"))))
+            .w(px(cell_w))
+            .h(px(cell_h))
+            .surface(M3Shape::MD, t.surface_lowest)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                app.open_lightbox(full_path.clone(), thumb_path.clone(), cx);
+            }));
+        thumb = if let Some(p) = cached {
+            thumb.child(gpui::img(p).size_full().rounded(px(M3Shape::MD)).object_fit(gpui::ObjectFit::Cover))
+        } else {
+            thumb.flex().items_center().justify_center().child(icon(Icon::Files, 20.0, t.text_3))
+        };
+        grid = grid.child(thumb);
+    }
+    grid
+}
+
+fn user_file_chip(id: String, kind: &str, name: String, sub: String, t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .pad_xy(10.0, 6.0)
+        .surface(M3Shape::MD, t.on_primary_container.with_alpha(0.12))
+        .row(8.0)
+        .child(icon(file_kind_icon(kind), 16.0, t.on_primary_container))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .col(0.0)
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .child(div().text_size(px(11.0)).opacity(0.75).child(sub)),
+        )
+}
+
+pub(crate) fn file_chip_body(name: String, sub: String, t: &SeimeiTheme) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .col(0.0)
+        .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(t.text).truncate().child(name))
+        .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub))
+}
+
+pub(crate) fn file_names_row(names: &[String], t: &SeimeiTheme) -> Div {
+    let mut frow = div().flex().flex_wrap().gap(px(4.0));
+    for f in names {
+        frow = frow.child(
+            div()
+                .pad_xy(8.0, 2.0)
+                .rounded_full()
+                .bg(t.on_primary_container.with_alpha(0.14))
+                .text_size(px(12.0))
+                .child(f.clone()),
+        );
+    }
+    frow
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,15 +1222,11 @@ fn render_quote_anchor(
     div()
         .id(ElementId::Name(SharedString::from(id)))
         .max_w_full()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(M3Shape::SM))
-        .bg(bg)
+        .pad_xy(8.0, 3.0)
+        .surface(M3Shape::SM, bg)
         .text_color(fg)
         .text_size(px(12.0))
-        .flex()
-        .items_center()
-        .gap(px(5.0))
+        .row(5.0)
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
@@ -1206,11 +1259,8 @@ fn render_user_bubble(
             div()
                 .id(ElementId::Name(SharedString::from(format!("u-thr-{}", ev.id))))
                 .self_end()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .text_color(t.text_3)
+                .row(5.0)
+                .text_tone(12.0, t.text_3)
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.primary))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1232,23 +1282,8 @@ fn render_user_bubble(
     let reduced = is_reduced_motion();
     let primary = t.primary;
     let ctx_text = text.to_string();
-    let mut bubble = div()
+    let mut bubble = user_bubble_shell(0.80, 16.0, 23.0, t)
         .id(ElementId::Name(SharedString::from(format!("u-msg-{}", ev.id))))
-        .self_end()
-        .max_w(gpui::relative(0.80))
-        .px(px(16.0))
-        .py(px(11.0))
-        .rounded_tl(px(M3Shape::LG_INC))
-        .rounded_tr(px(M3Shape::LG_INC))
-        .rounded_bl(px(M3Shape::LG_INC))
-        .rounded_br(px(M3Shape::XS))
-        .bg(t.primary_container)
-        .text_color(t.on_primary_container)
-        .text_size(px(16.0))
-        .line_height(px(23.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Right,
@@ -1287,8 +1322,7 @@ fn render_user_bubble(
         bubble = bubble.child(
             div()
                 .self_end()
-                .px(px(8.0))
-                .py(px(1.0))
+                .pad_xy(8.0, 1.0)
                 .rounded_full()
                 .bg(t.on_primary_container.with_alpha(0.14))
                 .text_size(px(11.0))
@@ -1337,56 +1371,9 @@ fn render_user_bubble(
     }
 
     // Images grid (`n1`/`n2`/`n3` matching web/chat.js:1615-1622).
-    let mut pic_items: Vec<(String, Option<String>)> = Vec::new();
-    if let Some(arr) = ev.extra.get("images").and_then(Value::as_array) {
-        for fname in arr.iter().filter_map(Value::as_str) {
-            pic_items.push((format!("api/files/{fname}"), Some(format!("api/files/{fname}?w=thumb"))));
-        }
-    }
-    let mut doc_attachments: Vec<&Value> = Vec::new();
-    if let Some(atts) = ev.extra.get("attachments").and_then(Value::as_array) {
-        for a in atts {
-            if a["kind"].as_str() == Some("image")
-                && let Some(p) = a["path"].as_str()
-                && !p.is_empty()
-            {
-                pic_items.push((local_image_api_path(p), Some(local_image_thumb_api_path(p))));
-            } else {
-                doc_attachments.push(a);
-            }
-        }
-    }
+    let (pic_items, doc_attachments) = event_pic_items(ev);
     if !pic_items.is_empty() {
-        let n = pic_items.len();
-        let (cell_w, cell_h) = match n {
-            1 => (260.0, 220.0),
-            2 => (148.0, 148.0),
-            _ => (108.0, 108.0),
-        };
-        let mut grid = div().flex().flex_wrap().gap(px(6.0));
-        for (ii, (full_path, thumb_path)) in pic_items.into_iter().enumerate() {
-            let cached = thumb_path.as_deref().and_then(|p| app.media.get(p)).or_else(|| app.media.get(&full_path));
-            let mut thumb = div()
-                .id(ElementId::Name(SharedString::from(format!("chat-uimg-{}-{ii}", ev.id))))
-                .w(px(cell_w))
-                .h(px(cell_h))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.open_lightbox(full_path.clone(), thumb_path.clone(), cx);
-                }));
-            if let Some(p) = cached {
-                thumb =
-                    thumb.child(gpui::img(p).size_full().rounded(px(M3Shape::MD)).object_fit(gpui::ObjectFit::Cover));
-            } else {
-                thumb = thumb.flex().items_center().justify_center().child(icon(Icon::Files, 20.0, t.text_3));
-            }
-            grid = grid.child(thumb);
-        }
-        bubble = bubble.child(grid);
+        bubble = bubble.child(render_thumb_grid(app, pic_items, &format!("chat-uimg-{}", ev.id), None, t, cx));
     }
 
     // Uploaded files & non-image host attachments chips.
@@ -1405,31 +1392,7 @@ fn render_user_bubble(
                 } else {
                     format!("{} {}", format_bytes(fsize), file_kind_label(fkind))
                 };
-                let mut chip = div()
-                    .id(ElementId::Name(SharedString::from(format!("uf-{}-{fi}", ev.id))))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.on_primary_container.with_alpha(0.12))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(file_kind_icon(fkind), 16.0, t.on_primary_container))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(fname.clone()),
-                            )
-                            .child(div().text_size(px(11.0)).opacity(0.75).child(sub)),
-                    );
+                let mut chip = user_file_chip(format!("uf-{}-{fi}", ev.id), fkind, fname.clone(), sub, t);
                 if !expired && !fid.is_empty() {
                     let api_path = format!("api/uploads/{fid}?download=1");
                     chip = chip.cursor_pointer().child(icon(Icon::Download, 15.0, t.on_primary_container)).on_click(
@@ -1456,25 +1419,7 @@ fn render_user_bubble(
             } else {
                 format!("{} (Missing)", file_kind_label(kind))
             };
-            let mut chip = div()
-                .id(ElementId::Name(SharedString::from(format!("ua-{}-{ai}", ev.id))))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.on_primary_container.with_alpha(0.12))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(icon(file_kind_icon(kind), 16.0, t.on_primary_container))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).truncate().child(name))
-                        .child(div().text_size(px(11.0)).opacity(0.75).child(sub)),
-                );
+            let mut chip = user_file_chip(format!("ua-{}-{ai}", ev.id), kind, name, sub, t);
             if !path.is_empty() && !denied {
                 let p_open = path.clone();
                 chip = chip.cursor_pointer().on_click(cx.listener(move |app, _, _, cx| {
@@ -1510,13 +1455,8 @@ fn render_user_bubble(
     }
 
     if show_time && ev.t > 0.0 {
-        bubble = bubble.child(
-            div()
-                .self_end()
-                .text_size(px(12.0))
-                .text_color(t.on_primary_container.with_alpha(0.7))
-                .child(clock_local(ev.t)),
-        );
+        bubble = bubble
+            .child(div().self_end().text_tone(12.0, t.on_primary_container.with_alpha(0.7)).child(clock_local(ev.t)));
     }
 
     if flashed {
@@ -1536,22 +1476,7 @@ fn render_user_bubble(
 fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let is_failed = pm.failed.is_some();
-    let mut bubble = div()
-        .self_end()
-        .max_w(gpui::relative(0.80))
-        .px(px(16.0))
-        .py(px(11.0))
-        .rounded_tl(px(M3Shape::LG_INC))
-        .rounded_tr(px(M3Shape::LG_INC))
-        .rounded_bl(px(M3Shape::LG_INC))
-        .rounded_br(px(M3Shape::XS))
-        .bg(t.primary_container)
-        .text_color(t.on_primary_container)
-        .text_size(px(16.0))
-        .line_height(px(23.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0));
+    let mut bubble = user_bubble_shell(0.80, 16.0, 23.0, t);
 
     if is_failed {
         bubble = bubble.border_2().border_color(t.error);
@@ -1560,19 +1485,7 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
     }
 
     if !pm.files.is_empty() {
-        let mut frow = div().flex().flex_wrap().gap(px(4.0));
-        for f in &pm.files {
-            frow = frow.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(t.on_primary_container.with_alpha(0.14))
-                    .text_size(px(12.0))
-                    .child(f.clone()),
-            );
-        }
-        bubble = bubble.child(frow);
+        bubble = bubble.child(file_names_row(&pm.files, t));
     }
 
     if !pm.text.is_empty() {
@@ -1590,53 +1503,37 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
         bubble = bubble.child(
             div()
                 .mt(px(4.0))
-                .flex()
-                .items_center()
+                .row(0.0)
                 .flex_wrap()
                 .gap(px(8.0))
                 .text_size(px(12.5))
                 .child(div().text_color(t.error).font_weight(FontWeight::MEDIUM).child("Failed to send."))
-                .child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("pm-retry-{}", pm.cid))))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(t.surface)
-                        .text_color(t.primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, _, cx| app.retry_pending_message(cid_retry.clone(), cx)))
-                        .child("Retry"),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("pm-edit-{}", pm.cid))))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(t.surface)
-                        .text_color(t.text)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.edit_pending_message(cid_edit.clone(), window, cx);
-                        }))
-                        .child("Edit"),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("pm-del-{}", pm.cid))))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(t.surface)
-                        .text_color(t.error)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, _, cx| app.delete_pending_message(cid_del.clone(), cx)))
-                        .child("Delete"),
-                ),
+                .child(bubble_action_btn(
+                    format!("pm-retry-{}", pm.cid),
+                    "Retry",
+                    t.primary,
+                    FontWeight::SEMIBOLD,
+                    t,
+                    cx.listener(move |app, _, _, cx| app.retry_pending_message(cid_retry.clone(), cx)),
+                ))
+                .child(bubble_action_btn(
+                    format!("pm-edit-{}", pm.cid),
+                    "Edit",
+                    t.text,
+                    FontWeight::MEDIUM,
+                    t,
+                    cx.listener(move |app, _, window, cx| {
+                        app.edit_pending_message(cid_edit.clone(), window, cx);
+                    }),
+                ))
+                .child(bubble_action_btn(
+                    format!("pm-del-{}", pm.cid),
+                    "Delete",
+                    t.error,
+                    FontWeight::MEDIUM,
+                    t,
+                    cx.listener(move |app, _, _, cx| app.delete_pending_message(cid_del.clone(), cx)),
+                )),
         );
     }
 
@@ -1685,9 +1582,7 @@ fn render_assistant_message(
         .relative()
         .w_full()
         .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .col(6.0)
         .when(flashed, |el| el.px(px(8.0)).py(px(6.0)).rounded(px(M3Shape::MD)).border_2())
         .on_mouse_down(
             MouseButton::Right,
@@ -1721,16 +1616,8 @@ fn render_assistant_message(
     }
 
     if voiced {
-        box_el = box_el.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .text_color(t.text_3)
-                .child(icon(Icon::Voice, 13.0, t.text_3))
-                .child("Voice"),
-        );
+        box_el = box_el
+            .child(div().row(4.0).text_tone(11.5, t.text_3).child(icon(Icon::Voice, 13.0, t.text_3)).child("Voice"));
     }
 
     box_el = box_el.child(render_markdown(text, false, &format!("ev-{root_id}"), t, &app.media, cx));
@@ -1824,14 +1711,11 @@ fn render_turn_trace(
         .id(ElementId::Name(SharedString::from(format!("trace-{event_id}"))))
         .h(px(28.0))
         .px(px(10.0))
-        .rounded(px(14.0))
-        .bg(pill_bg)
+        .surface(14.0, pill_bg)
         .text_color(pill_fg)
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
-        .flex()
-        .items_center()
-        .gap(px(6.0))
+        .row(6.0)
         .cursor_pointer()
         .hover(move |s| s.bg(pill_hover))
         .active(move |s| {
@@ -1870,18 +1754,13 @@ fn render_turn_trace(
                 }
                 TraceEntry::Interim { text, .. } => {
                     body = body.child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(M3Shape::SM))
-                            .bg(t.container)
-                            .text_size(px(12.5))
-                            .text_color(t.text_2)
-                            .child(render_selectable_text(
+                        div().pad_xy(8.0, 4.0).surface(M3Shape::SM, t.container).text_tone(12.5, t.text_2).child(
+                            render_selectable_text(
                                 text.clone(),
                                 format!("tr-interim-{event_id}-{idx}"),
                                 t.primary.with_alpha(0.30),
-                            )),
+                            ),
+                        ),
                     );
                 }
             }
@@ -1932,14 +1811,10 @@ fn render_call_row(app: &SeimeiApp, key: &str, row: &ToolCallRow, t: &SeimeiThem
     let mut header = div()
         .id(ElementId::Name(SharedString::from(format!("call-{key}"))))
         .w_full()
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .bg(t.surface_lowest)
+        .pad_xy(8.0, 5.0)
+        .surface(8.0, t.surface_lowest)
         .hover(|s| s.bg(t.container))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .row(8.0)
         .text_size(px(12.5))
         .child(name_el)
         .child(div().flex_1().min_w_0().truncate().text_color(t.text_2).child(row.summary.clone()));
@@ -1961,15 +1836,12 @@ fn render_call_row(app: &SeimeiApp, key: &str, row: &ToolCallRow, t: &SeimeiThem
     if expanded && has_detail {
         let mut det = div()
             .w_full()
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(10.0))
-            .bg(t.container)
+            .pad_xy(10.0, 8.0)
+            .surface(10.0, t.container)
             .font(mono_font())
             .text_size(px(11.5))
             .line_height(px(17.0))
-            .flex()
-            .flex_col()
+            .col(0.0)
             .gap(px(6.0));
         if let Some(cmd) = &row.command {
             det = det.child(div().text_color(t.text).child(render_selectable_text(
@@ -2033,15 +1905,11 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
     let mut chip = div()
         .id(ElementId::Name(SharedString::from(format!("act-{gid}"))))
         .min_h(px(36.0))
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(M3Shape::FULL))
-        .bg(chip_bg)
+        .pad_xy(12.0, 6.0)
+        .surface(M3Shape::FULL, chip_bg)
         .text_color(chip_fg)
         .text_size(px(14.0))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .row(8.0)
         .cursor_pointer()
         .hover(move |s| s.bg(chip_hover))
         .active(move |s| {
@@ -2071,15 +1939,11 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
     if running && let Some(live) = group.live_call() {
         let mut livebox = div()
             .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(M3Shape::MD))
-            .bg(t.surface_lowest)
+            .pad_xy(12.0, 8.0)
+            .surface(M3Shape::MD, t.surface_lowest)
             .font(mono_font())
-            .text_size(px(12.0))
-            .text_color(t.text_2)
-            .flex()
-            .items_center()
+            .text_tone(12.0, t.text_2)
+            .row(0.0)
             .justify_between()
             .gap(px(8.0));
         let cmd_text = if let Some(cmd) = &live.command { format!("$ {cmd}") } else { live.summary.clone() };
@@ -2101,17 +1965,13 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
                 }
                 ActivityEntry::Thought(txt) => {
                     drawer = drawer.child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
-                            .text_color(t.text_3)
-                            .child(render_selectable_text(
+                        div().pad_xy(8.0, 4.0).text_size(px(12.5)).line_height(px(18.0)).text_color(t.text_3).child(
+                            render_selectable_text(
                                 txt.clone(),
                                 format!("ag-thought-{gid}-{idx}"),
                                 t.primary.with_alpha(0.30),
-                            )),
+                            ),
+                        ),
                     );
                 }
             }
@@ -2212,15 +2072,12 @@ fn render_diff_body(detail: &str, expanded: bool, key: &str, t: &SeimeiTheme) ->
 
     let mut box_el = div()
         .w_full()
-        .px(px(14.0))
-        .py(px(12.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.surface_lowest)
+        .pad_xy(14.0, 12.0)
+        .surface(M3Shape::LG, t.surface_lowest)
         .font(mono_font())
         .text_size(px(12.5))
         .line_height(px(19.0))
-        .flex()
-        .flex_col()
+        .col(0.0)
         .gap(px(4.0));
 
     if !path.is_empty() {
@@ -2274,6 +2131,206 @@ fn render_diff_body(detail: &str, expanded: bool, key: &str, t: &SeimeiTheme) ->
     (box_el, is_long)
 }
 
+fn card_expiry_label(expires: f64, tabular: bool, t: &SeimeiTheme) -> Div {
+    if expires <= 0.0 {
+        return div().flex_1();
+    }
+    let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
+    let exp_col = match exp_tone {
+        "urgent" => t.error,
+        "soon" => t.warn,
+        _ => t.text_3,
+    };
+    let mut el = div().flex_1().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(exp_col);
+    if tabular {
+        el = el.font(tabular_font());
+    }
+    el.child(exp_txt)
+}
+
+fn card_header(
+    badge_icon: Icon,
+    badge_bg: gpui::Hsla,
+    badge_fg: gpui::Hsla,
+    title: String,
+    head_fg: gpui::Hsla,
+    sub: Option<(String, gpui::Hsla)>,
+) -> Div {
+    div().row(12.0).child(crate::views::icon_tile(badge_icon, 20.0, 40.0, badge_bg, badge_fg, 12.0)).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .col(0.0)
+            .child(
+                div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+                    div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(head_fg).child(title),
+                ),
+            )
+            .when_some(sub.filter(|(s, _)| !s.is_empty()), |el, (txt, col)| {
+                el.child(div().text_size(px(12.0)).text_color(col).child(txt))
+            }),
+    )
+}
+
+fn card_action(
+    el: gpui::Stateful<Div>,
+    disabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    if disabled { el.opacity(0.38) } else { el.on_click(on_click) }
+}
+
+fn settled_status_row(label: String, st: &str, t: &SeimeiTheme) -> Div {
+    let color = match st {
+        "approved" | "allow" => t.ok,
+        "denied" | "expired" => t.error,
+        _ => t.text_3,
+    };
+    div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(label)
+}
+
+fn approval_badge_colors(status: Option<&str>, is_question: bool, t: &SeimeiTheme) -> (gpui::Hsla, gpui::Hsla) {
+    match status {
+        Some("approved") | Some("allow") => (t.ok_container, t.ok),
+        Some("denied") | Some("expired") => (t.error_container, t.error),
+        Some(_) => (t.container_high, t.text_2),
+        None if is_question => (t.warn, t.on_warn),
+        None => (t.primary_container, t.on_primary_container),
+    }
+}
+
+pub(crate) fn question_badge(name: &str, glyph_size: f32, t: &SeimeiTheme, freeze_motion: bool) -> impl IntoElement {
+    shaped_badge(
+        shape_of(name),
+        40.0,
+        t.warn,
+        t.on_warn,
+        Some((Icon::Question, glyph_size)),
+        false,
+        phase_ms(name),
+        freeze_motion,
+    )
+}
+
+pub(crate) fn user_bubble_shell(max_w_rel: f32, text_size: f32, line_height: f32, t: &SeimeiTheme) -> Div {
+    div()
+        .self_end()
+        .max_w(gpui::relative(max_w_rel))
+        .pad_xy(16.0, 11.0)
+        .rounded_tl(px(M3Shape::LG_INC))
+        .rounded_tr(px(M3Shape::LG_INC))
+        .rounded_bl(px(M3Shape::LG_INC))
+        .rounded_br(px(M3Shape::XS))
+        .bg(t.primary_container)
+        .text_color(t.on_primary_container)
+        .text_size(px(text_size))
+        .line_height(px(line_height))
+        .col(6.0)
+}
+
+pub(crate) fn slash_command_row(
+    id: String,
+    cmd: &seimei_client::models::SlashCommand,
+    active: bool,
+    compact: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let summary_size = if compact { 12.5 } else { 13.0 };
+    let mut row = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .w_full()
+        .pad_xy(12.0, 8.0)
+        .rounded(px(if compact { M3Shape::MD } else { 10.0 }))
+        .when(active, |el| el.bg(t.container_highest))
+        .hover(|s| s.bg(t.container_highest))
+        .cursor_pointer()
+        .row(0.0)
+        .gap(px(if compact { 10.0 } else { 12.0 }));
+    if !compact {
+        row = row.min_h(px(36.0));
+    }
+    if compact {
+        row.child(
+            div()
+                .font(mono_font())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.primary)
+                .child(format!("/{}", cmd.name)),
+        )
+        .when(!cmd.args.is_empty(), |el| {
+            el.child(div().font(mono_font()).text_size(px(12.0)).text_color(t.text_3).child(cmd.args.clone()))
+        })
+        .child(div().flex_1().text_size(px(summary_size)).text_color(t.text_2).truncate().child(cmd.summary.clone()))
+    } else {
+        row.child(
+            div()
+                .min_w(px(140.0))
+                .flex()
+                .items_baseline()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.primary)
+                        .child(format!("/{}", cmd.name)),
+                )
+                .when(!cmd.args.is_empty(), |el| {
+                    el.child(div().font(mono_font()).text_size(px(12.0)).text_color(t.text_3).child(cmd.args.clone()))
+                }),
+        )
+        .child(div().flex_1().text_size(px(summary_size)).text_color(t.text_2).truncate().child(cmd.summary.clone()))
+    }
+}
+
+fn bubble_action_btn(
+    id: String,
+    label: &'static str,
+    color: gpui::Hsla,
+    weight: FontWeight,
+    t: &SeimeiTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .pad_xy(8.0, 2.0)
+        .rounded_full()
+        .bg(t.surface)
+        .text_color(color)
+        .font_weight(weight)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn expand_more_btn(
+    id: String,
+    eid: u64,
+    expanded: bool,
+    color: gpui::Hsla,
+    focusable: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .self_start()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .cursor_pointer()
+        .when(focusable, |el| el.tab_index(0).focus_visible(|s| crate::components::widgets::focus_ring_style(s, t)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if !app.state.expanded_cards.remove(&eid) {
+                app.state.expanded_cards.insert(eid);
+            }
+            cx.notify();
+        }))
+        .child(if expanded { "Show less" } else { "Show more" })
+}
+
 fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let aid = ev.str_field("aid").unwrap_or("").to_string();
@@ -2318,61 +2375,22 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         None
     };
 
-    let (badge_bg, badge_fg) = match status {
-        Some("approved") | Some("allow") => (t.ok_container, t.ok),
-        Some("denied") | Some("expired") => (t.error_container, t.error),
-        Some(_) => (t.container_high, t.text_2),
-        None => (t.primary_container, t.on_primary_container),
-    };
+    let (badge_bg, badge_fg) = approval_badge_colors(status, false, t);
 
     let mut card =
         div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(t.container).flex().flex_col().gap(px(10.0)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(40.0))
-                        .rounded(px(12.0))
-                        .bg(badge_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(Icon::Key, 20.0, badge_fg)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .child(format!("{actor} requested a secret")),
-                        )
-                        .when(!sec_name.is_empty(), |el| {
-                            el.child(
-                                div().text_size(px(12.0)).text_color(t.text_3).child(format!("saved as {sec_name}")),
-                            )
-                        }),
-                ),
+            card_header(
+                Icon::Key,
+                badge_bg,
+                badge_fg,
+                format!("{actor} requested a secret"),
+                t.text,
+                (!sec_name.is_empty()).then(|| (format!("saved as {sec_name}"), t.text_3)),
+            ),
         );
 
     if !sec_label.is_empty() || !sec_reason.is_empty() {
-        let mut body = div()
-            .w_full()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(M3Shape::LG))
-            .bg(t.surface_lowest)
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
+        let mut body = div().w_full().pad_xy(14.0, 10.0).surface(M3Shape::LG, t.surface_lowest).col(0.0).gap(px(4.0));
         if !sec_label.is_empty() {
             body = body
                 .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(sec_label));
@@ -2396,22 +2414,15 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
             "denied" => "Refused".into(),
             other => other.to_string(),
         };
-        let color = match st {
-            "approved" | "allow" => t.ok,
-            "denied" | "expired" => t.error,
-            _ => t.text_3,
-        };
-        return card.child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(label));
+        return card.child(settled_status_row(label, st, t));
     }
 
     if !aid.is_empty() {
         if sec_replaces && !sec_name.is_empty() {
             card = card.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(M3Shape::SM))
-                    .bg(t.warn_container)
+                    .pad_xy(10.0, 6.0)
+                    .surface(M3Shape::SM, t.warn_container)
                     .text_color(t.on_warn_container)
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -2427,14 +2438,11 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
                 div()
                     .w_full()
                     .min_h(px(48.0))
-                    .px(px(12.0))
-                    .py(px(12.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
+                    .pad_xy(12.0, 12.0)
+                    .surface(M3Shape::MD, t.surface_lowest)
                     .border_1()
                     .border_color(t.outline_variant)
-                    .text_size(px(13.0))
-                    .text_color(t.text_3)
+                    .text_tone(13.0, t.text_3)
                     .child("Loading secure input..."),
             );
             return card;
@@ -2443,81 +2451,47 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         let revealed = app.state.secret_revealed.contains(&aid);
         let aid_eye = aid.clone();
 
-        if sec_multiline {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_h(px(92.0))
-                    .p(px(12.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
-                    .border_1()
-                    .border_color(t.outline_variant)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(input_entity.clone())
-                    .child(
-                        div().flex().justify_end().child(
-                            icon_btn(
-                                ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
-                                if revealed { Icon::EyeOff } else { Icon::Eye },
-                                18.0,
-                                t.text_3,
-                            )
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                let next_rev = !app.state.secret_revealed.remove(&aid_eye);
-                                if next_rev {
-                                    app.state.secret_revealed.insert(aid_eye.clone());
-                                }
-                                if let Some(inp) = app.secret_inputs.get(&aid_eye) {
-                                    inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
-                                }
-                                cx.notify();
-                            })),
-                        ),
-                    ),
-            );
+        let eye_btn = icon_btn(
+            ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
+            if revealed { Icon::EyeOff } else { Icon::Eye },
+            18.0,
+            t.text_3,
+        )
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let next_rev = !app.state.secret_revealed.remove(&aid_eye);
+            if next_rev {
+                app.state.secret_revealed.insert(aid_eye.clone());
+            }
+            if let Some(inp) = app.secret_inputs.get(&aid_eye) {
+                inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
+            }
+            cx.notify();
+        }));
+        let input_box = div()
+            .w_full()
+            .surface(M3Shape::MD, t.surface_lowest)
+            .border_1()
+            .border_color(t.outline_variant)
+            .flex()
+            .gap(px(8.0));
+        card = card.child(if sec_multiline {
+            input_box
+                .min_h(px(92.0))
+                .p(px(12.0))
+                .flex_col()
+                .child(input_entity.clone())
+                .child(div().flex().justify_end().child(eye_btn))
         } else {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_h(px(48.0))
-                    .px(px(12.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
-                    .border_1()
-                    .border_color(t.outline_variant)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(input_entity.clone()))
-                    .child(
-                        icon_btn(
-                            ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
-                            if revealed { Icon::EyeOff } else { Icon::Eye },
-                            18.0,
-                            t.text_3,
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let next_rev = !app.state.secret_revealed.remove(&aid_eye);
-                            if next_rev {
-                                app.state.secret_revealed.insert(aid_eye.clone());
-                            }
-                            if let Some(inp) = app.secret_inputs.get(&aid_eye) {
-                                inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-        }
+            input_box
+                .min_h(px(48.0))
+                .px(px(12.0))
+                .items_center()
+                .child(div().flex_1().min_w_0().child(input_entity.clone()))
+                .child(eye_btn)
+        });
 
         card = card.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(t.text_3)
-                .child("Stored in a private file on the server and never posted to chat."),
+            div().text_tone(12.0, t.text_3).child("Stored in a private file on the server and never posted to chat."),
         );
 
         if let Some(err) = inline_err {
@@ -2529,43 +2503,26 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         let aid_deny = aid.clone();
         let aid_give = aid.clone();
         let give_disabled = val_empty || inflight;
-        let mut foot = div().flex().items_center().gap(px(2.0)).mt(px(4.0));
-        if expires > 0.0 {
-            let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
-            let exp_col = match exp_tone {
-                "urgent" => t.error,
-                "soon" => t.warn,
-                _ => t.text_3,
-            };
-            foot = foot.child(
-                div().flex_1().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(exp_col).child(exp_txt),
-            );
-        } else {
-            foot = foot.child(div().flex_1());
-        }
+        let foot = div().flex().items_center().gap(px(2.0)).mt(px(4.0)).child(card_expiry_label(expires, false, t));
 
-        let mut refuse_btn =
+        let refuse_btn = card_action(
             tonal_pill(ElementId::Name(SharedString::from(format!("{prefix}-sec-deny-{}", ev.id))), "Refuse", t)
-                .h(px(52.0));
-        if inflight {
-            refuse_btn = refuse_btn.opacity(0.38);
-        } else {
-            refuse_btn = refuse_btn.on_click(cx.listener(move |app, _, _, cx| {
+                .h(px(52.0)),
+            inflight,
+            cx.listener(move |app, _, _, cx| {
                 app.decide_approval(aid_deny.clone(), "deny", None, None, cx);
-            }));
-        }
+            }),
+        );
 
-        let mut give_btn =
+        let give_btn = card_action(
             filled_pill(ElementId::Name(SharedString::from(format!("{prefix}-sec-give-{}", ev.id))), "Give", t)
                 .h(px(52.0))
-                .child(icon(Icon::Check, 20.0, t.on_primary));
-        if give_disabled {
-            give_btn = give_btn.opacity(0.38);
-        } else {
-            give_btn = give_btn.on_click(cx.listener(move |app, _, _, cx| {
+                .child(icon(Icon::Check, 20.0, t.on_primary)),
+            give_disabled,
+            cx.listener(move |app, _, _, cx| {
                 app.submit_secret(aid_give.clone(), cx);
-            }));
-        }
+            }),
+        );
 
         card = card.child(foot.child(refuse_btn).child(give_btn));
     }
@@ -2625,13 +2582,7 @@ pub(crate) fn render_approval_card_with_prefix(
         app.ensure_expiry_ticker(cx);
     }
 
-    let (badge_bg, badge_fg) = match status {
-        Some("approved") | Some("allow") => (t.ok_container, t.ok),
-        Some("denied") | Some("expired") => (t.error_container, t.error),
-        Some(_) => (t.container_high, t.text_2),
-        None if is_question => (t.warn, t.on_warn),
-        None => (t.primary_container, t.on_primary_container),
-    };
+    let (badge_bg, badge_fg) = approval_badge_colors(status, is_question, t);
     let badge_icon = if is_plan {
         Icon::List
     } else if is_question {
@@ -2647,40 +2598,14 @@ pub(crate) fn render_approval_card_with_prefix(
     if !(settled && is_question) {
         let head_fg = if !settled && is_question { t.on_warn_container } else { t.text };
         let sub_fg = if !settled && is_question { t.on_warn_container.with_alpha(0.75) } else { t.text_3 };
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(40.0))
-                        .rounded(px(12.0))
-                        .bg(badge_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(badge_icon, 20.0, badge_fg)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(head_fg)
-                                    .child(title),
-                            ),
-                        )
-                        .when(!sub.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(sub_fg).child(sub))),
-                ),
-        );
+        card = card.child(card_header(
+            badge_icon,
+            badge_bg,
+            badge_fg,
+            title,
+            head_fg,
+            (!sub.is_empty()).then_some((sub, sub_fg)),
+        ));
     }
 
     if !detail.is_empty() {
@@ -2699,13 +2624,14 @@ pub(crate) fn render_approval_card_with_prefix(
                 detail.to_string()
             };
             card = card.child(
-                div()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .rounded(px(M3Shape::LG))
-                    .bg(t.surface_lowest)
-                    .child(render_markdown(&shown, false, &format!("{prefix}-plan-{}", ev.id), t, &app.media, cx)),
+                div().w_full().pad_xy(14.0, 12.0).surface(M3Shape::LG, t.surface_lowest).child(render_markdown(
+                    &shown,
+                    false,
+                    &format!("{prefix}-plan-{}", ev.id),
+                    t,
+                    &app.media,
+                    cx,
+                )),
             );
         } else {
             is_long = detail.lines().count() > 8 || detail.len() > 480;
@@ -2717,10 +2643,11 @@ pub(crate) fn render_approval_card_with_prefix(
             card = card.child(
                 div()
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .rounded(px(M3Shape::LG))
-                    .bg(if !settled && is_question { t.surface.with_alpha(0.7) } else { t.surface_lowest })
+                    .pad_xy(14.0, 12.0)
+                    .surface(
+                        M3Shape::LG,
+                        if !settled && is_question { t.surface.with_alpha(0.7) } else { t.surface_lowest },
+                    )
                     .when(!is_question, |el| el.font(mono_font()))
                     .text_size(px(13.5))
                     .line_height(px(20.0))
@@ -2733,22 +2660,15 @@ pub(crate) fn render_approval_card_with_prefix(
             );
         }
         if is_long {
-            card = card.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("{prefix}-card-more-{}", ev.id))))
-                    .self_start()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.state.expanded_cards.remove(&eid_exp) {
-                            app.state.expanded_cards.insert(eid_exp);
-                        }
-                        cx.notify();
-                    }))
-                    .child(if expanded { "Show less" } else { "Show more" }),
-            );
+            card = card.child(expand_more_btn(
+                format!("{prefix}-card-more-{}", ev.id),
+                eid_exp,
+                expanded,
+                t.primary,
+                false,
+                t,
+                cx,
+            ));
         }
     }
 
@@ -2757,12 +2677,7 @@ pub(crate) fn render_approval_card_with_prefix(
         let note = done.and_then(|d| d["note"].as_str()).filter(|s| !s.is_empty());
         let by = done.and_then(|d| d["by"].as_str()).unwrap_or("");
         let label = format_settled_approval(st, is_question, is_plan, expires > 0.0, chosen, note, by, ev);
-        let color = match st {
-            "approved" | "allow" => t.ok,
-            "denied" | "expired" => t.error,
-            _ => t.text_3,
-        };
-        return card.child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(label));
+        return card.child(settled_status_row(label, st, t));
     }
 
     if !aid.is_empty() {
@@ -2799,13 +2714,11 @@ pub(crate) fn render_approval_card_with_prefix(
                         .id(ElementId::Name(SharedString::from(format!("{prefix}-opt-{}-{oi}", ev.id))))
                         .w_full()
                         .min_h(px(44.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .pad_xy(14.0, 10.0)
                         .bg(opt_bg)
                         .hover(|s| s.bg(t.container_highest))
                         .active(move |s| if opt_reduced { s } else { s.rounded(px(M3Shape::MD)) })
-                        .flex()
-                        .flex_col()
+                        .col(0.0)
                         .gap(px(3.0)),
                     oi,
                     total,
@@ -2824,15 +2737,12 @@ pub(crate) fn render_approval_card_with_prefix(
                             .flex_wrap()
                             .items_center()
                             .gap(px(5.0))
-                            .text_size(px(13.5))
-                            .text_color(t.text)
+                            .text_tone(13.5, t.text)
                             .child(prefix_txt)
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(5.0))
-                                    .bg(t.surface_lowest)
+                                    .pad_xy(6.0, 1.0)
+                                    .surface(5.0, t.surface_lowest)
                                     .font(mono_font())
                                     .text_size(px(12.5))
                                     .child(orule.to_string()),
@@ -2845,16 +2755,12 @@ pub(crate) fn render_approval_card_with_prefix(
                         row = row.child(
                             div()
                                 .mt(px(2.0))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(M3Shape::SM))
-                                .bg(t.warn_container)
+                                .pad_xy(8.0, 4.0)
+                                .surface(M3Shape::SM, t.warn_container)
                                 .text_color(t.on_warn_container)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
+                                .row(5.0)
                                 .child(icon(Icon::Alert, 14.0, t.on_warn_container))
                                 .child("Allows arbitrary commands"),
                         );
@@ -2912,9 +2818,7 @@ pub(crate) fn render_approval_card_with_prefix(
             card = card.child(
                 div()
                     .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
+                    .col(8.0)
                     .capture_key_down(cx.listener(move |app, ev: &KeyDownEvent, _, cx| {
                         let mods = ev.keystroke.modifiers;
                         if ev.keystroke.key.as_str() == "escape" {
@@ -2940,16 +2844,14 @@ pub(crate) fn render_approval_card_with_prefix(
                             .w_full()
                             .min_h(px(56.0))
                             .p(px(10.0))
-                            .rounded(px(M3Shape::MD))
-                            .bg(t.surface_lowest)
+                            .surface(M3Shape::MD, t.surface_lowest)
                             .border_1()
                             .border_color(t.outline_variant)
                             .child(note_input.clone()),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
+                            .row(0.0)
                             .justify_end()
                             .gap(px(8.0))
                             .child(
@@ -2965,18 +2867,17 @@ pub(crate) fn render_approval_card_with_prefix(
                                     cx.notify();
                                 })),
                             )
-                            .child({
-                                let mut go = filled_pill(
+                            .child(card_action(
+                                filled_pill(
                                     ElementId::Name(SharedString::from(format!("{prefix}-deny-go-{}", ev.id))),
                                     send_label,
                                     t,
                                 )
-                                .h(px(40.0));
-                                if send_disabled {
-                                    go = go.opacity(0.38);
-                                } else {
+                                .h(px(40.0)),
+                                send_disabled,
+                                {
                                     let note_inp_click = note_input.clone();
-                                    go = go.on_click(cx.listener(move |app, _, _, cx| {
+                                    cx.listener(move |app, _, _, cx| {
                                         let val = note_inp_click.read(cx).value().trim().to_string();
                                         if is_question && val.is_empty() {
                                             return;
@@ -2993,10 +2894,9 @@ pub(crate) fn render_approval_card_with_prefix(
                                         } else {
                                             app.decide_approval(aid_send.clone(), "deny", Some("deny".into()), n, cx);
                                         }
-                                    }));
-                                }
-                                go
-                            }),
+                                    })
+                                },
+                            )),
                     ),
             );
         } else {
@@ -3005,79 +2905,57 @@ pub(crate) fn render_approval_card_with_prefix(
             let aid_allow = aid.clone();
             let actor_owned = actor.to_string();
 
-            let mut foot = div().flex().items_center().gap(px(2.0)).mt(px(4.0));
-            if expires > 0.0 {
-                let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
-                let exp_col = match exp_tone {
-                    "urgent" => t.error,
-                    "soon" => t.warn,
-                    _ => t.text_3,
-                };
-                foot = foot.child(
-                    div()
-                        .flex_1()
-                        .font(tabular_font())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(exp_col)
-                        .child(exp_txt),
-                );
-            } else {
-                foot = foot.child(div().flex_1());
-            }
+            let mut foot =
+                div().flex().items_center().gap(px(2.0)).mt(px(4.0)).child(card_expiry_label(expires, true, t));
 
             // Guard Note pen button strictly on `Array.isArray(ev.options)`.
             if is_perm {
-                let mut note_btn = icon_btn(
-                    ElementId::Name(SharedString::from(format!("{prefix}-dnote-{}", ev.id))),
-                    Icon::Compose,
-                    18.0,
-                    if is_question { t.on_warn_container } else { t.text_2 },
-                )
-                .size(px(48.0));
-                if inflight {
-                    note_btn = note_btn.opacity(0.38);
-                } else {
-                    note_btn = note_btn.on_click(cx.listener(move |app, _, window, cx| {
+                let note_btn = card_action(
+                    icon_btn(
+                        ElementId::Name(SharedString::from(format!("{prefix}-dnote-{}", ev.id))),
+                        Icon::Compose,
+                        18.0,
+                        if is_question { t.on_warn_container } else { t.text_2 },
+                    )
+                    .size(px(48.0)),
+                    inflight,
+                    cx.listener(move |app, _, window, cx| {
                         let inp = app.ensure_approval_note_input(&aid_note, is_question, &actor_owned, cx);
                         app.state.deny_note_card = Some(aid_note.clone());
                         let focus = inp.read(cx).focus_handle(cx);
                         window.focus(&focus, cx);
                         cx.notify();
-                    }));
-                }
+                    }),
+                );
                 foot = foot.child(note_btn);
             }
 
-            let mut deny_btn =
+            let deny_btn = card_action(
                 tonal_pill(ElementId::Name(SharedString::from(format!("{prefix}-deny-{}", ev.id))), deny_label, t)
                     .h(px(52.0))
-                    .min_w(px(96.0));
-            if inflight {
-                deny_btn = deny_btn.opacity(0.38);
-            } else {
-                deny_btn = deny_btn.on_click(cx.listener(move |app, _, _, cx| {
+                    .min_w(px(96.0)),
+                inflight,
+                cx.listener(move |app, _, _, cx| {
                     app.decide_approval(aid_deny.clone(), "deny", Some("deny".into()), None, cx);
-                }));
-            }
+                }),
+            );
             foot = foot.child(deny_btn);
 
             if !is_question {
-                let mut allow_btn = filled_pill(
-                    ElementId::Name(SharedString::from(format!("{prefix}-allow-{}", ev.id))),
-                    once_label,
-                    t,
-                )
-                .h(px(52.0))
-                .min_w(px(124.0))
-                .child(icon(Icon::Check, 20.0, t.on_primary));
-                if inflight {
-                    allow_btn = allow_btn.opacity(0.38);
-                } else {
-                    allow_btn = allow_btn.on_click(cx.listener(move |app, _, _, cx| {
+                let allow_btn = card_action(
+                    filled_pill(
+                        ElementId::Name(SharedString::from(format!("{prefix}-allow-{}", ev.id))),
+                        once_label,
+                        t,
+                    )
+                    .h(px(52.0))
+                    .min_w(px(124.0))
+                    .child(icon(Icon::Check, 20.0, t.on_primary)),
+                    inflight,
+                    cx.listener(move |app, _, _, cx| {
                         app.decide_approval(aid_allow.clone(), "approve", Some("once".into()), None, cx);
-                    }));
-                }
+                    }),
+                );
                 foot = foot.child(allow_btn);
             }
             card = card.child(foot);
@@ -3222,48 +3100,38 @@ fn render_worker_card(
     if state == "asking" {
         if let Some(settled_lbl) = asking_settled_label {
             // Settled asking card collapses cleanly to neutral container with Done/Answered/Closed badge
-            let mut card = div()
-                .w_full()
-                .p(px(16.0))
-                .rounded(px(M3Shape::XL))
-                .bg(t.container)
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!("wc-asked-{}", ev.id))))
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if !wid.is_empty() {
-                                            app.open_worker_detail(wid.clone(), cx);
-                                        }
-                                    }))
-                                    .child(name.to_string()),
-                            ),
-                        )
-                        .child(
+            let mut card = div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(t.container).col(10.0).child(
+                div()
+                    .row(0.0)
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div().flex().flex_wrap().items_center().gap(px(6.0)).child(
                             div()
-                                .px(px(10.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(t.container_high)
-                                .text_color(t.text_3)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(settled_lbl),
+                                .id(ElementId::Name(SharedString::from(format!("wc-asked-{}", ev.id))))
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if !wid.is_empty() {
+                                        app.open_worker_detail(wid.clone(), cx);
+                                    }
+                                }))
+                                .child(name.to_string()),
                         ),
-                );
+                    )
+                    .child(
+                        div()
+                            .pad_xy(10.0, 2.0)
+                            .rounded_full()
+                            .bg(t.container_high)
+                            .text_color(t.text_3)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(settled_lbl),
+                    ),
+            );
             if !shown_body.is_empty() {
                 card = card.child(render_markdown(&shown_body, false, &format!("wask-s-{}", ev.id), t, &app.media, cx));
             }
@@ -3273,80 +3141,52 @@ fn render_worker_card(
         let wid_open = wid.clone();
         let wid_ans = wid.clone();
         let wid_settle = wid.clone();
-        let mut card = div()
-            .w_full()
-            .p(px(16.0))
-            .rounded(px(M3Shape::XL))
-            .bg(t.warn_container)
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(shaped_badge(
-                        shape_of(name),
-                        40.0,
-                        t.warn,
-                        t.on_warn,
-                        Some((Icon::Question, 20.0)),
-                        false,
-                        phase_ms(name),
-                        app.freeze_motion,
-                    ))
-                    .child(
-                        div().flex_1().flex().flex_wrap().items_center().gap(px(6.0)).child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.on_warn_container)
-                                .child(name.to_string()),
-                        ),
-                    )
-                    .child(
+        let mut card = div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(t.warn_container).col(12.0).child(
+            div()
+                .row(12.0)
+                .child(question_badge(name, 20.0, t, app.freeze_motion))
+                .child(
+                    div().flex_1().flex().flex_wrap().items_center().gap(px(6.0)).child(
                         div()
-                            .id(ElementId::Name(SharedString::from(format!("wc-settle-{}", ev.id))))
-                            .h(px(36.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .bg(t.surface.with_alpha(0.55))
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(t.on_warn_container)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if !wid_settle.is_empty() {
-                                    app.settle_worker_card(wid_settle.clone(), cx);
-                                }
-                            }))
-                            .child(icon(Icon::Check, 15.0, t.on_warn_container))
-                            .child("Mark done"),
+                            .child(name.to_string()),
                     ),
-            );
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("wc-settle-{}", ev.id))))
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .bg(t.surface.with_alpha(0.55))
+                        .text_color(t.on_warn_container)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .row(5.0)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if !wid_settle.is_empty() {
+                                app.settle_worker_card(wid_settle.clone(), cx);
+                            }
+                        }))
+                        .child(icon(Icon::Check, 15.0, t.on_warn_container))
+                        .child("Mark done"),
+                ),
+        );
         if !shown_body.is_empty() {
             card = card.child(render_markdown(&shown_body, false, &format!("wask-{}", ev.id), t, &app.media, cx));
             if is_long {
-                card = card.child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("wc-ask-more-{}", ev.id))))
-                        .self_start()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.on_warn_container)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !app.state.expanded_cards.remove(&eid) {
-                                app.state.expanded_cards.insert(eid);
-                            }
-                            cx.notify();
-                        }))
-                        .child(if expanded { "Show less" } else { "Show more" }),
-                );
+                card = card.child(expand_more_btn(
+                    format!("wc-ask-more-{}", ev.id),
+                    eid,
+                    expanded,
+                    t.on_warn_container,
+                    true,
+                    t,
+                    cx,
+                ));
             }
         }
         return card
@@ -3369,14 +3209,11 @@ fn render_worker_card(
                             .id(ElementId::Name(SharedString::from(format!("wc-ans-{}", ev.id))))
                             .flex_1()
                             .h(px(48.0))
-                            .rounded(px(24.0))
-                            .bg(t.warn)
+                            .surface(24.0, t.warn)
                             .text_color(t.on_warn)
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
+                            .flex_center()
                             .cursor_pointer()
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if !wid_ans.is_empty() {
@@ -3400,13 +3237,10 @@ fn render_worker_card(
             .pl(px(16.0))
             .pr(px(8.0))
             .py(px(8.0))
-            .rounded(px(M3Shape::MD))
-            .bg(t.container)
+            .surface(M3Shape::MD, t.container)
             .hover(|s| s.bg(t.container_high))
             .active(|s| s.rounded(px(M3Shape::LG)))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
+            .row(8.0)
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 if !wid.is_empty() {
@@ -3416,9 +3250,7 @@ fn render_worker_card(
             .child(
                 div()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
+                    .row(8.0)
                     .child(
                         div()
                             .text_size(px(14.0))
@@ -3440,14 +3272,10 @@ fn render_worker_card(
         return div()
             .id(ElementId::Name(SharedString::from(format!("wc-fail-{}", ev.id))))
             .w_full()
-            .px(px(18.0))
-            .py(px(12.0))
-            .rounded(px(M3Shape::XL))
-            .bg(t.error_container)
+            .pad_xy(18.0, 12.0)
+            .surface(M3Shape::XL, t.error_container)
             .text_color(t.on_error_container)
-            .flex()
-            .items_center()
-            .gap(px(10.0))
+            .row(10.0)
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 if !wid.is_empty() {
@@ -3457,9 +3285,7 @@ fn render_worker_card(
             .child(
                 div()
                     .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .col(2.0)
                     .child(
                         div()
                             .flex()
@@ -3474,23 +3300,18 @@ fn render_worker_card(
             .into_any_element();
     }
 
-    if state == "stopped" {
+    if state == "stopped" || state == "interrupted" {
+        let msg = if state == "stopped" {
+            format!("{name} was stopped")
+        } else {
+            format!("{name} was interrupted by a restart")
+        };
         return div()
             .self_center()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.text_3)
-            .child(format!("{name} was stopped"))
-            .into_any_element();
-    }
-
-    if state == "interrupted" {
-        return div()
-            .self_center()
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_3)
-            .child(format!("{name} was interrupted by a restart"))
+            .child(msg)
             .into_any_element();
     }
 
@@ -3503,14 +3324,11 @@ fn render_worker_card(
         .id(ElementId::Name(SharedString::from(format!("wc-rep-{}", ev.id))))
         .w_full()
         .min_h(px(48.0))
-        .px(px(16.0))
-        .py(px(10.0))
+        .pad_xy(16.0, 10.0)
         .bg(t.container)
         .rounded_t(px(M3Shape::XL))
         .rounded_b(px(if has_body { M3Shape::XS } else { M3Shape::XL }))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .row(8.0)
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             if !wid.is_empty() {
@@ -3536,35 +3354,25 @@ fn render_worker_card(
     if has_body {
         let mut body_box = div()
             .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
+            .pad_xy(16.0, 12.0)
             .bg(t.container)
             .rounded_t(px(M3Shape::XS))
             .rounded_b(px(M3Shape::XL))
             .text_size(px(14.0))
             .line_height(px(20.0))
             .text_color(t.text)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
+            .col(6.0)
             .child(render_markdown(&shown_body, false, &format!("wrep-{}", ev.id), t, &app.media, cx));
         if is_long {
-            body_box = body_box.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("wc-rep-more-{}", ev.id))))
-                    .self_start()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.state.expanded_cards.remove(&eid) {
-                            app.state.expanded_cards.insert(eid);
-                        }
-                        cx.notify();
-                    }))
-                    .child(if expanded { "Show less" } else { "Show more" }),
-            );
+            body_box = body_box.child(expand_more_btn(
+                format!("wc-rep-more-{}", ev.id),
+                eid,
+                expanded,
+                t.primary,
+                false,
+                t,
+                cx,
+            ));
         }
         wrap = wrap.child(body_box);
     }
@@ -3595,33 +3403,22 @@ pub(crate) fn render_artifact_card(ev: &EventRecord, t: &SeimeiTheme, cx: &mut C
         .w_full()
         .max_w(px(360.0))
         .p(px(10.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container_high)
-        .flex()
-        .items_center()
-        .gap(px(12.0))
+        .surface(M3Shape::LG, t.container_high)
+        .row(12.0)
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             app.open_artifact_modal(id_c.clone(), title_c.clone(), kind_c.clone(), size, cx);
         }))
-        .child(
-            div()
-                .flex_none()
-                .size(px(40.0))
-                .rounded(px(M3Shape::SM))
-                .bg(t.tonal)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Icon::Code, 20.0, t.on_tonal)),
-        )
+        .child(div().flex_none().size(px(40.0)).rounded(px(M3Shape::SM)).bg(t.tonal).flex_center().child(icon(
+            Icon::Code,
+            20.0,
+            t.on_tonal,
+        )))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
+                .col(3.0)
                 .child(
                     div()
                         .text_size(px(14.0))
@@ -3632,15 +3429,11 @@ pub(crate) fn render_artifact_card(ev: &EventRecord, t: &SeimeiTheme, cx: &mut C
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                        .row(6.0)
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(M3Shape::XS))
-                                .bg(t.tonal)
+                                .pad_xy(6.0, 1.0)
+                                .surface(M3Shape::XS, t.tonal)
                                 .text_color(t.on_tonal)
                                 .font(mono_font())
                                 .text_size(px(11.0))
@@ -3664,8 +3457,7 @@ pub(crate) fn render_artifact_card(ev: &EventRecord, t: &SeimeiTheme, cx: &mut C
                 .active(move |s| s.bg(tonal_press))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .flex()
-                .items_center()
+                .row(0.0)
                 .child("Open")
         })
 }
@@ -3749,38 +3541,10 @@ fn render_file_event_interactive(app: &SeimeiApp, ev: &EventRecord, cx: &mut Con
             .w_full()
             .max_w(px(340.0))
             .p(px(10.0))
-            .rounded(px(M3Shape::LG))
-            .bg(t.container_high)
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(40.0))
-                    .rounded(px(M3Shape::SM))
-                    .bg(t.tonal)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(file_kind_icon(kind), 20.0, t.on_tonal)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text)
-                            .truncate()
-                            .child(name.clone()),
-                    )
-                    .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub)),
-            );
+            .surface(M3Shape::LG, t.container_high)
+            .row(12.0)
+            .child(crate::views::icon_tile(file_kind_icon(kind), 20.0, 40.0, t.tonal, t.on_tonal, M3Shape::SM))
+            .child(file_chip_body(name.clone(), sub, t));
 
         if !expired && !upload_id.is_empty() {
             let api_path = format!("api/uploads/{upload_id}?download=1");
@@ -3834,9 +3598,7 @@ fn render_audio_chip(
     let mut card =
         div().w_full().p(px(12.0)).rounded(px(M3Shape::LG)).bg(t.container_high).flex().flex_col().gap(px(10.0)).child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
+                .row(10.0)
                 .child(
                     div()
                         .id(ElementId::Name(SharedString::from(format!("achip-play-{event_id}"))))
@@ -3847,9 +3609,7 @@ fn render_audio_chip(
                         .text_color(t.on_primary)
                         .text_size(px(14.0))
                         .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .flex_center()
                         .cursor_pointer()
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.toggle_audio_play(event_id, uid_play.clone(), name_play.clone(), ext_play.clone(), cx);
@@ -3860,9 +3620,7 @@ fn render_audio_chip(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .col(2.0)
                         .child(
                             div()
                                 .text_size(px(14.0))
@@ -3873,16 +3631,12 @@ fn render_audio_chip(
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
+                                .row(6.0)
                                 .when(ext != "audio", |el| {
                                     el.child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(M3Shape::XS))
-                                            .bg(t.tonal)
+                                            .pad_xy(6.0, 1.0)
+                                            .surface(M3Shape::XS, t.tonal)
                                             .text_color(t.on_tonal)
                                             .font(mono_font())
                                             .text_size(px(10.5))
@@ -3929,9 +3683,7 @@ fn render_audio_chip(
 
     card = card.child(
         div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
+            .row(10.0)
             .child(seek_row)
             .child(div().font(mono_font()).text_size(px(11.5)).text_color(t.text_3).child(time_label)),
     );
@@ -3956,38 +3708,11 @@ pub(crate) fn render_file_event(ev: &EventRecord, t: &SeimeiTheme) -> Div {
     div()
         .max_w(px(340.0))
         .p(px(10.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container_high)
+        .surface(M3Shape::LG, t.container_high)
         .when(expired, |el| el.opacity(0.55))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .size(px(40.0))
-                .rounded(px(M3Shape::SM))
-                .bg(t.tonal)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(file_kind_icon(kind), 20.0, t.on_tonal)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .truncate()
-                        .child(name.to_string()),
-                )
-                .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub)),
-        )
+        .row(12.0)
+        .child(crate::views::icon_tile(file_kind_icon(kind), 20.0, 40.0, t.tonal, t.on_tonal, M3Shape::SM))
+        .child(file_chip_body(name.to_string(), sub, t))
         .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3)))
 }
 
@@ -4000,9 +3725,7 @@ pub(crate) fn render_hop_card(app: &SeimeiApp, ev: &EventRecord, cx: &mut Contex
     let toggle_key = key.clone();
     let mut chip = div()
         .id(ElementId::Name(SharedString::from(format!("hop-chip-{key}"))))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .row(8.0)
         .cursor_pointer()
         .on_click(cx.listener(move |app, _, _, cx| {
             if !app.state.expanded_hops.remove(&toggle_key) {
@@ -4013,41 +3736,23 @@ pub(crate) fn render_hop_card(app: &SeimeiApp, ev: &EventRecord, cx: &mut Contex
         .child(icon(if parts.channel { Icon::Webhook } else { Icon::Reply }, 15.0, t.text_2))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(13.0))
-                .text_color(t.text_2)
+                .row(5.0)
+                .text_tone(13.0, t.text_2)
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(parts.from.clone()))
                 .child(div().text_color(t.text_3).child("\u{2192}"))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(parts.to.clone())),
         );
     if parts.rotated {
         chip = chip.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded_full()
-                .bg(t.container_high)
-                .text_size(px(11.0))
-                .text_color(t.text_3)
-                .child("rotated"),
+            div().pad_xy(6.0, 1.0).rounded_full().bg(t.container_high).text_tone(11.0, t.text_3).child("rotated"),
         );
     }
     if parts.hop > 0 && parts.cap > 0 {
         chip = chip.child(div().text_size(px(11.0)).text_color(t.text_3).child(format!("{}/{}", parts.hop, parts.cap)));
     }
     chip = chip.child(icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }, 16.0, t.text_3));
-    let mut card = div()
-        .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container)
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(chip);
+    let mut card =
+        div().w_full().px(px(14.0)).py(px(10.0)).rounded(px(M3Shape::LG)).bg(t.container).col(6.0).child(chip);
     if open {
         if let Some(sub) = &parts.sub {
             card = card.child(div().text_size(px(12.0)).text_color(t.text_3).child(sub.clone()));
@@ -4084,12 +3789,9 @@ fn render_trajectory_fold(
         .id(ElementId::Name(SharedString::from(format!("fold-{first_id}"))))
         .w_full()
         .min_h(px(48.0))
-        .px(px(18.0))
-        .py(px(12.0))
-        .rounded(px(M3Shape::XL))
-        .bg(t.container)
-        .flex()
-        .items_center()
+        .pad_xy(18.0, 12.0)
+        .surface(M3Shape::XL, t.container)
+        .row(0.0)
         .justify_between()
         .gap(px(12.0))
         .cursor_pointer()
@@ -4104,8 +3806,7 @@ fn render_hello(app: &SeimeiApp) -> Div {
         .w_full()
         .min_h(px(420.0))
         .flex_1()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .items_center()
         .justify_center()
         .gap(px(10.0))
@@ -4142,21 +3843,16 @@ fn render_away_banner(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let err = app.state.stream_error.clone();
     div()
         .w_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container_high)
-        .flex()
-        .items_center()
+        .pad_xy(16.0, 12.0)
+        .surface(M3Shape::LG, t.container_high)
+        .row(0.0)
         .justify_between()
         .gap(px(12.0))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .col(2.0)
                 .child(
                     div()
                         .text_size(px(14.0))
@@ -4184,8 +3880,7 @@ fn render_away_card(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         .max_w(px(360.0))
         .min_h(px(400.0))
         .mx_auto()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .items_center()
         .justify_center()
         .gap(px(12.0))
@@ -4267,94 +3962,75 @@ pub(crate) fn render_voice_callbar(app: &SeimeiApp, cx: &mut Context<SeimeiApp>)
         }));
     }
 
-    div()
-        .relative()
-        .occlude()
-        .flex_none()
-        .mt(px(-28.0))
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(12.0))
-        .rounded_t(px(M3Shape::XL))
-        .bg(t.container)
-        .child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .mx_auto()
-                .min_h(px(52.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(28.0))
-                .bg(t.container_high)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("call-mute")
-                        .size(px(40.0))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(if muted { t.error_container } else { t.tonal })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| app.toggle_voice_mute(cx)))
-                        .child(icon(
-                            if muted { Icon::MicOff } else { Icon::Mic },
-                            20.0,
-                            if muted { t.error } else { t.on_tonal },
-                        )),
-                )
-                .child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(pill_bg)
-                        .text_color(pill_fg)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(state_label),
-                )
-                .child(bars)
-                .child(div().font(mono_font()).text_size(px(12.5)).text_color(t.text_2).child(dur))
-                .child(
-                    div()
-                        .id("call-speed")
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .rounded_full()
-                        .bg(t.tonal)
-                        .text_color(t.on_tonal)
-                        .font(mono_font())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| app.cycle_voice_speed(cx)))
-                        .child(speed),
-                )
-                .child(
-                    div()
-                        .id("call-end")
-                        .h(px(40.0))
-                        .px(px(16.0))
-                        .rounded_full()
-                        .bg(t.error)
-                        .text_color(t.on_error)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| app.hang_up_voice_call(cx)))
-                        .child("Hang up"),
-                ),
-        )
+    composer_dock_shell(t).relative().child(
+        div()
+            .w_full()
+            .max_w(px(720.0))
+            .mx_auto()
+            .min_h(px(52.0))
+            .pad_xy(10.0, 6.0)
+            .surface(28.0, t.container_high)
+            .row(8.0)
+            .child(
+                div()
+                    .id("call-mute")
+                    .size(px(40.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if muted { t.error_container } else { t.tonal })
+                    .flex_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_voice_mute(cx)))
+                    .child(icon(
+                        if muted { Icon::MicOff } else { Icon::Mic },
+                        20.0,
+                        if muted { t.error } else { t.on_tonal },
+                    )),
+            )
+            .child(
+                div()
+                    .pad_xy(10.0, 4.0)
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(state_label),
+            )
+            .child(bars)
+            .child(div().font(mono_font()).text_size(px(12.5)).text_color(t.text_2).child(dur))
+            .child(
+                div()
+                    .id("call-speed")
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(t.tonal)
+                    .text_color(t.on_tonal)
+                    .font(mono_font())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .row(0.0)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.cycle_voice_speed(cx)))
+                    .child(speed),
+            )
+            .child(
+                div()
+                    .id("call-end")
+                    .h(px(40.0))
+                    .px(px(16.0))
+                    .rounded_full()
+                    .bg(t.error)
+                    .text_color(t.on_error)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .row(0.0)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.hang_up_voice_call(cx)))
+                    .child("Hang up"),
+            ),
+    )
 }
 
 fn render_voice_confirm_overlay(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
@@ -4363,9 +4039,7 @@ fn render_voice_confirm_overlay(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
         .absolute()
         .inset_0()
         .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
+        .flex_center()
         .p(px(24.0))
         .child(
             div()
@@ -4380,12 +4054,9 @@ fn render_voice_confirm_overlay(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                 .relative()
                 .w(px(340.0))
                 .p(px(24.0))
-                .rounded(px(M3Shape::XL))
-                .bg(t.container_high)
+                .surface(M3Shape::XL, t.container_high)
                 .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
+                .col(14.0)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -4431,20 +4102,9 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
     let asr_active = app.state.asr_recording.as_ref().is_some_and(|r| !r.target_detail);
     let asr_snap = asr_active.then(|| app.asr_ui_snapshot()).flatten();
 
-    let mut dock = div()
+    let mut dock = composer_dock_shell(t)
         .relative()
-        .occlude()
-        .flex_none()
-        .mt(px(-28.0))
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(12.0))
-        .rounded_t(px(M3Shape::XL))
-        .bg(t.container)
         .when(offline, |el| el.opacity(0.5))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
         .on_drop::<ExternalPaths>(cx.listener(|app, paths: &ExternalPaths, _, cx| {
             cx.stop_propagation();
             app.attach_paths(paths.paths().to_vec(), cx);
@@ -4481,13 +4141,11 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 .overflow_y_scroll()
                 .mx_auto()
                 .p(px(6.0))
-                .rounded(px(M3Shape::LG))
-                .bg(t.container_high)
+                .surface(M3Shape::LG, t.container_high)
                 .border_1()
                 .border_color(t.outline_variant)
                 .shadow_lg()
-                .flex()
-                .flex_col()
+                .col(0.0)
                 .gap(px(2.0)),
             crate::smooth_scroll::SLASH,
             &slash_handle,
@@ -4496,48 +4154,11 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             let is_active = idx == slash_active;
             let cmd_pick = cmd.clone();
             menu = menu.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("slash-{}", cmd.name))))
-                    .w_full()
-                    .min_h(px(36.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .when(is_active, |el| el.bg(t.container_highest))
-                    .hover(|s| s.bg(t.container_highest))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
+                slash_command_row(format!("slash-{}", cmd.name), &cmd, is_active, false, t)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.pick_slash_command(cmd_pick.clone(), true, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w(px(140.0))
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font(mono_font())
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.primary)
-                                    .child(format!("/{}", cmd.name)),
-                            )
-                            .when(!cmd.args.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(12.0))
-                                        .text_color(t.text_3)
-                                        .child(cmd.args.clone()),
-                                )
-                            }),
-                    )
-                    .child(div().flex_1().text_size(px(13.0)).text_color(t.text_2).truncate().child(cmd.summary)),
+                    })),
             );
         }
         dock = dock.child(div().absolute().left(px(12.0)).right(px(12.0)).bottom(px(76.0)).child(menu));
@@ -4557,15 +4178,10 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 .w_full()
                 .max_w(px(720.0))
                 .mx_auto()
-                .px(px(14.0))
-                .py(px(8.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.container_high)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .text_size(px(14.0))
-                .text_color(t.primary)
+                .pad_xy(14.0, 8.0)
+                .surface(M3Shape::MD, t.container_high)
+                .row(8.0)
+                .text_tone(14.0, t.primary)
                 .when(transcribing, |el| el.child(pulsing_dots(t.primary, app.freeze_motion)))
                 .child(preview_txt),
         );
@@ -4580,18 +4196,14 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 .pl(px(12.0))
                 .pr(px(4.0))
                 .py(px(4.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.container_high)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .surface(M3Shape::MD, t.container_high)
+                .row(8.0)
                 .child(icon(Icon::Reply, 16.0, t.text_3))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(14.0))
-                        .text_color(t.text_2)
+                        .text_tone(14.0, t.text_2)
                         .truncate()
                         .child(format!("Replying to: {}", q.preview)),
                 )
@@ -4614,11 +4226,9 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 let mut tile = div()
                     .relative()
                     .size(px(72.0))
-                    .rounded(px(12.0))
-                    .bg(t.container_high)
+                    .surface(12.0, t.container_high)
                     .overflow_hidden()
-                    .flex()
-                    .items_center()
+                    .row(0.0)
                     .justify_center();
                 if let Some(p) = preview_path {
                     tile = tile.child(gpui::img(p).size_full().rounded(px(12.0)).object_fit(gpui::ObjectFit::Cover));
@@ -4634,9 +4244,7 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                         .size(px(22.0))
                         .rounded_full()
                         .bg(gpui::black().with_alpha(0.62))
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .flex_center()
                         .cursor_pointer()
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.stop_propagation();
@@ -4652,15 +4260,12 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 strip = strip.child(
                     div()
                         .max_w(px(180.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .pad_xy(10.0, 5.0)
                         .rounded_full()
                         .bg(t.container_high)
                         .text_color(t.text)
                         .text_size(px(12.5))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                        .row(6.0)
                         .child(icon(Icon::FileDoc, 14.0, t.text_3))
                         .child(div().flex_1().min_w_0().truncate().child(att.name.clone()))
                         .child(
@@ -4683,16 +4288,13 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             strip = strip.child(
                 div()
                     .max_w(px(180.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .pad_xy(10.0, 5.0)
                     .rounded_full()
                     .bg(t.container_high)
                     .opacity(0.55)
                     .text_color(t.text)
                     .text_size(px(12.5))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
+                    .row(6.0)
                     .child(icon(Icon::FileDoc, 14.0, t.text_3))
                     .child(div().flex_1().min_w_0().truncate().child(fname)),
             );
@@ -4715,22 +4317,17 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                 .w_full()
                 .max_w(px(720.0))
                 .mx_auto()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .row(8.0)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .h(px(52.0))
                         .px(px(8.0))
-                        .rounded(px(28.0))
-                        .bg(t.container_high)
+                        .surface(28.0, t.container_high)
                         .border_1()
                         .border_color(t.error.with_alpha(0.5))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
+                        .row(10.0)
                         .child(
                             icon_btn("mic-discard", Icon::Close, 20.0, t.text_2)
                                 .size(px(40.0))
@@ -4744,11 +4341,8 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
                         .id("mic-stop")
                         .size(px(52.0))
                         .flex_none()
-                        .rounded(px(M3Shape::LG))
-                        .bg(t.error)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .surface(M3Shape::LG, t.error)
+                        .flex_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|app, _, _, cx| app.toggle_dictation(cx)))
                         .child(div().size(px(14.0)).rounded(px(4.0)).bg(t.on_error)),
@@ -4760,41 +4354,20 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
     let stop_pending = app.state.stop_pending;
 
     let action_btn: AnyElement = if busy && empty_composer {
-        let bg = t.primary_container;
-        let hover = state_layer_hover(t.on_primary_container, bg);
-        let mut btn = div()
-            .id("chat-stop")
-            .size(px(52.0))
-            .flex_none()
-            .rounded(px(M3Shape::LG))
-            .bg(bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(stop_pending, |el| el.opacity(0.55))
-            .when(!stop_pending, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(|s| s.rounded(px(M3Shape::MD)))
-                    .on_click(cx.listener(|app, _, _, cx| app.interrupt_chat(cx)))
-            })
-            .child(if stop_pending {
-                morph_loader(22.0, t.primary_container, t.on_primary_container, app.freeze_motion).into_any_element()
-            } else {
-                div().size(px(14.0)).rounded(px(4.0)).bg(t.on_primary_container).into_any_element()
-            });
-        if !reduced_motion {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
-        btn.with_animation("chat-stop-in", stop_in_animation(reduced_motion), move |el, delta| {
-            if reduced_motion {
-                el
-            } else {
-                let r = 26.0 + (M3Shape::LG - 26.0) * delta.clamp(0.0, 1.0);
-                el.rounded(px(r))
-            }
-        })
-        .into_any_element()
+        let child = if stop_pending {
+            morph_loader(22.0, t.primary_container, t.on_primary_container, app.freeze_motion).into_any_element()
+        } else {
+            div().size(px(14.0)).rounded(px(4.0)).bg(t.on_primary_container).into_any_element()
+        };
+        composer_stop_button(
+            "chat-stop",
+            "chat-stop-in",
+            stop_pending,
+            true,
+            child,
+            t,
+            cx.listener(|app, _, _, cx| app.interrupt_chat(cx)),
+        )
     } else if app.state.voice_enabled && empty_composer && !offline {
         let bg = t.primary_container;
         let hover = state_layer_hover(t.on_primary_container, bg);
@@ -4804,9 +4377,7 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             .flex_none()
             .rounded_full()
             .bg(bg)
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(|s| s.rounded(px(M3Shape::MD)))
@@ -4818,28 +4389,13 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
         btn.into_any_element()
     } else {
         let can_send = !empty_composer && !offline;
-        let bg = if can_send { t.primary } else { t.text.with_alpha(0.12) };
-        let hover = state_layer_hover(t.on_primary, bg);
-        let mut btn = div()
-            .id("chat-send")
-            .size(px(52.0))
-            .flex_none()
-            .rounded_full()
-            .bg(bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(can_send, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(|s| s.rounded(px(M3Shape::MD)))
-                    .on_click(cx.listener(|app, _, window, cx| app.send_chat_message(window, cx)))
-            })
-            .child(icon(Icon::Send, 20.0, if can_send { t.on_primary } else { t.text.with_alpha(0.38) }));
-        if !reduced_motion {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
-        btn.into_any_element()
+        composer_send_button(
+            "chat-send",
+            can_send,
+            true,
+            t,
+            cx.listener(|app, _, window, cx| app.send_chat_message(window, cx)),
+        )
     };
 
     let mic_btn = (app.state.asr_enabled && !offline).then(|| {
@@ -4848,9 +4404,7 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             .size(px(44.0))
             .flex_none()
             .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .cursor_pointer()
             .on_click(cx.listener(|app, _, _, cx| app.toggle_dictation(cx)))
             .child(icon(Icon::Mic, 20.0, t.text_3))
@@ -4865,18 +4419,9 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             .items_end()
             .gap(px(8.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(52.0))
-                    .rounded(px(28.0))
-                    .bg(t.container_high)
+                composer_field_shell(t)
                     .border_2()
                     .border_color(if composer_focused { t.primary } else { gpui::transparent_black() })
-                    .flex()
-                    .items_end()
-                    .pl(px(4.0))
-                    .pr(px(8.0))
                     .child(icon_btn("chat-attach", Icon::Attach, 22.0, t.text_3).when(!offline, |el| {
                         el.on_click(cx.listener(|app, _, _, cx| {
                             app.pick_attachments(cx);

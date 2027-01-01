@@ -57,8 +57,4 @@ impl AuthMode {
             session.refused(tok).await;
         }
     }
-
-    pub fn uses_cookie(&self) -> bool {
-        matches!(self, AuthMode::Cookie(_))
-    }
 }

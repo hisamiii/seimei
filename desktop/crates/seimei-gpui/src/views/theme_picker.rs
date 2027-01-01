@@ -37,22 +37,18 @@ pub fn render_theme_picker_focused(
     let viewport = window.viewport_size();
     let vw: f32 = viewport.width.into();
 
-    let mode_seg = div()
-        .w_full()
-        .flex()
-        .gap(px(2.0))
-        .child(
-            segmented_button("tm-sys", "System", 0, 3, mode == "system", t.surface_low, t)
-                .on_click(cx.listener(|app, _, window, cx| app.set_theme_mode("system".into(), window, cx))),
-        )
-        .child(
-            segmented_button("tm-light", "Light", 1, 3, mode == "light", t.surface_low, t)
-                .on_click(cx.listener(|app, _, window, cx| app.set_theme_mode("light".into(), window, cx))),
-        )
-        .child(
-            segmented_button("tm-dark", "Dark", 2, 3, mode == "dark", t.surface_low, t)
-                .on_click(cx.listener(|app, _, window, cx| app.set_theme_mode("dark".into(), window, cx))),
+    let mut mode_seg = div().w_full().flex().gap(px(2.0));
+    for (idx, (id, label, mode_name)) in
+        [("tm-sys", "System", "system"), ("tm-light", "Light", "light"), ("tm-dark", "Dark", "dark")]
+            .into_iter()
+            .enumerate()
+    {
+        let own = mode_name.to_string();
+        mode_seg = mode_seg.child(
+            segmented_button(id, label, idx, 3, mode == mode_name, t.surface_low, t)
+                .on_click(cx.listener(move |app, _, window, cx| app.set_theme_mode(own.clone(), window, cx))),
         );
+    }
 
     let presets = available_presets(server_theme);
     let grid_cols = if vw >= 720.0 { 3 } else { 2 };
@@ -255,6 +251,17 @@ pub fn render_theme_picker_focused(
 }
 
 fn mini_chat_preview(p: &SeimeiTheme) -> Div {
+    let pill = |label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla| {
+        div()
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded_full()
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+    };
     div()
         .w_full()
         .min_h(px(150.0))
@@ -314,32 +321,10 @@ fn mini_chat_preview(p: &SeimeiTheme) -> Div {
                         .child(div().font(mono_font()).text_size(px(10.5)).text_color(p.text_2).child("deploy.sh"))
                         .child("?"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(3.0))
-                                .rounded_full()
-                                .bg(p.tonal)
-                                .text_color(p.on_tonal)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Deny"),
-                        )
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(3.0))
-                                .rounded_full()
-                                .bg(p.primary)
-                                .text_color(p.on_primary)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Allow"),
-                        ),
-                ),
+                .child(div().flex().gap(px(6.0)).child(pill("Deny", p.tonal, p.on_tonal)).child(pill(
+                    "Allow",
+                    p.primary,
+                    p.on_primary,
+                ))),
         )
 }

@@ -376,11 +376,10 @@ pub fn phone_seed_subtitle(phone_seed: Option<&ThemeSeedRecord>) -> String {
 
 /// Lists available theme presets, prepending `"custom"` when the server provides a custom palette JSON.
 pub fn available_presets(server_theme: Option<&ThemeDefaults>) -> Vec<&'static str> {
-    let mut presets = Vec::with_capacity(BUILTIN_THEMES.len() + 1);
+    let mut presets = BUILTIN_THEMES.to_vec();
     if server_theme.and_then(|s| s.custom.as_ref()).is_some() {
-        presets.push("custom");
+        presets.insert(0, "custom");
     }
-    presets.extend(BUILTIN_THEMES);
     presets
 }
 
@@ -662,71 +661,46 @@ struct MaterialYouPalette {
 fn compute_material_you_palette(raw: &Value, is_dark: bool, seed_hex: &str) -> MaterialYouPalette {
     let seed_argb = mcu::argb_from_hex(seed_hex).unwrap_or_else(|| mcu::argb_from_hex(DEFAULT_MATERIAL_SEED).unwrap());
     let scheme = mcu::SchemeTonalSpot::new(mcu::Hct::from_int(seed_argb), is_dark, 0.0);
-
-    let surface = Rgb8::from_argb(scheme.surface());
-    let surface_lowest = Rgb8::from_argb(scheme.surface_container_lowest());
-    let surface_low = surface.mix(surface_lowest, 0.5);
-    let container = Rgb8::from_argb(scheme.surface_container());
-    let container_high = Rgb8::from_argb(scheme.surface_container_high());
-    let container_highest = Rgb8::from_argb(scheme.surface_container_highest());
-    let primary = Rgb8::from_argb(scheme.primary());
-    let on_primary = Rgb8::from_argb(scheme.on_primary());
-    let primary_container = Rgb8::from_argb(scheme.primary_container());
-    let on_primary_container = Rgb8::from_argb(scheme.on_primary_container());
-    let inverse_primary = Rgb8::from_argb(scheme.inverse_primary());
-    let tonal = Rgb8::from_argb(scheme.secondary_container());
-    let on_tonal = Rgb8::from_argb(scheme.on_secondary_container());
-    let error = Rgb8::from_argb(scheme.error());
-    let on_error = Rgb8::from_argb(scheme.on_error());
-    let error_container = Rgb8::from_argb(scheme.error_container());
-    let on_error_container = Rgb8::from_argb(scheme.on_error_container());
-    let text = Rgb8::from_argb(scheme.on_surface());
-    let text_2 = Rgb8::from_argb(scheme.on_surface_variant());
-    let text_3 = text_2.mix(surface, 0.78);
-    let outline = Rgb8::from_argb(scheme.outline());
-    #[cfg(test)]
-    let tint = primary.mix(surface, 0.07);
-
+    let c = Rgb8::from_argb;
+    let surface = c(scheme.surface());
+    let text_2 = c(scheme.on_surface_variant());
     let side = &raw[if is_dark { "dark" } else { "light" }];
     let ok = parse_hex(side["ok"].as_str().unwrap_or("#9cd67d"));
     let warn = parse_hex(side["warn"].as_str().unwrap_or("#ffb68a"));
     let box_of = |c: Rgb8| c.mix(surface, if is_dark { 0.18 } else { 0.14 });
     let on_of = |c: Rgb8| if is_dark { c.mix(Rgb8(255, 255, 255), 0.46) } else { c.mix(Rgb8(0, 0, 0), 0.5) };
-    let on_ok = if is_dark { ok.mix(Rgb8(0, 0, 0), 0.18) } else { Rgb8(255, 255, 255) };
-    let on_warn = if is_dark { warn.mix(Rgb8(0, 0, 0), 0.22) } else { Rgb8(255, 255, 255) };
-
     MaterialYouPalette {
         surface,
-        surface_low,
-        surface_lowest,
-        container,
-        container_high,
-        container_highest,
-        primary,
-        on_primary,
-        primary_container,
-        on_primary_container,
-        inverse_primary,
-        tonal,
-        on_tonal,
+        surface_low: surface.mix(c(scheme.surface_container_lowest()), 0.5),
+        surface_lowest: c(scheme.surface_container_lowest()),
+        container: c(scheme.surface_container()),
+        container_high: c(scheme.surface_container_high()),
+        container_highest: c(scheme.surface_container_highest()),
+        primary: c(scheme.primary()),
+        on_primary: c(scheme.on_primary()),
+        primary_container: c(scheme.primary_container()),
+        on_primary_container: c(scheme.on_primary_container()),
+        inverse_primary: c(scheme.inverse_primary()),
+        tonal: c(scheme.secondary_container()),
+        on_tonal: c(scheme.on_secondary_container()),
         #[cfg(test)]
-        tint,
+        tint: c(scheme.primary()).mix(surface, 0.07),
         ok,
-        on_ok,
+        on_ok: if is_dark { ok.mix(Rgb8(0, 0, 0), 0.18) } else { Rgb8(255, 255, 255) },
         ok_container: box_of(ok),
         on_ok_container: on_of(ok),
         warn,
-        on_warn,
+        on_warn: if is_dark { warn.mix(Rgb8(0, 0, 0), 0.22) } else { Rgb8(255, 255, 255) },
         warn_container: box_of(warn),
         on_warn_container: on_of(warn),
-        error,
-        on_error,
-        error_container,
-        on_error_container,
-        text,
+        error: c(scheme.error()),
+        on_error: c(scheme.on_error()),
+        error_container: c(scheme.error_container()),
+        on_error_container: c(scheme.on_error_container()),
+        text: c(scheme.on_surface()),
         text_2,
-        text_3,
-        outline,
+        text_3: text_2.mix(surface, 0.78),
+        outline: c(scheme.outline()),
     }
 }
 
@@ -940,7 +914,15 @@ mod tests {
     #[test]
     fn parse_hex_handles_multibyte_utf8_without_panic() {
         let fallback = Rgb8(0x1e, 0x1e, 0x2e);
-        for input in ["aééé", "aaaéé", "éaééé", "#aééé", "abc", "", "zzzzzz"] {
+        for input in [
+            "a\u{e9}\u{e9}\u{e9}",
+            "aaa\u{e9}\u{e9}",
+            "\u{e9}a\u{e9}\u{e9}\u{e9}",
+            "#a\u{e9}\u{e9}\u{e9}",
+            "abc",
+            "",
+            "zzzzzz",
+        ] {
             assert_eq!(parse_hex(input), fallback, "{input:?}");
         }
         assert_eq!(parse_hex("#cba6f7"), Rgb8(0xcb, 0xa6, 0xf7));
@@ -950,7 +932,15 @@ mod tests {
 
     #[test]
     fn argb_from_hex_handles_multibyte_utf8_without_panic() {
-        for input in ["aééé", "aaaéé", "éaééé", "ééé", "#aééé", "zz", ""] {
+        for input in [
+            "a\u{e9}\u{e9}\u{e9}",
+            "aaa\u{e9}\u{e9}",
+            "\u{e9}a\u{e9}\u{e9}\u{e9}",
+            "\u{e9}\u{e9}\u{e9}",
+            "#a\u{e9}\u{e9}\u{e9}",
+            "zz",
+            "",
+        ] {
             assert_eq!(mcu::argb_from_hex(input), None, "{input:?}");
         }
         assert_eq!(mcu::argb_from_hex("#cba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));

@@ -122,12 +122,10 @@ pub fn wake_pump(cx: &mut App) {
     }
 }
 
-/// Returns true while any smooth-scroll animation is active.
 pub fn has_active() -> bool {
     SCROLL_ANIMS.with(|m| !m.borrow().is_empty())
 }
 
-/// Returns a persistent `ScrollHandle` for scroll containers that do not store one on `SeimeiApp`.
 pub fn handle_for(key: &'static str) -> ScrollHandle {
     STATIC_HANDLES.with(|m| m.borrow_mut().entry(key).or_default().clone())
 }
@@ -161,13 +159,10 @@ pub fn capture_layer() -> Div {
     ))
 }
 
-/// Attaches `track_scroll` and smooth mouse-wheel handling to a vertically scrollable container.
 pub fn bind(el: Stateful<Div>, key: &'static str, handle: &ScrollHandle) -> Stateful<Div> {
     track(key, handle);
     let h = handle.clone();
-    el.track_scroll(handle).on_scroll_wheel(move |ev, window, cx| {
-        on_wheel(key, &h, ev, window, cx);
-    })
+    el.track_scroll(handle).on_scroll_wheel(move |ev, window, cx| on_wheel(key, &h, ev, window, cx))
 }
 
 /// Smooths discrete mouse-wheel notches (`ScrollDelta::Lines`) while leaving trackpads (`ScrollDelta::Pixels`) native.
@@ -237,20 +232,12 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
             let mut map = m.borrow_mut();
             // Preserve last_t when updating an existing glide so that rapid wheel events
             // don't reset the frame delta. Only set last_t when creating a new glide.
-            match map.get_mut(key) {
-                Some(ScrollAnim::Glide {
-                    handle: existing_handle,
-                    target_y: existing_target,
-                    track_bottom: existing_track_bottom,
-                    ..
-                }) => {
-                    *existing_handle = handle.clone();
-                    *existing_target = target_y;
-                    *existing_track_bottom = track_bottom;
-                }
-                _ => {
-                    map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now, track_bottom });
-                }
+            if let Some(ScrollAnim::Glide { handle: h, target_y: ty, track_bottom: tb, .. }) = map.get_mut(key) {
+                *h = handle.clone();
+                *ty = target_y;
+                *tb = track_bottom;
+            } else {
+                map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now, track_bottom });
             }
         });
         // wake_pump only notifies the registered pump entity; unlike
@@ -260,7 +247,15 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     }
 }
 
-/// Smoothly eases `handle` to a specific Y offset (0 at top, negative downward).
+fn start_ease(key: &'static str, handle: &ScrollHandle, start_y: f32, target: ScrollTarget, duration_s: f32) {
+    SCROLL_ANIMS.with(|m| {
+        m.borrow_mut().insert(
+            key,
+            ScrollAnim::EaseTo { handle: handle.clone(), start_y, target, started_at: clock_now(), duration_s },
+        );
+    });
+}
+
 pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32) {
     let max_y = f32::from(handle.max_offset().y).max(0.0);
     let clamped = target_y.clamp(-max_y, 0.0);
@@ -271,27 +266,13 @@ pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32) {
         handle.set_offset(point(off.x, px(clamped)));
         return;
     }
-    let duration_s = jump_duration_secs((clamped - cur_y).abs());
-    SCROLL_ANIMS.with(|m| {
-        m.borrow_mut().insert(
-            key,
-            ScrollAnim::EaseTo {
-                handle: handle.clone(),
-                start_y: cur_y,
-                target: ScrollTarget::Offset(clamped),
-                started_at: clock_now(),
-                duration_s,
-            },
-        );
-    });
+    start_ease(key, handle, cur_y, ScrollTarget::Offset(clamped), jump_duration_secs((clamped - cur_y).abs()));
 }
 
-/// Smoothly eases `handle` to the top (`y = 0`).
 pub fn animate_to_top(key: &'static str, handle: &ScrollHandle) {
     animate_to(key, handle, 0.0);
 }
 
-/// Smoothly eases `handle` to the bottom while tracking dynamic height changes.
 pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle) {
     let max_y = f32::from(handle.max_offset().y).max(0.0);
     let cur_y: f32 = handle.offset().y.into();
@@ -301,28 +282,14 @@ pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle) {
         handle.scroll_to_bottom();
         return;
     }
-    let duration_s = jump_duration_secs((goal_y - cur_y).abs());
-    SCROLL_ANIMS.with(|m| {
-        m.borrow_mut().insert(
-            key,
-            ScrollAnim::EaseTo {
-                handle: handle.clone(),
-                start_y: cur_y,
-                target: ScrollTarget::Bottom,
-                started_at: clock_now(),
-                duration_s,
-            },
-        );
-    });
+    start_ease(key, handle, cur_y, ScrollTarget::Bottom, jump_duration_secs((goal_y - cur_y).abs()));
 }
 
-/// Immediately jumps to the bottom after cancelling any active glide so stale glide targets cannot pull back up.
 pub fn scroll_to_bottom(key: &'static str, handle: &ScrollHandle) {
     cancel(key);
     handle.scroll_to_bottom();
 }
 
-/// Keeps a pinned viewport following live growth without cancelling an active bottom-tracking glide or ease.
 pub fn follow_bottom(key: &'static str, handle: &ScrollHandle) {
     if is_animating_to_bottom(key) {
         return;
@@ -331,14 +298,12 @@ pub fn follow_bottom(key: &'static str, handle: &ScrollHandle) {
     handle.scroll_to_bottom();
 }
 
-/// Cancels any active smooth scroll on `key` so instant jumps or trackpads take over cleanly.
 pub fn cancel(key: &'static str) {
     SCROLL_ANIMS.with(|m| {
         m.borrow_mut().remove(key);
     });
 }
 
-/// Returns true while `key` is gliding or easing toward the bottom so "Latest" badges do not flicker mid-flight.
 pub fn is_animating_to_bottom(key: &'static str) -> bool {
     SCROLL_ANIMS.with(|m| {
         matches!(
@@ -372,14 +337,9 @@ pub fn pump(window: &mut Window) -> PumpResult {
                     let dt = now.saturating_duration_since(*last_t).as_secs_f32().clamp(MIN_DT_SECS, MAX_DT_SECS);
                     *last_t = now;
                     let max_y = f32::from(handle.max_offset().y).max(0.0);
-                    if *track_bottom {
-                        *target_y = -max_y;
-                    } else {
-                        *target_y = target_y.clamp(-max_y, 0.0);
-                    }
+                    *target_y = if *track_bottom { -max_y } else { target_y.clamp(-max_y, 0.0) };
                     let off = handle.offset();
-                    let cur_y: f32 = off.y.into();
-                    let (next_y, settled) = step_glide(cur_y, *target_y, dt);
+                    let (next_y, settled) = step_glide(off.y.into(), *target_y, dt);
                     if settled && *track_bottom {
                         handle.scroll_to_bottom();
                     } else {
@@ -455,133 +415,81 @@ fn jump_duration_secs(dist_px: f32) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn step_glide_approaches_target_monotonically_and_settles() {
-        let mut y = 0.0f32;
-        let target = -180.0f32;
-        let mut steps = 0;
+    fn glide_steps(start: f32, target: f32, dt: f32, max_time: f32) -> (f32, f32, usize) {
+        let (mut y, mut t, mut steps) = (start, 0.0f32, 0usize);
+        let dir = (target - start).signum();
         loop {
-            let (next, done) = step_glide(y, target, 1.0 / 60.0);
-            assert!(next <= y);
-            assert!(next >= target);
+            let (next, done) = step_glide(y, target, dt);
+            assert!((next - y) * dir >= 0.0 && (target - next) * dir >= 0.0);
             y = next;
+            t += dt;
             steps += 1;
-            if done || steps > 120 {
+            if done || t > max_time || steps > 120 {
                 break;
             }
         }
         assert_eq!(y, target);
+        (y, t, steps)
+    }
+
+    fn put_glide(handle: &ScrollHandle, target_y: f32, track_bottom: bool) {
+        SCROLL_ANIMS.with(|m| {
+            m.borrow_mut().insert(
+                CHAT,
+                ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: Instant::now(), track_bottom },
+            );
+        });
+    }
+
+    #[test]
+    fn step_glide_approaches_target_monotonically_and_settles() {
+        let (_, _, steps) = glide_steps(0.0, -180.0, 1.0 / 60.0, 10.0);
         assert!(steps > 5 && steps < 45);
     }
 
     #[test]
     fn step_glide_settles_immediately_when_within_epsilon() {
-        let (next, done) = step_glide(0.0, -0.3, 1.0 / 60.0);
-        assert!(done);
-        assert_eq!(next, -0.3);
+        assert_eq!(step_glide(0.0, -0.3, 1.0 / 60.0), (-0.3, true));
     }
 
     #[test]
     fn step_glide_handles_zero_distance() {
-        let (next, done) = step_glide(-100.0, -100.0, 1.0 / 60.0);
-        assert!(done);
-        assert_eq!(next, -100.0);
+        assert_eq!(step_glide(-100.0, -100.0, 1.0 / 60.0), (-100.0, true));
     }
 
     #[test]
     fn step_glide_positive_direction() {
-        let mut y = -500.0f32;
-        let target = 0.0f32;
-        let mut steps = 0;
-        loop {
-            let (next, done) = step_glide(y, target, 1.0 / 60.0);
-            assert!(next >= y);
-            assert!(next <= target);
-            y = next;
-            steps += 1;
-            if done || steps > 120 {
-                break;
-            }
-        }
-        assert_eq!(y, target);
+        let (_, _, steps) = glide_steps(-500.0, 0.0, 1.0 / 60.0, 10.0);
         assert!(steps > 5 && steps < 45);
     }
 
     #[test]
     fn step_glide_framerate_independence() {
-        // At different frame rates, the total time to settle should be similar.
-        // 60fps: dt = 16.67ms
-        let mut y_60 = 0.0f32;
-        let target = -200.0f32;
-        let mut t_60 = 0.0f32;
-        loop {
-            let dt = 1.0 / 60.0;
-            let (next, done) = step_glide(y_60, target, dt);
-            y_60 = next;
-            t_60 += dt;
-            if done || t_60 > 2.0 {
-                break;
-            }
-        }
-
-        // 144fps: dt = 6.94ms
-        let mut y_144 = 0.0f32;
-        let mut t_144 = 0.0f32;
-        loop {
-            let dt = 1.0 / 144.0;
-            let (next, done) = step_glide(y_144, target, dt);
-            y_144 = next;
-            t_144 += dt;
-            if done || t_144 > 2.0 {
-                break;
-            }
-        }
-
-        // Both should settle at the target.
-        assert_eq!(y_60, target);
-        assert_eq!(y_144, target);
-        // The time to settle should be within 2x of each other (exponential decay
-        // is framerate-independent in continuous time, but discrete sampling
-        // introduces small differences).
+        let (y_60, t_60, _) = glide_steps(0.0, -200.0, 1.0 / 60.0, 2.0);
+        let (y_144, t_144, _) = glide_steps(0.0, -200.0, 1.0 / 144.0, 2.0);
+        assert_eq!((y_60, y_144), (-200.0, -200.0));
         assert!((t_60 - t_144).abs() < 0.1);
     }
 
     #[test]
     fn step_glide_large_dt_clamped_behavior() {
-        // A very large dt should still make progress but not overshoot.
         let (next, _done) = step_glide(0.0, -100.0, 1.0);
-        assert!(next < 0.0);
-        assert!(next >= -100.0);
+        assert!((-100.0..0.0).contains(&next));
     }
 
     #[test]
     fn step_glide_tiny_dt_makes_tiny_progress() {
-        // Pixel snapping guarantees at least one pixel of progress per frame,
-        // even for a tiny dt, without overshooting the target.
         let (next, done) = step_glide(0.0, -100.0, 0.0001);
-        assert!(!done);
-        assert!(next < 0.0);
-        assert!(next >= -1.0); // at most one pixel of progress
+        assert!(!done && (-1.0..0.0).contains(&next)); // at most one pixel of progress
     }
 
     #[test]
     fn follow_bottom_cancels_stale_fixed_glide_but_preserves_bottom_tracking() {
         let h = ScrollHandle::new();
-        SCROLL_ANIMS.with(|m| {
-            m.borrow_mut().insert(
-                CHAT,
-                ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now(), track_bottom: false },
-            );
-        });
+        put_glide(&h, -500.0, false);
         follow_bottom(CHAT, &h);
         assert!(!has_active(), "stale fixed glide must be cancelled before scroll_to_bottom");
-
-        SCROLL_ANIMS.with(|m| {
-            m.borrow_mut().insert(
-                CHAT,
-                ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now(), track_bottom: true },
-            );
-        });
+        put_glide(&h, -500.0, true);
         follow_bottom(CHAT, &h);
         assert!(is_animating_to_bottom(CHAT), "bottom-tracking glide should remain active");
         scroll_to_bottom(CHAT, &h);
@@ -591,53 +499,38 @@ mod tests {
     #[test]
     fn step_ease_to_lands_at_goal_by_duration() {
         let (mid, done_mid) = step_ease_to(0.0, -500.0, 0.12, 0.24);
-        assert!(!done_mid);
-        assert!(mid < -300.0 && mid > -500.0);
-
+        assert!(!done_mid && mid < -300.0 && mid > -500.0);
         let (end, done_end) = step_ease_to(0.0, -500.0, 0.24, 0.24);
-        assert!(done_end);
         assert_eq!(end, -500.0);
+        assert!(done_end);
     }
 
     #[test]
     fn step_ease_to_settles_immediately_at_goal() {
-        let (next, done) = step_ease_to(-500.0, -500.0, 0.0, 0.24);
-        assert!(done);
-        assert_eq!(next, -500.0);
+        assert_eq!(step_ease_to(-500.0, -500.0, 0.0, 0.24), (-500.0, true));
     }
 
     #[test]
     fn step_ease_to_settles_immediately_within_epsilon() {
-        let (next, done) = step_ease_to(0.0, -0.3, 0.0, 0.24);
-        assert!(done);
-        assert_eq!(next, -0.3);
+        assert_eq!(step_ease_to(0.0, -0.3, 0.0, 0.24), (-0.3, true));
     }
 
     #[test]
     fn step_ease_to_clamps_elapsed_to_duration() {
-        // Elapsed > duration should clamp to goal.
-        let (next, done) = step_ease_to(0.0, -500.0, 1.0, 0.24);
-        assert!(done);
-        assert_eq!(next, -500.0);
+        assert_eq!(step_ease_to(0.0, -500.0, 1.0, 0.24), (-500.0, true));
     }
 
     #[test]
     fn step_ease_to_zero_duration() {
-        // Zero duration should be treated as instant.
-        let (next, done) = step_ease_to(0.0, -500.0, 0.001, 0.0);
-        assert!(done);
-        assert_eq!(next, -500.0);
+        assert_eq!(step_ease_to(0.0, -500.0, 0.001, 0.0), (-500.0, true));
     }
 
     #[test]
     fn step_ease_to_positive_direction() {
         let (mid, done_mid) = step_ease_to(-500.0, 0.0, 0.12, 0.24);
-        assert!(!done_mid);
-        assert!(mid > -300.0 && mid < 0.0);
-
+        assert!(!done_mid && mid > -300.0 && mid < 0.0);
         let (end, done_end) = step_ease_to(-500.0, 0.0, 0.24, 0.24);
-        assert!(done_end);
-        assert_eq!(end, 0.0);
+        assert!(done_end && end == 0.0);
     }
 
     #[test]
@@ -655,20 +548,16 @@ mod tests {
     fn jump_duration_scales_with_distance() {
         let short = jump_duration_secs(100.0);
         let long = jump_duration_secs(5000.0);
-        assert!(short >= 0.22);
-        assert!(long > short);
-        assert!(long <= 0.32); // 0.22 + 0.10 max
+        assert!(short >= 0.22 && long > short && long <= 0.32); // 0.22 + 0.10 max
     }
 
     #[test]
     fn jump_duration_has_minimum() {
-        let d = jump_duration_secs(0.0);
-        assert_eq!(d, 0.22);
+        assert_eq!(jump_duration_secs(0.0), 0.22);
     }
 
     #[test]
     fn jump_duration_has_maximum() {
-        let d = jump_duration_secs(100000.0);
-        assert_eq!(d, 0.32);
+        assert_eq!(jump_duration_secs(100000.0), 0.32);
     }
 }

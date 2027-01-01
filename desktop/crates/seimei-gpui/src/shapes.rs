@@ -199,14 +199,11 @@ pub fn working_badge_scale(frac: f32) -> f32 {
 
 /// Computes the inner polygon pixel size for `morph_loader` matching web/loading.css (`48->38, 40->30, 32->24`).
 pub fn morph_loader_inner_size(size: f32) -> f32 {
-    if size >= 44.0 {
-        38.0
-    } else if size >= 36.0 {
-        30.0
-    } else if size > 24.0 {
-        24.0
-    } else {
-        (size * 0.80).round().max(12.0)
+    match size {
+        s if s >= 44.0 => 38.0,
+        s if s >= 36.0 => 30.0,
+        s if s > 24.0 => 24.0,
+        s => (s * 0.80).round().max(12.0),
     }
 }
 
@@ -223,6 +220,15 @@ fn badge_frame(size: f32, canvas_el: impl IntoElement, glyph: Option<(Icon, f32)
         box_el = box_el.child(div().relative().child(icon(ic, ic_size, fg)));
     }
     box_el
+}
+
+fn frozen_polygon_canvas(pts: &'static [(f32, f32)], color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<Pixels>, _, window, _cx| paint_polygon(window, bounds, pts, color, 0.0, 1.0),
+    )
+    .size_full()
+    .into_any_element()
 }
 
 type PaintFn = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
@@ -368,24 +374,11 @@ pub fn shaped_badge(
     bg: Hsla,
     fg: Hsla,
     glyph: Option<(Icon, f32)>,
-    spinning: bool,
-    phase_ms: u32,
-    freeze_motion: bool,
+    _spinning: bool,
+    _phase_ms: u32,
+    _freeze_motion: bool,
 ) -> impl IntoElement {
-    let poly = polygon_for(shape_name);
-    let frozen = effective_reduced_motion(freeze_motion);
-    let _ = spinning;
-    let _ = phase_ms;
-    let _ = frozen;
-    let canvas_el: AnyElement = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            paint_polygon(window, bounds, poly, bg, 0.0, 1.0);
-        },
-    )
-    .size_full()
-    .into_any_element();
-    badge_frame(size, canvas_el, glyph, fg)
+    badge_frame(size, frozen_polygon_canvas(polygon_for(shape_name), bg), glyph, fg)
 }
 
 thread_local! {
@@ -447,14 +440,7 @@ pub fn morph_loader(size: f32, bg: Hsla, fg: Hsla, freeze_motion: bool) -> impl 
     let inner = morph_loader_inner_size(size);
     let frozen = effective_reduced_motion(freeze_motion);
     let shape_canvas: AnyElement = if frozen {
-        canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds: Bounds<Pixels>, _, window, _cx| {
-                paint_polygon(window, bounds, &LOADER_SHAPES[1], fg, 0.0, 1.0);
-            },
-        )
-        .size_full()
-        .into_any_element()
+        frozen_polygon_canvas(&LOADER_SHAPES[1], fg)
     } else {
         paced_anim_canvas(
             ElementId::Name(gpui::SharedString::from(format!("morph-loader-{}", size as u32))),
@@ -721,13 +707,7 @@ pub fn animated_chevron(
             let p1 = xform(12.0, 15.0);
             let p2 = xform(18.0, 9.0);
 
-            let mut pb = PathBuilder::stroke(px(stroke));
-            pb.move_to(point(px(p0.0), px(p0.1)));
-            pb.line_to(point(px(p1.0), px(p1.1)));
-            pb.line_to(point(px(p2.0), px(p2.1)));
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, color);
-            }
+            stroke_path(window, stroke, &[p0, p1, p2], color);
             let cap_r = stroke * 0.5;
             paint_round_cap(window, p0.0, p0.1, cap_r, color);
             paint_round_cap(window, p1.0, p1.1, cap_r, color);
@@ -809,38 +789,34 @@ fn paint_ring_bounds(
 }
 
 fn paint_rounded_segment(window: &mut gpui::Window, x0: f32, y0: f32, x1: f32, y1: f32, stroke: f32, color: Hsla) {
-    let mut pb = PathBuilder::stroke(px(stroke));
-    pb.move_to(point(px(x0), px(y0)));
-    pb.line_to(point(px(x1), px(y1)));
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
-    }
+    stroke_path(window, stroke, &[(x0, y0), (x1, y1)], color);
     paint_round_cap(window, x0, y0, stroke * 0.5, color);
     paint_round_cap(window, x1, y1, stroke * 0.5, color);
 }
 
-const CAP_UNIT: [(f32, f32); 12] = [
-    (1.0, 0.0),
-    (0.866_025_4, 0.5),
-    (0.5, 0.866_025_4),
-    (0.0, 1.0),
-    (-0.5, 0.866_025_4),
-    (-0.866_025_4, 0.5),
-    (-1.0, 0.0),
-    (-0.866_025_4, -0.5),
-    (-0.5, -0.866_025_4),
-    (0.0, -1.0),
-    (0.5, -0.866_025_4),
-    (0.866_025_4, -0.5),
-];
+fn stroke_path(window: &mut gpui::Window, stroke: f32, pts: &[(f32, f32)], color: Hsla) {
+    let mut pb = PathBuilder::stroke(px(stroke));
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let p = point(px(x), px(y));
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
+        }
+    }
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
 
 fn paint_round_cap(window: &mut gpui::Window, cx: f32, cy: f32, r: f32, color: Hsla) {
     if r <= 0.25 {
         return;
     }
     let mut pb = PathBuilder::fill();
-    for (i, &(ux, uy)) in CAP_UNIT.iter().enumerate() {
-        let p = point(px(cx + r * ux), px(cy + r * uy));
+    for i in 0..12 {
+        let a = i as f32 * TAU / 12.0;
+        let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
         if i == 0 {
             pb.move_to(p);
         } else {
@@ -866,26 +842,19 @@ fn paint_arc(
     round_caps: bool,
 ) {
     let steps = (((end - start).abs() / TAU) * 40.0).ceil().clamp(4.0, 40.0) as usize;
-    let mut pb = PathBuilder::stroke(px(stroke));
-    for i in 0..=steps {
-        let a = start + (end - start) * (i as f32 / steps as f32);
-        let (sin_a, cos_a) = a.sin_cos();
-        let p = point(px(cx + r * cos_a), px(cy + r * sin_a));
-        if i == 0 {
-            pb.move_to(p);
-        } else {
-            pb.line_to(p);
-        }
-    }
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
-    }
+    let pts: Vec<(f32, f32)> = (0..=steps)
+        .map(|i| {
+            let a = start + (end - start) * (i as f32 / steps as f32);
+            let (sin_a, cos_a) = a.sin_cos();
+            (cx + r * cos_a, cy + r * sin_a)
+        })
+        .collect();
+    stroke_path(window, stroke, &pts, color);
     if round_caps {
         let cap_r = stroke * 0.5;
-        let (ss, sc) = start.sin_cos();
-        let (es, ec) = end.sin_cos();
-        paint_round_cap(window, cx + r * sc, cy + r * ss, cap_r, color);
-        paint_round_cap(window, cx + r * ec, cy + r * es, cap_r, color);
+        paint_round_cap(window, pts[0].0, pts[0].1, cap_r, color);
+        let last = pts[pts.len() - 1];
+        paint_round_cap(window, last.0, last.1, cap_r, color);
     }
 }
 
@@ -904,33 +873,22 @@ fn paint_polygon(
     let oy: f32 = bounds.origin.y.into();
     let w: f32 = bounds.size.width.into();
     let h: f32 = bounds.size.height.into();
+    let (sin_a, cos_a) = angle.sin_cos();
+    let (cx, cy) = (ox + w * 0.5, oy + h * 0.5);
+    let (sw, sh) = (w * scale, h * scale);
     let mut pb = PathBuilder::fill();
-    if angle == 0.0 && scale == 1.0 {
-        let sx = w * 0.01;
-        let sy = h * 0.01;
-        for (i, &(nx, ny)) in pts.iter().enumerate() {
-            let p = point(px(ox + nx * sx), px(oy + ny * sy));
-            if i == 0 {
-                pb.move_to(p);
-            } else {
-                pb.line_to(p);
-            }
-        }
-    } else {
-        let cx = ox + w * 0.5;
-        let cy = oy + h * 0.5;
-        let (sin_a, cos_a) = angle.sin_cos();
-        let sw = w * scale;
-        let sh = h * scale;
-        for (i, &(nx, ny)) in pts.iter().enumerate() {
+    for (i, &(nx, ny)) in pts.iter().enumerate() {
+        let p = if angle == 0.0 && scale == 1.0 {
+            point(px(ox + nx * (w * 0.01)), px(oy + ny * (h * 0.01)))
+        } else {
             let lx = (nx * 0.01 - 0.5) * sw;
             let ly = (ny * 0.01 - 0.5) * sh;
-            let p = point(px(lx * cos_a - ly * sin_a + cx), px(lx * sin_a + ly * cos_a + cy));
-            if i == 0 {
-                pb.move_to(p);
-            } else {
-                pb.line_to(p);
-            }
+            point(px(lx * cos_a - ly * sin_a + cx), px(lx * sin_a + ly * cos_a + cy))
+        };
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
         }
     }
     pb.close();

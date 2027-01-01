@@ -9,7 +9,7 @@ use seimei_client::api::{ApiError, SeimeiClient, encode_path_segment};
 use seimei_client::auth::AuthMode;
 use seimei_client::device::{self, Pairing, Session};
 use seimei_client::format::now_secs;
-use seimei_client::models::{ConfigResponse, SearchHit};
+use seimei_client::models::{ConfigResponse, EventRecord, SearchHit};
 use serde_json::{Value, json};
 
 use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState, Tab};
@@ -142,6 +142,21 @@ impl SeimeiApp {
         cx.notify();
     }
 
+    fn finish_auth(&mut self, client: SeimeiClient, cx: &mut Context<Self>) {
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.state.authenticated = true;
+        self.state.auth_busy = false;
+        self.client = Some(client.clone());
+        self.load_initial_after_auth(client, cx);
+    }
+
+    fn fail_auth(&mut self, err: String, cx: &mut Context<Self>) {
+        self.state.auth_busy = false;
+        self.state.connecting = false;
+        self.state.auth_error = Some(err);
+        cx.notify();
+    }
+
     pub fn submit_password_login(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.state.auth_busy {
             return;
@@ -177,30 +192,18 @@ impl SeimeiApp {
         });
         self.spawn_bg(rx, cx, |app, res, cx| match res {
             Ok(Ok(client)) => {
-                app.auth_gen = app.auth_gen.wrapping_add(1);
                 app.login_password_input.update(cx, |i, cx| i.set_value(String::new(), cx));
-                app.state.authenticated = true;
-                app.state.auth_busy = false;
-                app.client = Some(client.clone());
                 app.persist_session(&client);
-                app.load_initial_after_auth(client, cx);
+                app.finish_auth(client, cx);
             }
             Ok(Err(err)) => {
                 let is_401 = matches!(err, ApiError::Unauthorized | ApiError::Status(401, _));
-                app.state.auth_busy = false;
-                app.state.connecting = false;
-                app.state.auth_error = Some(err.to_string());
                 if is_401 {
                     login::request_password_refocus();
                 }
-                cx.notify();
+                app.fail_auth(err.to_string(), cx);
             }
-            Err(e) => {
-                app.state.auth_busy = false;
-                app.state.connecting = false;
-                app.state.auth_error = Some(e);
-                cx.notify();
-            }
+            Err(e) => app.fail_auth(e, cx),
         });
     }
 
@@ -247,24 +250,15 @@ impl SeimeiApp {
             let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
             Ok((base, session))
         });
-
         self.spawn_bg(rx, cx, |app, res, cx| match res {
             Ok((base, session)) => {
                 app.login_code_input.update(cx, |i, cx| i.set_value(String::new(), cx));
                 app.host.start(&app.runtime, session.clone());
                 app.device_session = Some(session.clone());
                 let client = SeimeiClient::new(base, AuthMode::device(session));
-                app.state.authenticated = true;
-                app.state.auth_busy = false;
-                app.client = Some(client.clone());
-                app.load_initial_after_auth(client, cx);
+                app.finish_auth(client, cx);
             }
-            Err(e) => {
-                app.state.auth_busy = false;
-                app.state.connecting = false;
-                app.state.auth_error = Some(e);
-                cx.notify();
-            }
+            Err(e) => app.fail_auth(e, cx),
         });
     }
 
@@ -274,18 +268,38 @@ impl SeimeiApp {
 
     // ---------- watches, gallery, lightbox, downloads ----------
 
+    fn spawn_api<T, F>(
+        &mut self,
+        fut: F,
+        cx: &mut Context<Self>,
+        on_ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        on_err: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        self.spawn_call(cx, async move { Ok::<_, String>(fut.await) }, move |app, res, cx| match res {
+            Ok(Ok(v)) => on_ok(app, v, cx),
+            Ok(Err(err)) => {
+                if let Some(msg) = app.handle_api_error(err, cx) {
+                    on_err(app, msg, cx);
+                }
+            }
+            Err(e) => on_err(app, e, cx),
+        });
+    }
+
+    fn is_current_sheet(&self, req_gen: u64, sheet: &ActiveSheet) -> bool {
+        self.state.sheet_req_gen == req_gen && self.state.sheet.as_ref() == Some(sheet)
+    }
+
     pub fn refresh_watches(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
         if self.state.watches.is_empty() {
             self.state.watches_loading = true;
             cx.notify();
         }
-        let rx = self.runtime.dispatch(async move {
-            match c.watches_or_panels().await {
-                Ok(v) => Ok(Ok(v)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
+        let rx = self.runtime.dispatch(async move { Ok::<_, String>(c.watches_or_panels().await) });
         self.spawn_bg(rx, cx, move |app, res, cx| {
             app.state.watches_loading = false;
             match res {
@@ -307,63 +321,48 @@ impl SeimeiApp {
         let wid = id.clone();
         self.state.sheet = None;
         cx.notify();
-        let rx = self.runtime.dispatch(async move {
-            match c.panel_action("watches", "remove", serde_json::json!({ "id": wid.clone() })).await {
-                Ok(_) => Ok(Ok(())),
-                Err(_) => match c.watch_remove(&wid).await {
-                    Ok(_) => Ok(Ok(())),
-                    Err(e) => Ok(Err(e)),
-                },
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(())) => {
+        self.spawn_api(
+            async move {
+                match c.panel_action("watches", "remove", serde_json::json!({ "id": wid.clone() })).await {
+                    Ok(_) => Ok(()),
+                    Err(_) => c.watch_remove(&wid).await.map(|_| ()),
+                }
+            },
+            cx,
+            move |app, (), cx| {
                 app.state.watches.retain(|w| w.id != id);
                 app.show_snack("Removed".into(), None, cx);
                 app.refresh_watches(cx);
-            }
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(msg, None, cx);
-                }
-            }
-            Err(e) => app.show_snack(e, None, cx),
-        });
+            },
+            |app, msg, cx| app.show_snack(msg, None, cx),
+        );
     }
 
     pub fn refresh_gallery(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        let rx = self.runtime.dispatch(async move {
-            match c.gallery().await {
-                Ok(v) => Ok(Ok(v)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(mut v)) => {
+        self.spawn_api(
+            async move { c.gallery().await },
+            cx,
+            |app, mut v, cx| {
                 if let Value::Array(items) = v["items"].take() {
-                    let imgs: Vec<String> = items
-                        .iter()
-                        .filter(|it| it["type"].as_str() == Some("image"))
-                        .filter_map(|it| it["file"].as_str().map(|f| format!("api/files/{f}?w=thumb")))
-                        .collect();
+                    let imgs = items.iter().filter(|it| it["type"].as_str() == Some("image"));
+                    let thumb = |it: &Value| it["file"].as_str().map(|f| format!("api/files/{f}?w=thumb"));
+                    let imgs: Vec<String> = imgs.filter_map(thumb).collect();
                     app.state.gallery = items;
                     app.prefetch_media(imgs, cx);
                     cx.notify();
                 }
-            }
-            Ok(Err(err)) => {
-                let _ = app.handle_api_error(err, cx);
-            }
-            Err(_) => {}
-        });
+            },
+            |_, _, _| {},
+        );
     }
 
     pub fn open_lightbox(&mut self, full_path: String, thumb_path: Option<String>, cx: &mut Context<Self>) {
-        let download_path = if full_path.contains('?') {
-            if full_path.contains("download=1") { full_path.clone() } else { format!("{full_path}&download=1") }
+        let sep = if full_path.contains('?') { '&' } else { '?' };
+        let download_path = if sep == '&' && full_path.contains("download=1") {
+            full_path.clone()
         } else {
-            format!("{full_path}?download=1")
+            format!("{full_path}{sep}download=1")
         };
         let mut lb = LightboxState::new(full_path.clone(), thumb_path, download_path);
         lb.full_url = Some(full_path.clone());
@@ -382,9 +381,10 @@ impl SeimeiApp {
     ) where
         F: std::future::Future<Output = Result<u64, ApiError>> + Send + 'static,
     {
-        let rx = self.runtime.dispatch(async move { Ok(fut.await.map(|_| dest)) });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => {
+        self.spawn_api(
+            async move { fut.await.map(|_| dest) },
+            cx,
+            move |app, path, cx| {
                 if let Some((ok_msg, err_saved)) = open_file_msgs {
                     match seimei_client::run::open(&path.to_string_lossy()) {
                         Ok(()) => app.show_snack(ok_msg, None, cx),
@@ -394,14 +394,9 @@ impl SeimeiApp {
                     let _ = seimei_client::run::open(&path.parent().unwrap_or(&path).to_string_lossy());
                     app.show_snack(format!("Saved {}", path.display()), None, cx);
                 }
-            }
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("{err_prefix}: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("{err_prefix}: {e}"), None, cx),
-        });
+            },
+            move |app, msg, cx| app.show_snack(format!("{err_prefix}: {msg}"), None, cx),
+        );
     }
 
     /// Downloads an uploaded file from the Files gallery through the authenticated client and opens it locally.
@@ -484,12 +479,7 @@ impl SeimeiApp {
         self.state.pair_error = None;
         cx.notify();
 
-        let rx = self.runtime.dispatch(async move {
-            match c.device_pair().await {
-                Ok(v) => Ok(Ok(v)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
+        let rx = self.runtime.dispatch(async move { Ok::<_, String>(c.device_pair().await) });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(Ok(v)) => {
                 let code = v["code"].as_str().unwrap_or("").to_string();
@@ -505,30 +495,25 @@ impl SeimeiApp {
                     }
                     cx.notify();
                 } else {
-                    let msg = "Server returned an empty pairing code.".to_string();
-                    app.state.pair_error = Some(msg.clone());
-                    app.show_snack(msg, None, cx);
+                    app.set_pair_error("Server returned an empty pairing code.".into(), cx);
                 }
             }
             Ok(Err(ApiError::Status(403, server_msg))) => {
-                let msg = pair_403_message(is_device_auth, &server_msg);
-                app.state.pair_error = Some(msg.clone());
-                app.show_snack(msg, None, cx);
-                cx.notify();
+                app.set_pair_error(pair_403_message(is_device_auth, &server_msg), cx);
             }
             Ok(Err(err)) => {
                 if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.state.pair_error = Some(msg.clone());
-                    app.show_snack(msg, None, cx);
-                    cx.notify();
+                    app.set_pair_error(msg, cx);
                 }
             }
-            Err(e) => {
-                app.state.pair_error = Some(e.clone());
-                app.show_snack(e, None, cx);
-                cx.notify();
-            }
+            Err(e) => app.set_pair_error(e, cx),
         });
+    }
+
+    fn set_pair_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.state.pair_error = Some(msg.clone());
+        self.show_snack(msg, None, cx);
+        cx.notify();
     }
 
     fn start_pair_countdown(&self, expected_exp: f64, cx: &mut Context<Self>) {
@@ -585,7 +570,6 @@ impl SeimeiApp {
     pub fn load_server_config(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
         self.state.sheet_req_gen = self.state.sheet_req_gen.wrapping_add(1);
-        let req_gen = self.state.sheet_req_gen;
 
         self.state.config_saving = false;
         self.state.config_error = None;
@@ -596,41 +580,33 @@ impl SeimeiApp {
         config_editor::clear_form_input_cache();
         cx.notify();
 
-        let rx = self.runtime.dispatch(async move {
-            match c.config_get_typed().await {
-                Ok(resp) => Ok(Ok(resp)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            if app.state.sheet_req_gen != req_gen || !matches!(app.state.sheet, Some(ActiveSheet::ServerConfig)) {
-                return;
-            }
-            match res {
-                Ok(Ok(resp)) => {
-                    app.state.config_form_draft = config_editor::make_form_draft(&resp.config);
-                    if app.state.config_open_sections.is_empty() {
-                        app.state.config_open_sections.insert("server".into());
-                    }
-                    app.config_toml_input.update(cx, |i, cx| i.set_value(resp.toml.clone(), cx));
-                    app.state.config_resp = Some(resp);
-                    app.state.config_dirty = false;
-                    app.state.config_error = None;
-                    config_editor::clear_form_input_cache();
-                    cx.notify();
+        let req_gen = self.state.sheet_req_gen;
+        self.spawn_api(
+            async move { c.config_get_typed().await },
+            cx,
+            move |app, resp, cx| {
+                if !app.is_current_sheet(req_gen, &ActiveSheet::ServerConfig) {
+                    return;
                 }
-                Ok(Err(err)) => {
-                    if let Some(msg) = app.handle_api_error(err, cx) {
-                        app.state.config_error = Some(msg);
-                        cx.notify();
-                    }
+                app.state.config_form_draft = config_editor::make_form_draft(&resp.config);
+                if app.state.config_open_sections.is_empty() {
+                    app.state.config_open_sections.insert("server".into());
                 }
-                Err(e) => {
-                    app.state.config_error = Some(e);
-                    cx.notify();
+                app.config_toml_input.update(cx, |i, cx| i.set_value(resp.toml.clone(), cx));
+                app.state.config_resp = Some(resp);
+                app.state.config_dirty = false;
+                app.state.config_error = None;
+                config_editor::clear_form_input_cache();
+                cx.notify();
+            },
+            move |app, msg, cx| {
+                if !app.is_current_sheet(req_gen, &ActiveSheet::ServerConfig) {
+                    return;
                 }
-            }
-        });
+                app.state.config_error = Some(msg);
+                cx.notify();
+            },
+        );
     }
 
     /// Switches ServerConfig between Form mode and Raw TOML mode with two-way draft sync.
@@ -698,77 +674,70 @@ impl SeimeiApp {
 
         let req_gen = self.state.sheet_req_gen;
         let c_theme = c.clone();
-        let rx = self.runtime.dispatch(async move {
-            match c.put_config(payload).await {
-                Ok(resp) => {
-                    let theme_changed = resp["changed"].as_array().is_some_and(|arr| {
-                        arr.iter().filter_map(Value::as_str).any(|k| k == "theme" || k.starts_with("theme."))
-                    });
-                    let fresh_theme = if theme_changed { c_theme.me().await.ok().and_then(|m| m.theme) } else { None };
-                    Ok(Ok((resp, fresh_theme)))
+        self.spawn_api(
+            async move {
+                let resp = c.put_config(payload).await?;
+                let theme_changed = resp["changed"].as_array().is_some_and(|arr| {
+                    arr.iter().filter_map(Value::as_str).any(|k| k == "theme" || k.starts_with("theme."))
+                });
+                let fresh_theme = if theme_changed { c_theme.me().await.ok().and_then(|m| m.theme) } else { None };
+                Ok((resp, fresh_theme))
+            },
+            cx,
+            move |app, (resp, fresh_theme), cx| {
+                app.state.config_saving = false;
+                if app.state.sheet_req_gen != req_gen {
+                    return;
                 }
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            app.state.config_saving = false;
-            if app.state.sheet_req_gen != req_gen {
-                return;
-            }
-            match res {
-                Ok(Ok((resp, fresh_theme))) => {
-                    let restart_required = resp["restart_required"].as_bool().unwrap_or(false);
-                    let changed: Vec<String> = resp["changed"]
-                        .as_array()
-                        .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
-                        .unwrap_or_default();
-                    if let Ok(parsed) = serde_json::from_value::<ConfigResponse>(resp.clone()) {
-                        if !parsed.toml.is_empty() {
-                            app.config_toml_input.update(cx, |i, cx| i.set_value(parsed.toml.clone(), cx));
-                        }
-                        app.state.config_form_draft = config_editor::make_form_draft(&parsed.config);
-                        app.state.config_resp = Some(parsed);
-                        config_editor::clear_form_input_cache();
+                let restart_required = resp["restart_required"].as_bool().unwrap_or(false);
+                let changed: Vec<String> = resp["changed"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default();
+                if let Ok(parsed) = serde_json::from_value::<ConfigResponse>(resp.clone()) {
+                    if !parsed.toml.is_empty() {
+                        app.config_toml_input.update(cx, |i, cx| i.set_value(parsed.toml.clone(), cx));
                     }
-                    app.state.config_dirty = false;
-                    let banner = if restart_required {
-                        if changed.is_empty() {
-                            "Saved. Restart the server for changes to take effect.".to_string()
-                        } else {
-                            format!("Saved ({}). Restart the server to apply changes.", changed.join(", "))
-                        }
-                    } else if changed.is_empty() {
-                        "No changes to save.".to_string()
+                    app.state.config_form_draft = config_editor::make_form_draft(&parsed.config);
+                    app.state.config_resp = Some(parsed);
+                    config_editor::clear_form_input_cache();
+                }
+                app.state.config_dirty = false;
+                let banner = if restart_required {
+                    if changed.is_empty() {
+                        "Saved. Restart the server for changes to take effect.".to_string()
                     } else {
-                        format!("Saved and applied live ({}).", changed.join(", "))
-                    };
-                    app.state.config_status_msg = Some((banner, restart_required));
-                    app.state.server_config = Some(json!({
-                        "restart_required": restart_required,
-                        "saved_live": !restart_required,
-                        "changed": changed,
-                    }));
-                    app.state.config_error = None;
-                    if let Some(st) = fresh_theme {
-                        app.state.server_theme = Some(st);
-                        app.theme_dirty = true;
+                        format!("Saved ({}). Restart the server to apply changes.", changed.join(", "))
                     }
-                    let snack_text = if restart_required { "Saved (restart required)" } else { "Config saved" };
-                    app.show_snack(snack_text.into(), None, cx);
-                    cx.notify();
+                } else if changed.is_empty() {
+                    "No changes to save.".to_string()
+                } else {
+                    format!("Saved and applied live ({}).", changed.join(", "))
+                };
+                app.state.config_status_msg = Some((banner, restart_required));
+                app.state.server_config = Some(json!({
+                    "restart_required": restart_required,
+                    "saved_live": !restart_required,
+                    "changed": changed,
+                }));
+                app.state.config_error = None;
+                if let Some(st) = fresh_theme {
+                    app.state.server_theme = Some(st);
+                    app.theme_dirty = true;
                 }
-                Ok(Err(err)) => {
-                    if let Some(msg) = app.handle_api_error(err, cx) {
-                        app.state.config_error = Some(msg);
-                        cx.notify();
-                    }
+                let snack_text = if restart_required { "Saved (restart required)" } else { "Config saved" };
+                app.show_snack(snack_text.into(), None, cx);
+                cx.notify();
+            },
+            move |app, msg, cx| {
+                app.state.config_saving = false;
+                if app.state.sheet_req_gen != req_gen {
+                    return;
                 }
-                Err(e) => {
-                    app.state.config_error = Some(e);
-                    cx.notify();
-                }
-            }
-        });
+                app.state.config_error = Some(msg);
+                cx.notify();
+            },
+        );
     }
 
     // ---------- search & sheets ----------
@@ -817,40 +786,33 @@ impl SeimeiApp {
         self.state.search_error = None;
         cx.notify();
         let append = before.is_some();
-        let rx = self.runtime.dispatch(async move {
-            match c.search(&q, before).await {
-                Ok(r) => Ok(Ok(r)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            if app.state.search_gen != req_gen {
-                return;
-            }
-            app.state.search_loading = false;
-            match res {
-                Ok(Ok(r)) => {
-                    if append {
-                        app.state.search_hits.extend(r.hits);
-                    } else {
-                        app.state.search_hits = r.hits;
-                    }
-                    app.state.search_more = r.more;
-                    app.state.search_error = None;
+        self.spawn_api(
+            async move { c.search(&q, before).await },
+            cx,
+            move |app, r, cx| {
+                if app.state.search_gen != req_gen {
+                    return;
                 }
-                Ok(Err(err)) => {
-                    if let Some(msg) = app.handle_api_error(err, cx) {
-                        app.state.search_error = Some(msg.clone());
-                        app.show_snack(format!("Search failed: {msg}"), None, cx);
-                    }
+                app.state.search_loading = false;
+                if append {
+                    app.state.search_hits.extend(r.hits);
+                } else {
+                    app.state.search_hits = r.hits;
                 }
-                Err(e) => {
-                    app.state.search_error = Some(e.clone());
-                    app.show_snack(format!("Search failed: {e}"), None, cx);
+                app.state.search_more = r.more;
+                app.state.search_error = None;
+                cx.notify();
+            },
+            move |app, msg, cx| {
+                if app.state.search_gen != req_gen {
+                    return;
                 }
-            }
-            cx.notify();
-        });
+                app.state.search_loading = false;
+                app.state.search_error = Some(msg.clone());
+                app.show_snack(format!("Search failed: {msg}"), None, cx);
+                cx.notify();
+            },
+        );
     }
 
     /// Jumps from a search hit into the matching Chat, Trajectory, Thread, or Worker timeline and flashes the message.
@@ -905,76 +867,66 @@ impl SeimeiApp {
             cx.notify();
             return;
         }
-        let rx = self.runtime.dispatch(async move {
-            let mut pages = Vec::new();
-            for _ in 0..6 {
-                let hist = match c.history(Some(cursor), 200).await {
-                    Ok(h) => h,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if hist.events.is_empty() {
-                    break;
+        self.spawn_call(
+            cx,
+            async move {
+                let mut pages = Vec::new();
+                for _ in 0..6 {
+                    let hist = c.history(Some(cursor), 200).await.map_err(|e| e.to_string())?;
+                    if hist.events.is_empty() {
+                        break;
+                    }
+                    let oldest = hist.events.first().map(|e| e.id).unwrap_or(0);
+                    let found = hist.events.iter().any(|e| e.id == target_id);
+                    pages.push(hist.events);
+                    if found || oldest == 0 || oldest >= cursor {
+                        break;
+                    }
+                    cursor = oldest;
                 }
-                let oldest = hist.events.first().map(|e| e.id).unwrap_or(0);
-                let found = hist.events.iter().any(|e| e.id == target_id);
-                pages.push(hist.events);
-                if found || oldest == 0 || oldest >= cursor {
-                    break;
+                let total: usize = pages.iter().map(Vec::len).sum();
+                let mut collected = Vec::with_capacity(total);
+                for mut page in pages.into_iter().rev() {
+                    collected.append(&mut page);
                 }
-                cursor = oldest;
-            }
-            let total: usize = pages.iter().map(Vec::len).sum();
-            let mut collected = Vec::with_capacity(total);
-            for mut page in pages.into_iter().rev() {
-                collected.append(&mut page);
-            }
-            Ok(Ok(collected))
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            if let Ok(Ok(older)) = res
-                && !older.is_empty()
-            {
-                app.record_approval_outcomes(&older);
-                let imgs = super::collect_event_images(&older);
-                let existing_first = app.state.events.first().map(|e| e.id).unwrap_or(u64::MAX);
-                let mut prepend: Vec<_> = older.into_iter().filter(|e| e.id < existing_first).collect();
-                prepend.append(&mut app.state.events);
-                app.state.events = prepend;
-                app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                if !imgs.is_empty() {
-                    app.prefetch_media(imgs, cx);
+                Ok::<_, String>(collected)
+            },
+            move |app, res, cx| {
+                if let Ok(older) = res
+                    && !older.is_empty()
+                {
+                    app.record_approval_outcomes(&older);
+                    let imgs = super::collect_event_images(&older);
+                    let existing_first = app.state.events.first().map(|e| e.id).unwrap_or(u64::MAX);
+                    let mut prepend: Vec<_> = older.into_iter().filter(|e| e.id < existing_first).collect();
+                    prepend.append(&mut app.state.events);
+                    app.state.events = prepend;
+                    app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                    if !imgs.is_empty() {
+                        app.prefetch_media(imgs, cx);
+                    }
                 }
-            }
-            app.state.flash_event_id = Some(target_id);
-            app.state.flash_until = Some(Instant::now() + Duration::from_millis(1400));
-            app.expand_trace_and_scroll_to_chat_event(target_id, is_traj);
-            app.schedule_chat_flash_clear(target_id, cx);
-            cx.notify();
-        });
+                app.state.flash_event_id = Some(target_id);
+                app.state.flash_until = Some(Instant::now() + Duration::from_millis(1400));
+                app.expand_trace_and_scroll_to_chat_event(target_id, is_traj);
+                app.schedule_chat_flash_clear(target_id, cx);
+                cx.notify();
+            },
+        );
     }
 
     fn expand_trace_and_scroll_to_chat_event(&mut self, target_id: u64, is_traj: bool) {
-        if let Some(ev) = self.state.events.iter().find(|e| e.id == target_id)
-            && let Some(tid) = ev.turn_id
-        {
+        let events = &self.state.events;
+        if let Some(tid) = events.iter().find(|e| e.id == target_id).and_then(|e| e.turn_id) {
             self.state.expanded_traces.insert(tid);
-            if let Some(final_id) = self
-                .state
-                .events
-                .iter()
-                .find(|e| e.kind == "turn_done" && (e.turn_id == Some(tid) || e.merged_turn_ids.contains(&tid)))
-                .and_then(|e| e.u64_field("final_id"))
-            {
+            let is_done =
+                |e: &EventRecord| e.kind == "turn_done" && (e.turn_id == Some(tid) || e.merged_turn_ids.contains(&tid));
+            if let Some(final_id) = events.iter().find(|e| is_done(e)).and_then(|e| e.u64_field("final_id")) {
                 self.state.expanded_traces.insert(final_id);
             }
         }
-        let lane_events: Vec<u64> = self
-            .state
-            .events
-            .iter()
-            .filter(|e| if is_traj { e.is_trajectory() } else { !e.is_trajectory() })
-            .map(|e| e.id)
-            .collect();
+        let keep = |e: &EventRecord| e.is_trajectory() == is_traj;
+        let lane_events: Vec<u64> = events.iter().filter(|e| keep(e)).map(|e| e.id).collect();
         if let Some(pos) = lane_events.iter().position(|&id| id == target_id) {
             let frac = pos as f32 / lane_events.len().max(1) as f32;
             let (key, handle) = if is_traj {
@@ -1025,30 +977,23 @@ impl SeimeiApp {
             ActiveSheet::AuditLog => {
                 self.state.audit_expanded.clear();
                 if let Some(c) = self.client.clone() {
-                    let rx = self.runtime.dispatch(async move {
-                        match c.audit_typed(300).await {
-                            Ok(resp) => Ok(Ok(resp.calls)),
-                            Err(e) => Ok(Err(e)),
-                        }
-                    });
-                    self.spawn_bg(rx, cx, move |app, res, cx| {
-                        if app.state.sheet_req_gen != req_gen || !matches!(app.state.sheet, Some(ActiveSheet::AuditLog))
-                        {
-                            return;
-                        }
-                        match res {
-                            Ok(Ok(calls)) => {
-                                app.state.audit_calls = calls;
-                                cx.notify();
+                    self.spawn_api(
+                        async move { c.audit_typed(300).await.map(|resp| resp.calls) },
+                        cx,
+                        move |app, calls, cx| {
+                            if !app.is_current_sheet(req_gen, &ActiveSheet::AuditLog) {
+                                return;
                             }
-                            Ok(Err(err)) => {
-                                if let Some(msg) = app.handle_api_error(err, cx) {
-                                    app.show_snack(format!("Couldn't load activity log: {msg}"), None, cx);
-                                }
+                            app.state.audit_calls = calls;
+                            cx.notify();
+                        },
+                        move |app, msg, cx| {
+                            if !app.is_current_sheet(req_gen, &ActiveSheet::AuditLog) {
+                                return;
                             }
-                            Err(e) => app.show_snack(format!("Couldn't load activity log: {e}"), None, cx),
-                        }
-                    });
+                            app.show_snack(format!("Couldn't load activity log: {msg}"), None, cx);
+                        },
+                    );
                 }
             }
             ActiveSheet::Devices => {
@@ -1057,75 +1002,70 @@ impl SeimeiApp {
                 self.state.pair_error = None;
                 self.state.app_info = None;
                 if let Some(c) = self.client.clone() {
-                    let rx = self.runtime.dispatch(async move {
-                        let (app_res, devs_res) = tokio::join!(c.app_info(), c.devices());
-                        Ok((app_res.ok(), devs_res))
-                    });
-                    self.spawn_bg(rx, cx, move |app, res, cx| {
-                        if app.state.sheet_req_gen != req_gen || !matches!(app.state.sheet, Some(ActiveSheet::Devices))
-                        {
-                            return;
-                        }
-                        match res {
-                            Ok((app_info, Ok(list))) => {
-                                app.state.app_info = app_info;
-                                app.state.devices = list;
-                                cx.notify();
+                    self.spawn_call(
+                        cx,
+                        async move {
+                            let (app_res, devs_res) = tokio::join!(c.app_info(), c.devices());
+                            Ok::<_, String>((app_res.ok(), devs_res))
+                        },
+                        move |app, res, cx| {
+                            if !app.is_current_sheet(req_gen, &ActiveSheet::Devices) {
+                                return;
                             }
-                            Ok((app_info, Err(err))) => {
-                                app.state.app_info = app_info;
-                                if let Some(msg) = app.handle_api_error(err, cx) {
-                                    app.state.pair_error = Some(msg.clone());
-                                    app.show_snack(msg, None, cx);
+                            match res {
+                                Ok((app_info, Ok(list))) => {
+                                    app.state.app_info = app_info;
+                                    app.state.devices = list;
                                     cx.notify();
                                 }
+                                Ok((app_info, Err(err))) => {
+                                    app.state.app_info = app_info;
+                                    if let Some(msg) = app.handle_api_error(err, cx) {
+                                        app.set_pair_error(msg, cx);
+                                    }
+                                }
+                                Err(e) => app.set_pair_error(e, cx),
                             }
-                            Err(e) => {
-                                app.state.pair_error = Some(e.clone());
-                                app.show_snack(e, None, cx);
-                                cx.notify();
-                            }
-                        }
-                    });
+                        },
+                    );
                 }
             }
             ActiveSheet::Secrets => {
                 if let Some(c) = self.client.clone() {
-                    let rx = self.runtime.dispatch(async move {
-                        match c.secrets().await {
-                            Ok(list) => Ok(Ok(list)),
-                            Err(e) => Ok(Err(e)),
-                        }
-                    });
-                    self.spawn_bg(rx, cx, move |app, res, cx| {
-                        if app.state.sheet_req_gen != req_gen || !matches!(app.state.sheet, Some(ActiveSheet::Secrets))
-                        {
-                            return;
-                        }
-                        match res {
-                            Ok(Ok(list)) => {
-                                app.state.secrets = list;
-                                cx.notify();
+                    self.spawn_api(
+                        async move { c.secrets().await },
+                        cx,
+                        move |app, list, cx| {
+                            if !app.is_current_sheet(req_gen, &ActiveSheet::Secrets) {
+                                return;
                             }
-                            Ok(Err(err)) => {
-                                if let Some(msg) = app.handle_api_error(err, cx) {
-                                    app.show_snack(format!("Couldn't load secrets: {msg}"), None, cx);
-                                }
+                            app.state.secrets = list;
+                            cx.notify();
+                        },
+                        move |app, msg, cx| {
+                            if !app.is_current_sheet(req_gen, &ActiveSheet::Secrets) {
+                                return;
                             }
-                            Err(e) => app.show_snack(format!("Couldn't load secrets: {e}"), None, cx),
-                        }
-                    });
+                            app.show_snack(format!("Couldn't load secrets: {msg}"), None, cx);
+                        },
+                    );
                 }
             }
             ActiveSheet::DetailInfo => {
                 if let (Some(c), Some(detail)) = (self.client.clone(), self.state.detail.as_ref()) {
-                    match &detail.kind {
-                        DetailKind::Thread(id) => {
-                            let tid = id.clone();
-                            let rx = self
-                                .runtime
-                                .dispatch(async move { c.thread_metrics(&tid).await.map_err(|e| e.to_string()) });
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
+                    let (id, thread) = match &detail.kind {
+                        DetailKind::Thread(id) => (id.clone(), true),
+                        DetailKind::Worker(id) => (id.clone(), false),
+                        _ => (String::new(), false),
+                    };
+                    if !id.is_empty() {
+                        self.spawn_call(
+                            cx,
+                            async move {
+                                (if thread { c.thread_metrics(&id).await } else { c.worker_metrics(&id).await })
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |app, res, cx| {
                                 if app.state.sheet_req_gen != req_gen {
                                     return;
                                 }
@@ -1135,26 +1075,8 @@ impl SeimeiApp {
                                     d.metrics = Some(v["metrics"].clone());
                                     cx.notify();
                                 }
-                            });
-                        }
-                        DetailKind::Worker(id) => {
-                            let wid = id.clone();
-                            let rx = self
-                                .runtime
-                                .dispatch(async move { c.worker_metrics(&wid).await.map_err(|e| e.to_string()) });
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
-                                if app.state.sheet_req_gen != req_gen {
-                                    return;
-                                }
-                                if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
-                                    && !v["metrics"].is_null()
-                                {
-                                    d.metrics = Some(v["metrics"].clone());
-                                    cx.notify();
-                                }
-                            });
-                        }
-                        _ => {}
+                            },
+                        );
                     }
                 }
             }
@@ -1174,54 +1096,45 @@ impl SeimeiApp {
         self.state.local_file_data = None;
         self.state.sheet = Some(ActiveSheet::LocalFile { path: path.clone(), start, end });
         if let Some(c) = self.client.clone() {
-            let rx = self.runtime.dispatch(async move {
-                match c.local_file_preview_typed(&path).await {
-                    Ok(resp) => Ok(Ok(resp)),
-                    Err(e) => Ok(Err(e)),
-                }
-            });
-            self.spawn_bg(rx, cx, move |app, res, cx| {
-                if app.state.sheet_req_gen != req_gen {
-                    return;
-                }
-                match res {
-                    Ok(Ok(resp)) => {
-                        if resp.kind == "image" {
-                            let raw = super::local_image_api_path(&resp.path);
-                            let enc: String = url::form_urlencoded::byte_serialize(resp.path.as_bytes()).collect();
-                            let dl = format!("api/local?raw=1&download=1&path={enc}");
-                            app.state.sheet = None;
-                            let mut lb = LightboxState::new(raw.clone(), Some(raw.clone()), dl);
-                            lb.full_url = Some(raw.clone());
-                            app.state.lightbox = Some(lb);
-                            app.prefetch_media(vec![raw], cx);
-                            cx.notify();
-                            return;
-                        }
-                        app.state.local_file_resp = Some(resp);
-                        if start > 0 {
-                            secondary::scroll_local_file_to_line(start);
-                        } else {
-                            // Reset the shared scroll handle when opening a file from the top,
-                            // otherwise the previous file's scroll position leaks through.
-                            crate::smooth_scroll::cancel(crate::smooth_scroll::LOCAL_FILE);
-                            let handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::LOCAL_FILE);
-                            handle.set_offset(point(px(0.0), px(0.0)));
-                        }
+            self.spawn_api(
+                async move { c.local_file_preview_typed(&path).await },
+                cx,
+                move |app, resp, cx| {
+                    if app.state.sheet_req_gen != req_gen {
+                        return;
+                    }
+                    if resp.kind == "image" {
+                        let raw = super::local_image_api_path(&resp.path);
+                        let enc: String = url::form_urlencoded::byte_serialize(resp.path.as_bytes()).collect();
+                        let dl = format!("api/local?raw=1&download=1&path={enc}");
+                        app.state.sheet = None;
+                        let mut lb = LightboxState::new(raw.clone(), Some(raw.clone()), dl);
+                        lb.full_url = Some(raw.clone());
+                        app.state.lightbox = Some(lb);
+                        app.prefetch_media(vec![raw], cx);
                         cx.notify();
+                        return;
                     }
-                    Ok(Err(err)) => {
-                        if let Some(msg) = app.handle_api_error(err, cx) {
-                            app.state.local_file_data = Some(json!({ "error": msg }));
-                            cx.notify();
-                        }
+                    app.state.local_file_resp = Some(resp);
+                    if start > 0 {
+                        secondary::scroll_local_file_to_line(start);
+                    } else {
+                        // Reset the shared scroll handle when opening a file from the top,
+                        // otherwise the previous file's scroll position leaks through.
+                        crate::smooth_scroll::cancel(crate::smooth_scroll::LOCAL_FILE);
+                        let handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::LOCAL_FILE);
+                        handle.set_offset(point(px(0.0), px(0.0)));
                     }
-                    Err(e) => {
-                        app.state.local_file_data = Some(json!({ "error": e }));
-                        cx.notify();
+                    cx.notify();
+                },
+                move |app, msg, cx| {
+                    if app.state.sheet_req_gen != req_gen {
+                        return;
                     }
-                }
-            });
+                    app.state.local_file_data = Some(json!({ "error": msg }));
+                    cx.notify();
+                },
+            );
         }
         cx.notify();
     }
@@ -1237,14 +1150,11 @@ impl SeimeiApp {
             let temp_path = artifacts_dir(&self.data_dir).join(sanitized_artifact_filename(&id, &title, &kind));
             let enc = encode_path_segment(&id);
             let rx = self.runtime.dispatch(async move {
-                match c.download_to_file(&format!("api/artifacts/{enc}"), &temp_path).await {
-                    Ok(_) => {
-                        let bytes = tokio::fs::read(&temp_path).await.map_err(|e| e.to_string())?;
-                        let src = String::from_utf8_lossy(&bytes).into_owned();
-                        Ok(Ok((src, temp_path)))
-                    }
-                    Err(e) => Ok(Err(e)),
+                if let Err(e) = c.download_to_file(&format!("api/artifacts/{enc}"), &temp_path).await {
+                    return Ok(Err(e));
                 }
+                let bytes = tokio::fs::read(&temp_path).await.map_err(|e| e.to_string())?;
+                Ok(Ok((String::from_utf8_lossy(&bytes).into_owned(), temp_path)))
             });
             self.spawn_bg(rx, cx, move |app, res, cx| {
                 if app.state.sheet_req_gen != req_gen {
@@ -1275,21 +1185,12 @@ impl SeimeiApp {
         let safe = sanitize_filename(&title, "artifact", Some(ext));
         let dest = downloads_dir(&self.data_dir).join(&safe);
         let dest_c = dest.clone();
-        let rx = self.runtime.dispatch(async move {
-            match c.artifact_download(&id, Some(&title), &dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => app.show_snack(format!("Saved {}", path.display()), None, cx),
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Save failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Save failed: {e}"), None, cx),
-        });
+        self.spawn_api(
+            async move { c.artifact_download(&id, Some(&title), &dest_c).await.map(|_| dest_c) },
+            cx,
+            |app, path, cx| app.show_snack(format!("Saved {}", path.display()), None, cx),
+            |app, msg, cx| app.show_snack(format!("Save failed: {msg}"), None, cx),
+        );
     }
 
     /// Opens the authenticated local temp copy of an HTML/SVG artifact in the system browser.
@@ -1306,34 +1207,24 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         let temp_path = artifacts_dir(&self.data_dir).join(sanitized_artifact_filename(&id, &title, &kind));
         let enc = encode_path_segment(&id);
-        let rx = self.runtime.dispatch(async move {
-            match c.download_to_file(&format!("api/artifacts/{enc}"), &temp_path).await {
-                Ok(_) => Ok(Ok(temp_path)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => {
+        self.spawn_api(
+            async move { c.download_to_file(&format!("api/artifacts/{enc}"), &temp_path).await.map(|_| temp_path) },
+            cx,
+            |app, path, cx| {
                 app.state.artifact_temp_path = Some(path.clone());
                 match seimei_client::run::open(&path.to_string_lossy()) {
                     Ok(()) => app.show_snack("Opened artifact in browser".into(), None, cx),
                     Err(e) => app.show_snack(format!("Couldn't open browser: {e}"), None, cx),
                 }
-            }
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Couldn't open artifact: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Couldn't open artifact: {e}"), None, cx),
-        });
+            },
+            |app, msg, cx| app.show_snack(format!("Couldn't open artifact: {msg}"), None, cx),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn sanitize_filename_strips_traversal_and_enforces_extension() {
         assert_eq!(sanitize_filename("../../etc/passwd", "file", None), "passwd");
@@ -1341,13 +1232,11 @@ mod tests {
         assert_eq!(sanitize_filename("diagram.SVG", "artifact", Some("svg")), "diagram.SVG");
         assert_eq!(sanitize_filename("///", "fallback", Some("html")), "fallback.html");
     }
-
     #[test]
     fn sanitized_artifact_filename_uses_id_and_kind_ext() {
         assert_eq!(sanitized_artifact_filename("art_1", "My Chart!", "svg"), "art_1-My-Chart.svg");
         assert_eq!(sanitized_artifact_filename("a/b", "", "html"), "b-b.html");
     }
-
     #[test]
     fn filename_from_api_path_handles_files_and_local_queries() {
         assert_eq!(filename_from_api_path("api/files/shot-1.png?download=1", "image.png"), "shot-1.png");
@@ -1356,14 +1245,12 @@ mod tests {
             "plot.png"
         );
     }
-
     #[test]
     fn pair_403_message_explains_sign_in_again() {
         assert!(pair_403_message(true, "pair from the web page").contains("Sign in again to continue"));
         assert_eq!(pair_403_message(false, ""), "Sign in again to continue");
         assert!(pair_403_message(false, "stale login").contains("Sign in again to continue"));
     }
-
     #[test]
     fn normalize_computer_name_caps_length_and_falls_back() {
         assert!(!normalize_computer_name("   ").is_empty());

@@ -246,10 +246,8 @@ impl TextInput {
         self.value = next.into();
         self.cursor = self.value.len();
         self.selection_anchor = None;
-        self.marked_range = None;
-        self.last_shaped = None;
         self.scroll_y = px(0.0);
-        self.reset_nav();
+        self.clear_shaped();
         self.selecting = false;
         self.history.clear();
         cx.notify();
@@ -277,6 +275,12 @@ impl TextInput {
         self.ensure_caret_visible = true;
     }
 
+    fn clear_shaped(&mut self) {
+        self.marked_range = None;
+        self.last_shaped = None;
+        self.reset_nav();
+    }
+
     fn clamp_byte_range(&self, range: Range<usize>) -> Range<usize> {
         let a = floor_char_boundary(&self.value, range.start);
         let b = floor_char_boundary(&self.value, range.end);
@@ -295,9 +299,7 @@ impl TextInput {
         self.value.replace_range(range.clone(), &cleaned);
         self.cursor = range.start + cleaned.len();
         self.selection_anchor = None;
-        self.marked_range = None;
-        self.last_shaped = None;
-        self.reset_nav();
+        self.clear_shaped();
         self.history.finish_edit(EditKind::Insert, self.cursor, coalesce);
         self.emit_change(window, cx);
         cx.notify();
@@ -312,9 +314,7 @@ impl TextInput {
         self.value = snap.value;
         self.cursor = floor_char_boundary(&self.value, snap.cursor);
         self.selection_anchor = snap.selection_anchor.map(|a| floor_char_boundary(&self.value, a));
-        self.marked_range = None;
-        self.last_shaped = None;
-        self.reset_nav();
+        self.clear_shaped();
         self.emit_change(window, cx);
         cx.notify();
     }
@@ -486,27 +486,29 @@ impl TextInput {
 
     fn apply_delete(&mut self, forward: bool, word: bool, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.selected_byte_range();
-        if !range.is_empty() {
+        let (coalesce, changed) = if !range.is_empty() {
             self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, false);
             self.value.replace_range(range.clone(), "");
             self.cursor = range.start;
             self.selection_anchor = None;
-            self.marked_range = None;
-            self.last_shaped = None;
-            self.history.finish_edit(EditKind::Delete, self.cursor, false);
+            (false, true)
         } else if (!forward && self.cursor > 0) || (forward && self.cursor < self.value.len()) {
             let cur = floor_char_boundary(&self.value, self.cursor);
-            let (start, end, next_cursor) = if forward {
+            let (start, end, next_cursor, coalesce) = if forward {
                 let next = if word { self.next_word_boundary(cur) } else { self.next_char_boundary(cur) };
-                (cur, next, cur)
+                (cur, next, cur, !word)
             } else {
                 let prev = if word { self.prev_word_boundary(cur) } else { self.prev_char_boundary(cur) };
-                (prev, cur, prev)
+                (prev, cur, prev, !word)
             };
-            let coalesce = !word;
             self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
             self.value.replace_range(start..end, "");
             self.cursor = next_cursor;
+            (coalesce, true)
+        } else {
+            (false, false)
+        };
+        if changed {
             self.marked_range = None;
             self.last_shaped = None;
             self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
@@ -540,6 +542,52 @@ impl TextInput {
         self.cursor = next;
         cx.notify();
         cx.stop_propagation();
+    }
+
+    fn select_range(&mut self, range: Range<usize>, mode: DragMode) {
+        self.selection_anchor = Some(range.start);
+        self.cursor = range.end;
+        self.selecting = true;
+        self.drag_mode = mode;
+    }
+
+    fn move_line_edge(&mut self, end: bool, shift: bool, cmd: bool) {
+        if shift {
+            self.selection_anchor.get_or_insert(self.cursor);
+        } else {
+            self.selection_anchor = None;
+        }
+        if self.multiline && !cmd {
+            if let Some(shaped) = self.last_shaped.as_ref()
+                && !self.value.is_empty()
+            {
+                let disp = self.value_to_display_index(self.cursor);
+                let dir = if end { TextDirection::End } else { TextDirection::Start };
+                let mv = shaped.caret_movement(
+                    CaretPosition::attached_to_next_cluster(disp),
+                    dir.with_boundary(TextBoundary::VisualLine),
+                    None,
+                );
+                self.cursor = self.display_to_value_index(mv.result.index);
+            } else {
+                let range = hard_line_range_at(&self.value, self.cursor);
+                self.cursor = if end { range.end } else { range.start };
+            }
+        } else {
+            self.cursor = if end { self.value.len() } else { 0 };
+        }
+        self.reset_nav();
+    }
+
+    fn resolve_utf16_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        range_utf16
+            .map(|r| {
+                let a = self.utf16_to_utf8(r.start);
+                let b = self.utf16_to_utf8(r.end);
+                if a <= b { a..b } else { b..a }
+            })
+            .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
+            .unwrap_or_else(|| self.selected_byte_range())
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,56 +667,12 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "home" => {
-                if mods.shift {
-                    self.selection_anchor.get_or_insert(self.cursor);
-                } else {
-                    self.selection_anchor = None;
-                }
-                if self.multiline && !cmd {
-                    if let Some(shaped) = self.last_shaped.as_ref()
-                        && !self.value.is_empty()
-                    {
-                        let disp = self.value_to_display_index(self.cursor);
-                        let mv = shaped.caret_movement(
-                            CaretPosition::attached_to_next_cluster(disp),
-                            TextDirection::Start.with_boundary(TextBoundary::VisualLine),
-                            None,
-                        );
-                        self.cursor = self.display_to_value_index(mv.result.index);
-                    } else {
-                        self.cursor = hard_line_range_at(&self.value, self.cursor).start;
-                    }
-                } else {
-                    self.cursor = 0;
-                }
-                self.reset_nav();
+                self.move_line_edge(false, mods.shift, cmd);
                 cx.notify();
                 cx.stop_propagation();
             }
             "end" => {
-                if mods.shift {
-                    self.selection_anchor.get_or_insert(self.cursor);
-                } else {
-                    self.selection_anchor = None;
-                }
-                if self.multiline && !cmd {
-                    if let Some(shaped) = self.last_shaped.as_ref()
-                        && !self.value.is_empty()
-                    {
-                        let disp = self.value_to_display_index(self.cursor);
-                        let mv = shaped.caret_movement(
-                            CaretPosition::attached_to_next_cluster(disp),
-                            TextDirection::End.with_boundary(TextBoundary::VisualLine),
-                            None,
-                        );
-                        self.cursor = self.display_to_value_index(mv.result.index);
-                    } else {
-                        self.cursor = hard_line_range_at(&self.value, self.cursor).end;
-                    }
-                } else {
-                    self.cursor = self.value.len();
-                }
-                self.reset_nav();
+                self.move_line_edge(true, mods.shift, cmd);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -712,17 +716,11 @@ impl TextInput {
 
         if event.click_count >= 3 {
             if let Some(range) = self.line_range_at_layout_point(rel) {
-                self.selection_anchor = Some(range.start);
-                self.cursor = range.end;
-                self.selecting = true;
-                self.drag_mode = DragMode::Line(range);
+                self.select_range(range.clone(), DragMode::Line(range));
             }
         } else if event.click_count == 2 {
             if let Some(range) = self.word_range_at_layout_point(rel) {
-                self.selection_anchor = Some(range.start);
-                self.cursor = range.end;
-                self.selecting = true;
-                self.drag_mode = DragMode::Word(range);
+                self.select_range(range.clone(), DragMode::Word(range));
             }
         } else if event.modifiers.shift {
             self.selection_anchor.get_or_insert(self.cursor);
@@ -730,10 +728,7 @@ impl TextInput {
             self.selecting = true;
             self.drag_mode = DragMode::Char;
         } else {
-            self.selection_anchor = Some(byte_pos);
-            self.cursor = byte_pos;
-            self.selecting = true;
-            self.drag_mode = DragMode::Char;
+            self.select_range(byte_pos..byte_pos, DragMode::Char);
         }
         cx.notify();
     }
@@ -827,14 +822,7 @@ impl TextInput {
     }
 
     fn utf16_to_utf8(&self, offset_utf16: usize) -> usize {
-        let mut utf16 = 0;
-        for (idx, ch) in self.value.char_indices() {
-            if utf16 >= offset_utf16 {
-                return idx;
-            }
-            utf16 += ch.len_utf16();
-        }
-        self.value.len()
+        utf16_offset_to_byte_offset(&self.value, offset_utf16)
     }
 
     fn utf8_to_utf16(&self, offset_utf8: usize) -> usize {
@@ -894,14 +882,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .map(|r| {
-                let a = self.utf16_to_utf8(r.start);
-                let b = self.utf16_to_utf8(r.end);
-                if a <= b { a..b } else { b..a }
-            })
-            .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
-            .unwrap_or_else(|| self.selected_byte_range());
+        let range = self.resolve_utf16_range(range_utf16);
         self.replace_byte_range(range, new_text, window, cx);
     }
 
@@ -913,15 +894,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .map(|r| {
-                let a = self.utf16_to_utf8(r.start);
-                let b = self.utf16_to_utf8(r.end);
-                if a <= b { a..b } else { b..a }
-            })
-            .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
-            .unwrap_or_else(|| self.selected_byte_range());
-        let range = self.clamp_byte_range(range);
+        let range = self.clamp_byte_range(self.resolve_utf16_range(range_utf16));
         self.value.replace_range(range.clone(), new_text);
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
         self.last_shaped = None;
@@ -971,8 +944,6 @@ fn build_input_font(monospace: bool) -> gpui::Font {
     if monospace { mono_font() } else { sans_font() }
 }
 
-/// Converts a UTF-16 offset within `text` to a byte offset.
-/// Used for IME `new_selected_range_utf16` which is relative to the inserted text.
 fn utf16_offset_to_byte_offset(text: &str, offset_utf16: usize) -> usize {
     let mut utf16 = 0;
     for (idx, ch) in text.char_indices() {
@@ -994,9 +965,6 @@ fn build_display_string(value: &str, placeholder: &str, masked: bool) -> SharedS
     }
 }
 
-/// Returns the string that should be exposed to the IME for a byte range.
-/// When `masked` is true, returns bullet characters of matching char count
-/// instead of plaintext - prevents IME/clipboard secret leaks.
 fn text_for_range_masked(value: &str, start: usize, end: usize, masked: bool) -> String {
     if masked { "\u{2022}".repeat(value[start..end].chars().count()) } else { value[start..end].to_string() }
 }
@@ -1102,17 +1070,15 @@ impl gpui::Element for InputTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let (multiline, is_empty, display, font, font_size, line_height, color, last_width) = {
             let input = self.input.read(cx);
-            let is_empty = input.value.is_empty();
             let display = build_display_string(&input.value, &input.placeholder, input.masked);
-            let color = if is_empty { input.placeholder_color } else { input.text_color };
             (
                 input.multiline,
-                is_empty,
+                input.value.is_empty(),
                 display,
                 build_input_font(input.monospace),
                 input.font_size,
                 input.line_height,
-                color,
+                if input.value.is_empty() { input.placeholder_color } else { input.text_color },
                 input.last_bounds.map(|b| b.size.width),
             )
         };
@@ -1193,13 +1159,14 @@ impl gpui::Element for InputTextElement {
         let content_height = px(line_count as f32 * input.line_height);
         let max_scroll_y = if multiline { (content_height - bounds.size.height).max(px(0.0)) } else { px(0.0) };
 
+        let origin = point(px(0.0), px(0.0));
         let c_pos = if is_empty {
-            point(px(0.0), px(0.0))
-        } else if let Some(ref st) = shaped {
-            st.visual_position_for_byte_index(input.value_to_display_index(cursor), line_h)
-                .unwrap_or(point(px(0.0), px(0.0)))
+            origin
         } else {
-            point(px(0.0), px(0.0))
+            shaped
+                .as_ref()
+                .and_then(|st| st.visual_position_for_byte_index(input.value_to_display_index(cursor), line_h))
+                .unwrap_or(origin)
         };
 
         let scroll_y = if !multiline {
@@ -1330,37 +1297,24 @@ mod tests {
         let mut h = UndoHistory::default();
         let mut val = String::new();
         let mut cur = 0;
-
-        for ch in ['a', 'b', 'c'] {
-            h.record(&val, cur, None, EditKind::Insert, true);
+        let mut edit = |ch: char, coalesce: bool| {
+            h.record(&val, cur, None, EditKind::Insert, coalesce);
             val.push(ch);
             cur += 1;
-            h.finish_edit(EditKind::Insert, cur, true);
+            h.finish_edit(EditKind::Insert, cur, coalesce);
+        };
+        for ch in ['a', 'b', 'c'] {
+            edit(ch, true);
         }
-        // Space starts a new undo group.
-        h.record(&val, cur, None, EditKind::Insert, false);
-        val.push(' ');
-        cur += 1;
-        h.finish_edit(EditKind::Insert, cur, false);
-
-        h.record(&val, cur, None, EditKind::Insert, true);
-        val.push('x');
-        cur += 1;
-        h.finish_edit(EditKind::Insert, cur, true);
-
+        edit(' ', false);
+        edit('x', true);
         let s1 = h.undo(&val, cur, None).unwrap();
-        assert_eq!(s1.value, "abc ");
-        assert_eq!(s1.cursor, 4);
-
+        assert_eq!((s1.value.as_str(), s1.cursor), ("abc ", 4));
         let s2 = h.undo(&s1.value, s1.cursor, None).unwrap();
-        assert_eq!(s2.value, "abc");
-        assert_eq!(s2.cursor, 3);
-
+        assert_eq!((s2.value.as_str(), s2.cursor), ("abc", 3));
         let s3 = h.undo(&s2.value, s2.cursor, None).unwrap();
-        assert_eq!(s3.value, "");
-        assert_eq!(s3.cursor, 0);
+        assert_eq!((s3.value.as_str(), s3.cursor), ("", 0));
         assert!(h.undo(&s3.value, s3.cursor, None).is_none());
-
         let r1 = h.redo(&s3.value, s3.cursor, None).unwrap();
         assert_eq!(r1.value, "abc");
         let r2 = h.redo(&r1.value, r1.cursor, None).unwrap();
@@ -1383,17 +1337,12 @@ mod tests {
     #[test]
     fn logical_vertical_navigation_preserves_target_column() {
         let text = "abcdef\nhi\n0123456";
-        // Start at column 5 on line 0 ('f').
         let (pos1, col1) = move_vertical_logical(text, 5, false, None);
         assert_eq!(col1, 5);
         assert_eq!(pos1, 9); // Clamped to end of "hi".
-
-        // Moving down again restores column 5 on line 2 ('5').
         let (pos2, col2) = move_vertical_logical(text, pos1, false, Some(col1));
         assert_eq!(col2, 5);
         assert_eq!(&text[pos2..pos2 + 1], "5");
-
-        // Moving back up goes to end of "hi", then back to column 5 on line 0.
         let (pos3, col3) = move_vertical_logical(text, pos2, true, Some(col2));
         assert_eq!(pos3, 9);
         let (pos4, _) = move_vertical_logical(text, pos3, true, Some(col3));
@@ -1402,7 +1351,6 @@ mod tests {
 
     #[test]
     fn scroll_clamps_to_keep_caret_visible() {
-        // 10 lines * 24px = 240px content, 168px viewport -> max_scroll = 72px.
         assert_eq!(clamp_scroll_for_caret(0.0, 216.0, 24.0, 168.0, 72.0), 72.0);
         assert_eq!(clamp_scroll_for_caret(72.0, 24.0, 24.0, 168.0, 72.0), 24.0);
         assert_eq!(clamp_scroll_for_caret(48.0, 96.0, 24.0, 168.0, 72.0), 48.0);
@@ -1410,24 +1358,16 @@ mod tests {
 
     #[test]
     fn masked_text_for_range_never_returns_plaintext() {
-        // Masked ranges return bullets, never the secret value.
         let secret = "hunter2SuperSecret!";
-        // Full range, masked.
-        let result = text_for_range_masked(secret, 0, secret.len(), true);
-        assert_eq!(result, "\u{2022}".repeat(secret.chars().count()));
-        assert!(!result.contains("hunter2"));
-        assert!(!result.contains("SuperSecret"));
-        // Partial range, masked.
-        let result = text_for_range_masked(secret, 0, 7, true);
-        assert_eq!(result, "\u{2022}".repeat(7));
-        // Unmasked returns plaintext (normal behavior).
-        let result = text_for_range_masked(secret, 0, 7, false);
-        assert_eq!(result, "hunter2");
-        // Multibyte chars: bullets match char count, not byte count.
+        let full = text_for_range_masked(secret, 0, secret.len(), true);
+        assert_eq!(full, "\u{2022}".repeat(secret.chars().count()));
+        assert!(!full.contains("hunter2") && !full.contains("SuperSecret"));
+        assert_eq!(text_for_range_masked(secret, 0, 7, true), "\u{2022}".repeat(7));
+        assert_eq!(text_for_range_masked(secret, 0, 7, false), "hunter2");
         let multi = "p\u{00e4}ssw\u{00f6}rd";
-        let result = text_for_range_masked(multi, 0, multi.len(), true);
-        assert_eq!(result, "\u{2022}".repeat(multi.chars().count()));
-        assert_eq!(result.chars().count(), multi.chars().count());
+        let hidden = text_for_range_masked(multi, 0, multi.len(), true);
+        assert_eq!(hidden, "\u{2022}".repeat(multi.chars().count()));
+        assert_eq!(hidden.chars().count(), multi.chars().count());
     }
 
     #[test]
@@ -1445,7 +1385,6 @@ mod tests {
             assert!(ti.marked_range.is_some());
         });
         win.draw();
-        // Cut and backspace clear marked_range so a follow-up IME commit or query cannot slice out of bounds.
         win.simulate_keystroke("ctrl-a");
         win.simulate_keystroke("ctrl-x");
         win.update(|ti, window, cx| {

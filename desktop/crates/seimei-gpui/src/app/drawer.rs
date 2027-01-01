@@ -148,62 +148,54 @@ fn drawer_scroll_with_fade(app: &SeimeiApp, panel_bg: gpui::Hsla, cx: &mut Conte
         .child(div().absolute().left_0().right_0().bottom_0().h(px(28.0)).bg(fade))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drawer_button(
+    id: impl Into<ElementId>,
+    min_h: f32,
+    radius: f32,
+    gap: f32,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    sl_fg: gpui::Hsla,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    let hover = state_layer_hover(sl_fg, bg);
+    let press = state_layer_press(sl_fg, bg);
+    let reduced = is_reduced_motion();
+    let el = div()
+        .id(id)
+        .w_full()
+        .min_h(px(min_h))
+        .px(px(16.0))
+        .rounded(px(radius))
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .gap(px(gap))
+        .cursor_pointer()
+        .focus_visible(|s| focus_ring_style(s, t))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press));
+    if reduced { el } else { el.transitions(|tr| tr.bg(effects_fast())) }
+}
+
 fn drawer_item(id: impl Into<ElementId>, active: bool, t: &SeimeiTheme) -> Stateful<Div> {
     let fg = if active { t.on_primary_container } else { t.text_2 };
     let bg = if active { t.primary_container } else { fg.with_alpha(0.0) };
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
-    let reduced = is_reduced_motion();
-    let el = M3Type::LABEL_LG.apply(
-        div()
-            .id(id)
-            .w_full()
-            .min_h(px(52.0))
-            .px(px(16.0))
-            .rounded(px(26.0))
-            .bg(bg)
-            .text_color(fg)
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press)),
-    );
-    if reduced { el } else { el.transitions(|tr| tr.bg(effects_fast())) }
+    M3Type::LABEL_LG.apply(drawer_button(id, 52.0, 26.0, 12.0, bg, fg, fg, t))
 }
 
 fn section_head(id: impl Into<ElementId>, label: &'static str, active: bool, t: &SeimeiTheme) -> Stateful<Div> {
     let fg = if active { t.on_primary_container } else { t.text_3 };
     let sl_fg = if active { fg } else { t.text };
     let bg = if active { t.primary_container } else { sl_fg.with_alpha(0.0) };
-    let hover = state_layer_hover(sl_fg, bg);
-    let press = state_layer_press(sl_fg, bg);
     let chev_color = if active { fg } else { fg.with_alpha(0.7) };
-    let reduced = is_reduced_motion();
-    let el = M3Type::LABEL_MD
-        .apply(
-            div()
-                .id(id)
-                .w_full()
-                .min_h(px(48.0))
-                .px(px(16.0))
-                .rounded(px(24.0))
-                .bg(bg)
-                .text_color(fg)
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, t))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press)),
-        )
+    M3Type::LABEL_MD
+        .apply(drawer_button(id, 48.0, 24.0, 4.0, bg, fg, sl_fg, t))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .child(label)
-        .child(icon(Icon::ChevronRight, 18.0, chev_color));
-    if reduced { el } else { el.transitions(|tr| tr.bg(effects_fast())) }
+        .child(icon(Icon::ChevronRight, 18.0, chev_color))
 }
 
 fn divider(t: &SeimeiTheme) -> Div {

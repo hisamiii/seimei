@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, Entity, Focusable, KeyDownEvent, Window, point, px};
+use seimei_client::api::SeimeiClient;
 use seimei_client::format::now_ms;
 use seimei_client::models::{EventRecord, SendImage, SendRequest, SlashCommand};
 
@@ -52,6 +53,40 @@ static ASR_POLL_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn is_call_row_expanded(key: &str) -> bool {
     EXPANDED_CALL_ROWS.get_or_init(Default::default).lock().map(|s| s.contains(key)).unwrap_or(false)
+}
+
+/// Reads a local path, enforcing limits and resizing images off the UI thread.
+pub(crate) async fn prepare_attachment(
+    p: PathBuf,
+    name: String,
+    is_img: bool,
+    client: SeimeiClient,
+    upload_error_prefix: bool,
+) -> Result<PendingAttachment, String> {
+    let name_bg = name.clone();
+    let bytes = tokio::fs::read(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
+    if bytes.len() > media_prep::MAX_FILE_BYTES {
+        return Err(format!("{name_bg} exceeds the 50 MB limit"));
+    }
+    if is_img {
+        let b64 = tokio::task::spawn_blocking(move || media_prep::prepare_image_bytes(&name_bg, &bytes))
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok(PendingAttachment { name, upload_id: None, image_b64: Some(b64) })
+    } else {
+        let up = client
+            .upload_file(&name_bg, bytes)
+            .await
+            .map_err(|e| if upload_error_prefix { format!("Upload {name_bg} failed: {e}") } else { e.to_string() })?;
+        Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
+    }
+}
+
+fn approval_err(e: seimei_client::api::ApiError) -> String {
+    match e {
+        seimei_client::api::ApiError::Status(409, _) => "409".into(),
+        other => other.to_string(),
+    }
 }
 
 pub(crate) fn toggle_call_row_expanded(key: String) {
@@ -389,11 +424,15 @@ impl SeimeiApp {
         let (pinned, _) = self.chat_scroll_metrics(is_traj_delta);
         if pinned || self.state.chat_pinned {
             self.state.chat_pinned = true;
-            if is_traj_delta {
-                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
-            } else {
-                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
-            }
+            self.follow_lane_bottom(is_traj_delta);
+        }
+    }
+
+    fn follow_lane_bottom(&self, is_traj: bool) {
+        if is_traj {
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+        } else {
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
         }
     }
 
@@ -449,18 +488,15 @@ impl SeimeiApp {
 
     pub(crate) fn sync_composer_placeholder(&self, cx: &mut Context<Self>) {
         let desired = self.desired_composer_placeholder();
-        let changed = LAST_PLACEHOLDER_KEY
-            .get_or_init(Default::default)
-            .lock()
-            .map(|mut g| {
-                if *g == desired {
-                    false
-                } else {
-                    *g = desired.clone();
-                    true
-                }
-            })
-            .unwrap_or(false);
+        let mut guard = LAST_PLACEHOLDER_KEY.get_or_init(Default::default).lock().ok();
+        let changed = guard.as_mut().is_some_and(|g| {
+            if **g == desired {
+                false
+            } else {
+                **g = desired.clone();
+                true
+            }
+        });
         if changed {
             let inp = self.composer_input.clone();
             cx.spawn(async move |_, cx| {
@@ -493,13 +529,10 @@ impl SeimeiApp {
                 // Card sits at the tail of chat (or is already in view): flash it and scroll all the way to the bottom.
                 self.flash_chat_event(priority_id, cx);
             } else {
-                let has_newer_visible = self
-                    .state
-                    .events
-                    .iter()
-                    .rev()
-                    .take_while(|e| e.id != priority_id)
-                    .any(|e| !e.is_trajectory() && !matches!(e.kind.as_str(), "turn_done" | "approval_done"));
+                let events = &self.state.events;
+                let mut newer = events.iter().rev().take_while(|e| e.id != priority_id);
+                let has_newer_visible =
+                    newer.any(|e| !e.is_trajectory() && !matches!(e.kind.as_str(), "turn_done" | "approval_done"));
                 if has_newer_visible {
                     self.jump_to_chat_event_in_lane("c", priority_id, cx);
                     return;
@@ -631,8 +664,7 @@ impl SeimeiApp {
     /// Settles an open shikigami asking card via `POST /api/workers/<id>/settle`
     pub(crate) fn settle_worker_card(&mut self, wid: String, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        let rx = self.runtime.dispatch(async move { c.worker_settle(&wid).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, |app, res, cx| match res {
+        self.spawn_call(cx, async move { c.worker_settle(&wid).await }, |app, res, cx| match res {
             Ok(_) => app.show_snack("Marked done".into(), None, cx),
             Err(e) => app.show_snack(format!("Couldn't mark done: {e}"), None, cx),
         });
@@ -840,13 +872,10 @@ impl SeimeiApp {
         cx: &mut Context<Self>,
     ) {
         let Some(c) = self.client.clone() else { return };
-        let cid = reuse_cid.unwrap_or_else(|| {
-            let seq = CID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            format!("gpui-{}-{seq}", now_ms())
-        });
+        let cid =
+            reuse_cid.unwrap_or_else(|| format!("gpui-{}-{}", now_ms(), CID_COUNTER.fetch_add(1, Ordering::Relaxed)));
 
-        let file_names: Vec<String> = payload.files.iter().map(|(n, _)| n.clone()).collect();
-        let file_ids: Vec<String> = payload.files.iter().map(|(_, id)| id.clone()).collect();
+        let (file_names, file_ids): (Vec<String>, Vec<String>) = payload.files.iter().cloned().unzip();
 
         if let Ok(mut map) = PENDING_PAYLOADS.get_or_init(Default::default).lock() {
             map.insert(cid.clone(), payload.clone());
@@ -870,8 +899,7 @@ impl SeimeiApp {
         self.state.chat_missed = 0;
         self.scroll_chat_to_bottom_soon(cx);
         let cid_done = cid.clone();
-        let rx = self.runtime.dispatch(async move { c.send(&req).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
+        self.spawn_call(cx, async move { c.send(&req).await }, move |app, res, cx| match res {
             Ok(val) => {
                 app.state.pending_messages.retain(|p| p.cid != cid_done);
                 if let Ok(mut map) = PENDING_PAYLOADS.get_or_init(Default::default).lock() {
@@ -925,9 +953,7 @@ impl SeimeiApp {
                 self.composer_input.update(cx, |i, cx| i.set_value(next, cx));
                 self.schedule_save_chat_draft(cx);
             }
-            if p.quote.is_some() {
-                self.state.quote = p.quote;
-            }
+            self.state.quote = p.quote.or(self.state.quote.take());
             for (i, img) in p.images.into_iter().enumerate() {
                 let name = format!("image-{}.jpg", i + 1);
                 self.cache_attachment_preview(&name, &img.data, cx);
@@ -974,8 +1000,7 @@ impl SeimeiApp {
         })
         .detach();
 
-        let rx = self.runtime.dispatch(async move { c.interrupt().await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
+        self.spawn_call(cx, async move { c.interrupt().await }, move |app, res, cx| {
             if let Err(e) = res {
                 app.state.stop_pending = false;
                 app.state.stop_retry_at = None;
@@ -1011,11 +1036,7 @@ impl SeimeiApp {
                 }
                 let ok = weak.update(cx, |app, cx| {
                     if app.state.chat_pinned {
-                        if is_traj {
-                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll);
-                        } else {
-                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
-                        }
+                        app.follow_lane_bottom(is_traj);
                         cx.notify();
                     }
                 });
@@ -1077,7 +1098,6 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         let mut cur_imgs = self.state.attachments.iter().filter(|a| a.image_b64.is_some()).count();
         let mut cur_files = self.state.attachments.iter().filter(|a| a.image_b64.is_none()).count();
-        let runtime = self.runtime.clone();
 
         for p in paths {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
@@ -1103,41 +1123,29 @@ impl SeimeiApp {
             }
 
             let client = c.clone();
-            let name_bg = name.clone();
             let name_done = name.clone();
-            let rx = runtime.dispatch(async move {
-                let bytes = tokio::fs::read(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
-                if bytes.len() > media_prep::MAX_FILE_BYTES {
-                    return Err(format!("{name_bg} exceeds the 50 MB limit"));
-                }
-                if is_img {
-                    let b64 = tokio::task::spawn_blocking(move || media_prep::prepare_image_bytes(&name_bg, &bytes))
-                        .await
-                        .map_err(|e| e.to_string())??;
-                    Ok(PendingAttachment { name, upload_id: None, image_b64: Some(b64) })
-                } else {
-                    let up = client.upload_file(&name_bg, bytes).await.map_err(|e| e.to_string())?;
-                    Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
-                }
-            });
-            self.spawn_bg(rx, cx, move |app, res, cx| {
-                if !is_img
-                    && let Ok(mut up) = UPLOADING_FILES.get_or_init(Default::default).lock()
-                    && let Some(pos) = up.iter().position(|n| n == &name_done)
-                {
-                    up.remove(pos);
-                }
-                match res {
-                    Ok(att) => {
-                        if let Some(b64) = att.image_b64.as_deref() {
-                            app.cache_attachment_preview(&att.name, b64, cx);
-                        }
-                        app.state.attachments.push(att);
-                        cx.notify();
+            self.spawn_call(
+                cx,
+                async move { prepare_attachment(p, name, is_img, client, false).await },
+                move |app, res, cx| {
+                    if !is_img
+                        && let Ok(mut up) = UPLOADING_FILES.get_or_init(Default::default).lock()
+                        && let Some(pos) = up.iter().position(|n| n == &name_done)
+                    {
+                        up.remove(pos);
                     }
-                    Err(e) => app.show_snack(e, None, cx),
-                }
-            });
+                    match res {
+                        Ok(att) => {
+                            if let Some(b64) = att.image_b64.as_deref() {
+                                app.cache_attachment_preview(&att.name, b64, cx);
+                            }
+                            app.state.attachments.push(att);
+                            cx.notify();
+                        }
+                        Err(e) => app.show_snack(e, None, cx),
+                    }
+                },
+            );
         }
     }
 
@@ -1174,19 +1182,20 @@ impl SeimeiApp {
             self.show_snack(format!("At most {} images per message", media_prep::MAX_IMAGES), None, cx);
             return;
         }
-        let rx = self.runtime.dispatch(async move {
-            tokio::task::spawn_blocking(move || img.prepare()).await.map_err(|e| e.to_string())?
-        });
-        self.spawn_bg(rx, cx, |app, res, cx| match res {
-            Ok(b64) => {
-                let seq = CID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let name = format!("pasted-{seq}.jpg");
-                app.cache_attachment_preview(&name, &b64, cx);
-                app.state.attachments.push(PendingAttachment { name, upload_id: None, image_b64: Some(b64) });
-                cx.notify();
-            }
-            Err(e) => app.show_snack(e, None, cx),
-        });
+        self.spawn_call(
+            cx,
+            async move { tokio::task::spawn_blocking(move || img.prepare()).await.map_err(|e| e.to_string())? },
+            |app, res, cx| match res {
+                Ok(b64) => {
+                    let seq = CID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let name = format!("pasted-{seq}.jpg");
+                    app.cache_attachment_preview(&name, &b64, cx);
+                    app.state.attachments.push(PendingAttachment { name, upload_id: None, image_b64: Some(b64) });
+                    cx.notify();
+                }
+                Err(e) => app.show_snack(e, None, cx),
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1212,8 +1221,7 @@ impl SeimeiApp {
         self.state.chat_loading_earlier = true;
         cx.notify();
 
-        let rx = self.runtime.dispatch(async move { c.history(Some(before), 200).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
+        self.spawn_call(cx, async move { c.history(Some(before), 200).await }, move |app, res, cx| {
             app.state.chat_loading_earlier = false;
             match res {
                 Ok(hist) => {
@@ -1273,17 +1281,14 @@ impl SeimeiApp {
 
         // If the target event belongs to a compacted turn, expand that turn's final message trace.
         let mut resolved_id = event_id;
-        if let Some(ev) = self.state.events.iter().find(|e| e.id == event_id)
-            && let Some(tid) = ev.turn_id
-            && let Some(final_id) = self
-                .state
-                .events
-                .iter()
-                .find(|e| e.kind == "turn_done" && (e.turn_id == Some(tid) || e.merged_turn_ids.contains(&tid)))
-                .and_then(|e| e.u64_field("final_id"))
-        {
-            self.state.expanded_traces.insert(final_id);
-            resolved_id = final_id;
+        let events = &self.state.events;
+        if let Some(tid) = events.iter().find(|e| e.id == event_id).and_then(|e| e.turn_id) {
+            let is_done =
+                |e: &EventRecord| e.kind == "turn_done" && (e.turn_id == Some(tid) || e.merged_turn_ids.contains(&tid));
+            if let Some(final_id) = events.iter().find(|e| is_done(e)).and_then(|e| e.u64_field("final_id")) {
+                self.state.expanded_traces.insert(final_id);
+                resolved_id = final_id;
+            }
         }
         self.flash_chat_event(resolved_id, cx);
 
@@ -1311,13 +1316,10 @@ impl SeimeiApp {
                 }
             }
         } else {
-            let lane_events: Vec<u64> = self
-                .state
-                .events
-                .iter()
-                .filter(|e| e.is_trajectory() == is_traj && !matches!(e.kind.as_str(), "turn_done" | "approval_done"))
-                .map(|e| e.id)
-                .collect();
+            let events = &self.state.events;
+            let skip = |e: &EventRecord| matches!(e.kind.as_str(), "turn_done" | "approval_done");
+            let lane = events.iter().filter(|e| e.is_trajectory() == is_traj && !skip(e));
+            let lane_events: Vec<u64> = lane.map(|e| e.id).collect();
             if let Some(pos) = lane_events.iter().position(|&id| id == resolved_id || id == event_id) {
                 let denom = lane_events.len().saturating_sub(1);
                 let frac = if denom == 0 { 1.0 } else { pos as f32 / denom as f32 };
@@ -1379,18 +1381,14 @@ impl SeimeiApp {
         let (tc, pc, pr) = (self.theme.text, self.theme.text_3, self.theme.primary);
         let placeholder = if multiline { "Paste secret" } else { "Enter or paste secret" };
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new(placeholder, cx)
-                .multiline(multiline)
-                .masked(!revealed)
-                .monospace(true)
-                .font_size(14.0, 20.0)
-                .on_change(move |_, _, cx| {
-                    let aid_c = aid_chg.clone();
-                    let _ = weak_chg.update(cx, |app, cx| {
-                        app.state.approval_errors.remove(&aid_c);
-                        cx.notify();
-                    });
+            let mut ti = TextInput::new(placeholder, cx).multiline(multiline).masked(!revealed);
+            ti = ti.monospace(true).font_size(14.0, 20.0).on_change(move |_, _, cx| {
+                let aid_c = aid_chg.clone();
+                let _ = weak_chg.update(cx, |app, cx| {
+                    app.state.approval_errors.remove(&aid_c);
+                    cx.notify();
                 });
+            });
             if !multiline {
                 let aid_s = aid_owned.clone();
                 ti = ti.on_submit(move |_, _, cx| {
@@ -1449,6 +1447,21 @@ impl SeimeiApp {
             }
         })
         .detach();
+    }
+
+    /// Runs a background task and stringifies its error for the UI callback.
+    pub(crate) fn spawn_call<T, E, F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        fut: F,
+        on_done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+        F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+    {
+        let rx = self.runtime.dispatch(async move { fut.await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, on_done);
     }
 
     pub(crate) fn ensure_expiry_ticker(&self, cx: &mut Context<Self>) {
@@ -1514,27 +1527,27 @@ impl SeimeiApp {
         cx.notify();
 
         let aid_req = aid.clone();
-        let rx = self.runtime.dispatch(async move {
-            c.decide_approval(&aid_req, decision, option.as_deref(), note.as_deref()).await.map_err(|e| match e {
-                seimei_client::api::ApiError::Status(409, _) => "409".to_string(),
-                other => other.to_string(),
-            })
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            match res {
-                Ok(_) => {
-                    app.state.approval_inflight.remove(&aid);
+        self.spawn_call(
+            cx,
+            async move {
+                c.decide_approval(&aid_req, decision, option.as_deref(), note.as_deref()).await.map_err(approval_err)
+            },
+            move |app, res, cx| {
+                match res {
+                    Ok(_) => {
+                        app.state.approval_inflight.remove(&aid);
+                    }
+                    Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
+                        app.state.approval_inflight.remove(&aid);
+                    }
+                    Err(e) => {
+                        app.state.approval_inflight.remove(&aid);
+                        app.show_snack(format!("Couldn't send your answer: {e}"), None, cx);
+                    }
                 }
-                Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
-                    app.state.approval_inflight.remove(&aid);
-                }
-                Err(e) => {
-                    app.state.approval_inflight.remove(&aid);
-                    app.show_snack(format!("Couldn't send your answer: {e}"), None, cx);
-                }
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
     }
 
     pub fn submit_secret(&mut self, aid: String, cx: &mut Context<Self>) {
@@ -1556,37 +1569,35 @@ impl SeimeiApp {
         cx.notify();
 
         let aid_req = aid.clone();
-        let rx = self.runtime.dispatch(async move {
-            c.submit_secret(&aid_req, &val).await.map_err(|e| match e {
-                seimei_client::api::ApiError::Status(409, _) => "409".to_string(),
-                other => other.to_string(),
-            })
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            app.state.approval_inflight.remove(&aid);
-            match res {
-                Ok(_) => {
-                    if let Some(inp) = app.secret_inputs.get(&aid) {
-                        inp.update(cx, |i, cx| {
-                            i.clear(cx);
-                            i.set_masked(true, cx);
-                        });
+        self.spawn_call(
+            cx,
+            async move { c.submit_secret(&aid_req, &val).await.map_err(approval_err) },
+            move |app, res, cx| {
+                app.state.approval_inflight.remove(&aid);
+                match res {
+                    Ok(_) => {
+                        if let Some(inp) = app.secret_inputs.get(&aid) {
+                            inp.update(cx, |i, cx| {
+                                i.clear(cx);
+                                i.set_masked(true, cx);
+                            });
+                        }
+                        app.state.secret_revealed.remove(&aid);
+                        app.state.approval_errors.remove(&aid);
                     }
-                    app.state.secret_revealed.remove(&aid);
-                    app.state.approval_errors.remove(&aid);
-                }
-                Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
-                    if let Some(inp) = app.secret_inputs.get(&aid) {
-                        inp.update(cx, |i, cx| i.clear(cx));
+                    Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
+                        if let Some(inp) = app.secret_inputs.get(&aid) {
+                            inp.update(cx, |i, cx| i.clear(cx));
+                        }
+                        app.state.approval_errors.remove(&aid);
                     }
-                    app.state.approval_errors.remove(&aid);
+                    Err(e) => {
+                        app.state.approval_errors.insert(aid, e);
+                    }
                 }
-                Err(e) => {
-                    app.state.approval_errors.insert(aid, e);
-                }
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1599,17 +1610,17 @@ impl SeimeiApp {
         let clean_name = sanitize_filename(&filename);
         let dest = self.data_dir.join("downloads").join(&clean_name);
         let dest_open = dest.clone();
-        let rx = self.runtime.dispatch(async move {
-            c.download_to_file(&api_path, &dest).await.map_err(|e| e.to_string())?;
-            Ok(dest_open)
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(saved) => {
-                app.show_snack(format!("Saved {clean_name}"), None, cx);
-                let _ = seimei_client::run::open(&saved.to_string_lossy());
-            }
-            Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
-        });
+        self.spawn_call(
+            cx,
+            async move { c.download_to_file(&api_path, &dest).await.map(|_| dest_open) },
+            move |app, res, cx| match res {
+                Ok(saved) => {
+                    app.show_snack(format!("Saved {clean_name}"), None, cx);
+                    let _ = seimei_client::run::open(&saved.to_string_lossy());
+                }
+                Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
+            },
+        );
     }
 
     pub(crate) fn toggle_audio_play(
@@ -1635,25 +1646,32 @@ impl SeimeiApp {
             Some(AudioPlaybackState { event_id, playing: false, elapsed_secs: 0.0, duration_secs: 0.0 });
         cx.notify();
 
-        let rx = self.runtime.dispatch(async move {
-            let bytes = c.upload_bytes(&upload_id, None).await.map_err(|e| e.to_string())?;
-            tokio::task::spawn_blocking(move || audio::start_inline_audio(event_id, bytes, Some(&ext)))
-                .await
-                .map_err(|e| e.to_string())?
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(duration) => {
-                app.state.audio_playing =
-                    Some(AudioPlaybackState { event_id, playing: true, elapsed_secs: 0.0, duration_secs: duration });
-                app.ensure_audio_poll(cx);
-                cx.notify();
-            }
-            Err(e) => {
-                app.state.audio_playing = None;
-                audio::set_audio_error(event_id, Some(e));
-                cx.notify();
-            }
-        });
+        self.spawn_call(
+            cx,
+            async move {
+                let bytes = c.upload_bytes(&upload_id, None).await.map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || audio::start_inline_audio(event_id, bytes, Some(&ext)))
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            move |app, res, cx| match res {
+                Ok(duration) => {
+                    app.state.audio_playing = Some(AudioPlaybackState {
+                        event_id,
+                        playing: true,
+                        elapsed_secs: 0.0,
+                        duration_secs: duration,
+                    });
+                    app.ensure_audio_poll(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    app.state.audio_playing = None;
+                    audio::set_audio_error(event_id, Some(e));
+                    cx.notify();
+                }
+            },
+        );
     }
 
     pub(crate) fn seek_audio(&mut self, event_id: u64, ratio: f32, cx: &mut Context<Self>) {
@@ -1756,20 +1774,21 @@ impl SeimeiApp {
             if let Some(wav) = voice_wav
                 && let Some(c) = app.client.clone()
             {
-                let rt = app.runtime.clone();
-                let rx =
-                    rt.dispatch(async move { c.upload_file("voice-note.wav", wav).await.map_err(|e| e.to_string()) });
-                app.spawn_bg(rx, cx, |app, res, cx| match res {
-                    Ok(up) => {
-                        app.state.attachments.push(PendingAttachment {
-                            name: up.name,
-                            upload_id: Some(up.id),
-                            image_b64: None,
-                        });
-                        cx.notify();
-                    }
-                    Err(e) => app.show_snack(format!("Voice note upload failed: {e}"), None, cx),
-                });
+                app.spawn_call(
+                    cx,
+                    async move { c.upload_file("voice-note.wav", wav).await },
+                    |app, res, cx| match res {
+                        Ok(up) => {
+                            app.state.attachments.push(PendingAttachment {
+                                name: up.name,
+                                upload_id: Some(up.id),
+                                image_b64: None,
+                            });
+                            cx.notify();
+                        }
+                        Err(e) => app.show_snack(format!("Voice note upload failed: {e}"), None, cx),
+                    },
+                );
             }
             if let Some(e) = err {
                 app.show_snack(e, None, cx);
@@ -1905,7 +1924,6 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use image::GenericImageView;
-
     #[test]
     fn chat_pin_state_tracks_bottom_and_jump_threshold() {
         assert_eq!(compute_chat_pin_state(0.0, 0.0, 600.0), (true, false));
@@ -1914,7 +1932,6 @@ mod tests {
         assert_eq!(compute_chat_pin_state(-400.0, 500.0, 600.0), (false, false));
         assert_eq!(compute_chat_pin_state(-100.0, 500.0, 600.0), (false, true));
     }
-
     #[test]
     fn resolve_event_scroll_target_pins_tail_items_to_bottom_and_centers_earlier_items() {
         // Content height = max_y (2000) + viewport (600) = 2600.
@@ -1926,13 +1943,11 @@ mod tests {
         // Card near the top clamps to 0.
         assert_eq!(resolve_event_scroll_target((40.0, 120.0), 2000.0, 600.0), EventScrollTarget::Offset(-0.0));
     }
-
     #[test]
     fn sanitize_filename_cleans_unsafe_chars() {
         assert_eq!(sanitize_filename("../foo/bar:baz.txt"), "_foo_bar_baz.txt");
         assert_eq!(sanitize_filename("..."), "download");
     }
-
     #[test]
     fn clipboard_image_data_from_encoded_decodes_png_to_rgba() {
         // Build a 2x2 red PNG in memory, then decode it via from_encoded.
@@ -1951,13 +1966,11 @@ mod tests {
         // First pixel is red.
         assert_eq!(&data.rgba[0..4], &[255, 0, 0, 255]);
     }
-
     #[test]
     fn clipboard_image_data_from_encoded_rejects_invalid_bytes() {
         assert!(ClipboardImageData::from_encoded(b"not an image").is_none());
         assert!(ClipboardImageData::from_encoded(&[]).is_none());
     }
-
     #[test]
     fn clipboard_image_data_prepare_produces_valid_jpeg_base64() {
         let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 255, 255]));
@@ -1967,7 +1980,6 @@ mod tests {
         let decoded = image::load_from_memory(&raw).expect("valid jpeg");
         assert_eq!(decoded.dimensions(), (4, 4));
     }
-
     #[test]
     fn clipboard_image_data_prepare_resizes_oversized_to_1568() {
         let rgba = image::RgbaImage::from_pixel(3000, 1500, image::Rgba([10, 20, 30, 255]));
@@ -1977,7 +1989,6 @@ mod tests {
         let decoded = image::load_from_memory(&raw).expect("valid jpeg");
         assert_eq!(decoded.dimensions(), (1568, 784));
     }
-
     #[test]
     fn clipboard_image_data_to_png_bytes_roundtrips() {
         let rgba = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
@@ -1988,7 +1999,6 @@ mod tests {
         let out_rgba = decoded.to_rgba8();
         assert_eq!(&out_rgba.as_raw()[0..4], &[1, 2, 3, 255]);
     }
-
     #[test]
     fn should_probe_arboard_skips_real_text_and_existing_images() {
         // Real text content wins over any accompanying image, so arboard must not be probed.

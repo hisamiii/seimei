@@ -63,13 +63,11 @@ pub fn doing_line(doing: Option<&Value>) -> Option<String> {
     if name == "Bash" && !summary.is_empty() {
         return Some(summary.to_string());
     }
+    let verb = || crate::format::capitalize_first(&crate::format::doing_phrase(name));
     match (name.is_empty(), summary.is_empty()) {
-        (false, false) => {
-            let verb = crate::format::capitalize_first(&crate::format::doing_phrase(name));
-            Some(format!("{verb}: {summary}"))
-        }
+        (false, false) => Some(format!("{}: {summary}", verb())),
         (true, false) => Some(summary.to_string()),
-        (false, true) => Some(crate::format::capitalize_first(&crate::format::doing_phrase(name))),
+        (false, true) => Some(verb()),
         (true, true) => None,
     }
 }
@@ -83,11 +81,11 @@ pub fn session_doing_line(doing: Option<&Value>, now_secs: f64) -> Option<String
     let obj = d.as_object()?;
     let tool = obj.get("tool").and_then(Value::as_str).unwrap_or("");
     let what = obj.get("what").and_then(Value::as_str).unwrap_or("");
+    let phrase = || crate::format::capitalize_first(&crate::format::doing_phrase(tool));
     let base = if tool == "Bash" {
-        if what.is_empty() { crate::format::capitalize_first(&crate::format::doing_phrase(tool)) } else { what.into() }
+        if what.is_empty() { phrase() } else { what.into() }
     } else if !tool.is_empty() {
-        let phrase = crate::format::capitalize_first(&crate::format::doing_phrase(tool));
-        if what.is_empty() { phrase } else { format!("{phrase}: {what}") }
+        if what.is_empty() { phrase() } else { format!("{}: {what}", phrase()) }
     } else if !what.is_empty() {
         what.to_string()
     } else {
@@ -101,16 +99,12 @@ pub fn session_doing_line(doing: Option<&Value>, now_secs: f64) -> Option<String
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeDefaults {
-    #[serde(default)]
     pub preset: Option<String>,
-    #[serde(default)]
     pub mode: Option<String>,
-    #[serde(default)]
     pub accent: Option<String>,
-    #[serde(default)]
     pub seed: Option<String>,
-    #[serde(default)]
     pub custom: Option<Value>,
 }
 
@@ -124,20 +118,18 @@ pub struct SlashCommand {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthMe {
     #[serde(default, deserialize_with = "null_default")]
     pub auth: bool,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub build_commit: Option<String>,
-    #[serde(default)]
     pub client_protocol: Option<u32>,
-    #[serde(default)]
     pub theme: Option<ThemeDefaults>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DispatcherState {
     #[serde(default, deserialize_with = "null_default")]
     pub connected: bool,
@@ -147,70 +139,50 @@ pub struct DispatcherState {
     pub starting: bool,
     #[serde(default, deserialize_with = "null_default")]
     pub queued: u32,
-    #[serde(default)]
     pub harness: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
     pub context_pct: Option<f64>,
     #[serde(default, deserialize_with = "opt_u64_lenient")]
     pub turn_id: Option<u64>,
-    #[serde(default)]
     pub turn_started: Option<f64>,
-    #[serde(default)]
     pub turn_steps: Option<u32>,
-    #[serde(default)]
     pub turn_doing: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
 /// Wire helper so `EventRecord` accepts integer, string, or null `id` values without failing deserialization.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct EventRecordWire {
-    #[serde(default)]
     id: Option<Value>,
-    #[serde(default)]
     raw_id: Option<String>,
     #[serde(rename = "type", default, deserialize_with = "null_default")]
     kind: String,
     #[serde(default, deserialize_with = "null_default")]
     t: f64,
-    #[serde(default)]
     lane: Option<String>,
-    #[serde(default)]
     text: Option<String>,
     #[serde(default, deserialize_with = "opt_u64_lenient")]
     re: Option<u64>,
     #[serde(default, deserialize_with = "opt_u64_lenient")]
     replaces: Option<u64>,
-    #[serde(default)]
     cid: Option<String>,
-    #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
     who: Option<String>,
-    #[serde(default)]
     voice: Option<bool>,
-    #[serde(default)]
     thread: Option<String>,
-    #[serde(default)]
     thread_name: Option<String>,
-    #[serde(default)]
     from: Option<Value>,
     #[serde(default, deserialize_with = "null_default")]
     queued: bool,
     #[serde(default, deserialize_with = "null_default")]
     steered: bool,
-    #[serde(default)]
     quote: Option<String>,
     #[serde(default, deserialize_with = "opt_u64_lenient")]
     quote_id: Option<u64>,
-    #[serde(default)]
     quote_lane: Option<String>,
-    #[serde(default)]
     watch_id: Option<String>,
     #[serde(default, deserialize_with = "opt_u64_lenient")]
     turn_id: Option<u64>,
@@ -415,7 +387,6 @@ pub struct WorkerInfo {
     pub quiet: bool,
     #[serde(default, rename = "context", alias = "context_pct")]
     pub context_pct: Option<f64>,
-    #[serde(default)]
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -523,30 +494,24 @@ pub struct ThreadInfo {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HistoryResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub events: Vec<EventRecord>,
     #[serde(default, deserialize_with = "null_default")]
     pub last: u64,
-    #[serde(default)]
     pub state: DispatcherState,
     #[serde(default, deserialize_with = "null_default")]
     pub workers: Vec<WorkerInfo>,
     #[serde(default, deserialize_with = "null_default")]
     pub sessions: Vec<UserSessionInfo>,
-    #[serde(default)]
     pub threads: Option<Value>,
-    #[serde(default)]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub commands: Vec<SlashCommand>,
-    #[serde(default)]
     pub harnesses: Option<Value>,
-    #[serde(default)]
     pub theme: Option<ThemeDefaults>,
-    #[serde(default)]
     pub build_commit: Option<String>,
-    #[serde(default)]
     pub client_protocol: Option<u32>,
 }
 
@@ -600,33 +565,24 @@ pub struct WatchItem {
     pub last_checked: Option<f64>,
     #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
-    pub owner_thread: Option<String>,
-    #[serde(default)]
-    pub owner_thread_name: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuditCall {
     #[serde(default, deserialize_with = "null_default")]
     pub event: String,
     #[serde(default, deserialize_with = "null_default")]
     pub t: f64,
-    #[serde(default)]
     pub who: Option<String>,
-    #[serde(default)]
     pub worker: Option<String>,
-    #[serde(default)]
     pub session: Option<String>,
-    #[serde(default)]
     pub agent: Option<String>,
-    #[serde(default)]
     pub id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub tool: String,
-    #[serde(default)]
     pub input: Value,
     #[serde(default, deserialize_with = "null_default")]
     pub failed: bool,
@@ -659,18 +615,18 @@ pub struct LocalFileResponse {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConfigResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub toml: String,
-    #[serde(default)]
     pub config: Value,
-    #[serde(default)]
     pub meta: Value,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchHit {
     #[serde(rename = "in", default, deserialize_with = "null_default")]
     pub where_in: String,
@@ -684,9 +640,7 @@ pub struct SearchHit {
     pub t: f64,
     #[serde(rename = "type", default, deserialize_with = "null_default")]
     pub kind: String,
-    #[serde(default)]
     pub lane: Option<String>,
-    #[serde(default)]
     pub who: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub parts: Vec<String>,
@@ -727,22 +681,20 @@ pub struct SecretInfo {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeSeedRecord {
-    #[serde(default)]
     pub seed: Option<String>,
-    #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
     pub at: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AsrStatus {
     #[serde(default, deserialize_with = "null_default")]
     pub enabled: bool,
     #[serde(default, deserialize_with = "null_default")]
     pub streaming: bool,
-    #[serde(default)]
     pub mode: Option<String>,
 }
 
@@ -799,62 +751,44 @@ pub enum StreamStatus {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PanelAction {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub confirm: Option<String>,
-    #[serde(default)]
     pub style: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PanelItem {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub subtitle: Option<String>,
-    #[serde(default)]
     pub badge: Option<String>,
-    #[serde(default)]
     pub active: Option<bool>,
-    #[serde(default)]
     pub meta: Option<Value>,
-    #[serde(default)]
     pub actions: Vec<PanelAction>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PanelSection {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub items: Vec<PanelItem>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Panel {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub icon: String,
-    #[serde(default)]
     pub badge: Option<String>,
-    #[serde(default)]
     pub empty: Option<String>,
-    #[serde(default)]
     pub sections: Vec<PanelSection>,
-    #[serde(default)]
     pub items: Vec<PanelItem>,
-    #[serde(default)]
     pub actions: Vec<PanelAction>,
 }
 
@@ -871,24 +805,20 @@ fn normalize_harness(entry: &Value) -> Option<Value> {
         return None;
     }
     obj.insert("id".into(), Value::String(id.clone()));
-    let models: Vec<String> = obj
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-        .unwrap_or_default();
-    let efforts: Vec<String> = obj
-        .get("efforts")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-        .unwrap_or_default();
-    let label =
-        obj.get("label").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
-            let mut chars = id.chars();
-            match chars.next() {
-                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-                None => id.clone(),
-            }
-        });
+    let string_list = |key: &str| -> Vec<String> {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default()
+    };
+    let models = string_list("models");
+    let efforts = string_list("efforts");
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| crate::format::capitalize_first(&id));
     obj.entry("label").or_insert(Value::String(label));
     obj.insert("models".into(), serde_json::json!(models));
     obj.insert("efforts".into(), serde_json::json!(efforts));
@@ -914,31 +844,26 @@ fn normalize_harness(entry: &Value) -> Option<Value> {
 /// `harnesses.list` (array on v1.0 HTTP, or object keyed by ID).
 pub fn harness_entries(harnesses: &Value) -> Vec<Value> {
     let mut raw: Vec<Value> = Vec::new();
-    if let Some(items) = harnesses.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-        raw.extend(items.iter().cloned());
-    } else if let Some(list) = harnesses.get("list") {
-        if let Some(arr) = list.as_array() {
-            raw.extend(arr.iter().cloned());
-        } else if let Some(obj) = list.as_object() {
-            for (key, val) in obj {
-                let mut val = val.clone();
-                if let Some(map) = val.as_object_mut()
-                    && map.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-                {
-                    map.insert("id".into(), Value::String(key.clone()));
-                }
-                raw.push(val);
-            }
+    let with_id = |key: &String, val: &Value| {
+        let mut val = val.clone();
+        if let Some(map) = val.as_object_mut()
+            && map.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+        {
+            map.insert("id".into(), Value::String(key.clone()));
         }
-    } else if let Some(obj) = harnesses.as_object() {
-        for (key, val) in obj {
-            let mut val = val.clone();
-            if let Some(map) = val.as_object_mut()
-                && map.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-            {
-                map.insert("id".into(), Value::String(key.clone()));
+        val
+    };
+    match harnesses.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        Some(items) => raw.extend(items.iter().cloned()),
+        None => {
+            let list = harnesses.get("list").or_else(|| harnesses.is_object().then_some(harnesses));
+            if let Some(list) = list {
+                if let Some(arr) = list.as_array() {
+                    raw.extend(arr.iter().cloned());
+                } else if let Some(obj) = list.as_object() {
+                    raw.extend(obj.iter().map(|(key, val)| with_id(key, val)));
+                }
             }
-            raw.push(val);
         }
     }
     raw.iter().filter_map(normalize_harness).collect()
@@ -946,19 +871,15 @@ pub fn harness_entries(harnesses: &Value) -> Vec<Value> {
 
 fn watch_from_panel_item(item: &PanelItem, section_id: &str) -> WatchItem {
     let meta = item.meta.as_ref();
-    let at = meta.and_then(|m| m.get("at")).and_then(Value::as_f64);
-    let every = meta.and_then(|m| m.get("every")).and_then(|v| match v {
+    let field = |key: &str| meta.and_then(|m| m.get(key));
+    let at = field("at").and_then(Value::as_f64);
+    let every = field("every").and_then(|v| match v {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     });
-    let group = meta
-        .and_then(|m| m.get("group"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(section_id)
-        .to_string();
-    let running = item.active.or_else(|| meta.and_then(|m| m.get("running")).and_then(Value::as_bool)).unwrap_or(false);
+    let group = field("group").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(section_id).to_string();
+    let running = item.active.or_else(|| field("running").and_then(Value::as_bool)).unwrap_or(false);
     WatchItem {
         id: item.id.clone(),
         group,
@@ -990,264 +911,144 @@ pub fn watches_from_panels(panels: &[Panel]) -> Vec<WatchItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use serde_json::json;
+    fn decode<T: serde::de::DeserializeOwned>(s: &str) -> T {
+        serde_json::from_str(s).expect("decodes")
+    }
     #[test]
     fn decodes_server_wire_shapes() {
-        let hist: HistoryResponse = serde_json::from_str(
-            r#"{
-                "events": [{"id": 1, "type": "assistant", "text": "ok", "t": 1.0}],
-                "last": 1,
-                "workers": [
-                    {"id": "w1", "name": "alpha", "state": "running", "doing": {"name": "Bash", "summary": "cargo test"}},
-                    {"id": "w2", "name": "beta", "state": "running", "doing": {"text": "Checking logs"}},
-                    {"id": "w3", "name": "gamma", "state": "done", "doing": null}
-                ],
-                "build_commit": "abc123",
-                "client_protocol": 2
-            }"#,
-        )
-        .expect("history decodes");
+        let hist: HistoryResponse = decode(
+            r#"{"events":[{"id":1,"type":"assistant","text":"ok","t":1.0}],"last":1,"workers":[{"id":"w1","name":"alpha","state":"running","doing":{"name":"Bash","summary":"cargo test"}},{"id":"w2","name":"beta","state":"running","doing":{"text":"Checking logs"}},{"id":"w3","name":"gamma","state":"done","doing":null}],"build_commit":"abc123","client_protocol":2}"#,
+        );
         assert_eq!(doing_line(hist.workers[0].doing.as_ref()).as_deref(), Some("cargo test"));
         assert_eq!(doing_line(hist.workers[1].doing.as_ref()).as_deref(), Some("Checking logs"));
         assert_eq!(doing_line(hist.workers[2].doing.as_ref()), None);
         assert_eq!(hist.build_commit.as_deref(), Some("abc123"));
         assert_eq!(hist.client_protocol, Some(2));
-
-        let dev: DeviceInfo =
-            serde_json::from_str(r#"{"id":"d1","name":"phone","created":1.0,"used":2.0,"push":true,"this":false}"#)
-                .expect("device decodes");
-        assert_eq!(dev.push, Value::Bool(true));
-
-        let sec: SecretInfo =
-            serde_json::from_str(r#"{"name":"api_key","label":"API","t":12.5,"by":"phone"}"#).expect("secret decodes");
-        assert_eq!(sec.at, 12.5);
-        assert_eq!(sec.device.as_deref(), Some("phone"));
-
-        let hit: SearchHit =
-            serde_json::from_str(r#"{"in":"chat","id":null,"t":5.0,"type":"user","who":"user","parts":["hi"]}"#)
-                .expect("search hit decodes");
-        assert_eq!(hit.id, 0);
-        assert_eq!(hit.who.as_deref(), Some("user"));
+        let dev: DeviceInfo = decode(r#"{"id":"d1","name":"phone","created":1.0,"used":2.0,"push":true,"this":false}"#);
+        assert_eq!((dev.push.as_bool(), dev.this), (Some(true), false));
+        let sec: SecretInfo = decode(r#"{"name":"api_key","label":"API","t":12.5,"by":"phone"}"#);
+        assert_eq!((sec.at, sec.device.as_deref()), (12.5, Some("phone")));
+        let hit: SearchHit = decode(r#"{"in":"chat","id":null,"t":5.0,"type":"user","who":"user","parts":["hi"]}"#);
+        assert_eq!((hit.id, hit.who.as_deref()), (0, Some("user")));
     }
-
     #[test]
     fn event_record_accepts_string_numeric_and_null_ids() {
-        let uuid_ev: EventRecord = serde_json::from_str(
-            r#"{"id":"550e8400-e29b-41d4-a716-446655440000","type":"assistant","text":"hello","t":null}"#,
-        )
-        .expect("uuid id decodes");
-        assert_eq!(uuid_ev.id, 0);
-        assert_eq!(uuid_ev.raw_id, "550e8400-e29b-41d4-a716-446655440000");
+        let uuid_ev: EventRecord =
+            decode(r#"{"id":"550e8400-e29b-41d4-a716-446655440000","type":"assistant","text":"hello","t":null}"#);
+        assert_eq!((uuid_ev.id, uuid_ev.raw_id.as_str(), uuid_ev.t), (0, "550e8400-e29b-41d4-a716-446655440000", 0.0));
         assert_eq!(uuid_ev.id_key(), "550e8400-e29b-41d4-a716-446655440000");
-        assert_eq!(uuid_ev.t, 0.0);
-
         // Round-trip through JSON serialization (chat-cache.json) preserves raw_id.
         let rt: EventRecord = serde_json::from_str(&serde_json::to_string(&uuid_ev).unwrap()).unwrap();
-        assert_eq!(rt.id, 0);
-        assert_eq!(rt.raw_id, "550e8400-e29b-41d4-a716-446655440000");
-
-        let t3_ev: EventRecord =
-            serde_json::from_str(r#"{"id":"t3:0","type":"user","text":"hi","t":12.5}"#).expect("t3 id decodes");
-        assert_eq!(t3_ev.id, 0);
-        assert_eq!(t3_ev.raw_id, "t3:0");
+        assert_eq!((rt.id, rt.raw_id.as_str()), (0, "550e8400-e29b-41d4-a716-446655440000"));
+        let t3_ev: EventRecord = decode(r#"{"id":"t3:0","type":"user","text":"hi","t":12.5}"#);
+        assert_eq!((t3_ev.id, t3_ev.raw_id.as_str()), (0, "t3:0"));
         assert_eq!(t3_ev.id_key(), "t3:0");
-
-        let str_num: EventRecord =
-            serde_json::from_str(r#"{"id":"42","type":"user","text":"hi"}"#).expect("numeric string id decodes");
-        assert_eq!(str_num.id, 42);
-        assert_eq!(str_num.raw_id, "42");
+        let str_num: EventRecord = decode(r#"{"id":"42","type":"user","text":"hi"}"#);
+        assert_eq!((str_num.id, str_num.raw_id.as_str()), (42, "42"));
         assert_eq!(str_num.id_key(), "42");
-
-        let int_ev: EventRecord = serde_json::from_str(
-            r#"{
-                "id": 99,
-                "type": "assistant",
-                "t": 100.0,
-                "thread": "th1",
-                "from": 17,
-                "voice": true,
-                "queued": false,
-                "steered": true,
-                "quote": "earlier text",
-                "quote_id": 12,
-                "watch_id": "w1",
-                "replaces": 98,
-                "turn_id": 17,
-                "merged_turn_ids": [15, 16]
-            }"#,
-        )
-        .expect("rich event decodes");
-        assert_eq!(int_ev.id, 99);
-        assert_eq!(int_ev.raw_id, "99");
-        assert_eq!(int_ev.thread.as_deref(), Some("th1"));
-        assert_eq!(int_ev.from_u64(), Some(17));
-        assert_eq!(int_ev.from_str(), None);
-        assert_eq!(int_ev.voice, Some(true));
-        assert!(int_ev.steered);
-        assert_eq!(int_ev.quote.as_deref(), Some("earlier text"));
+        let int_ev: EventRecord = decode(
+            r#"{"id":99,"type":"assistant","t":100.0,"thread":"th1","from":17,"voice":true,"queued":false,"steered":true,"quote":"earlier text","quote_id":12,"watch_id":"w1","replaces":98,"turn_id":17,"merged_turn_ids":[15,16]}"#,
+        );
+        assert_eq!((int_ev.id, int_ev.raw_id.as_str()), (99, "99"));
+        assert_eq!(
+            (int_ev.thread.as_deref(), int_ev.quote.as_deref(), int_ev.watch_id.as_deref(), int_ev.from_str()),
+            (Some("th1"), Some("earlier text"), Some("w1"), None)
+        );
+        assert_eq!(
+            (int_ev.from_u64(), int_ev.quote_id, int_ev.replaces, int_ev.turn_id),
+            (Some(17), Some(12), Some(98), Some(17))
+        );
+        assert_eq!(
+            (int_ev.voice, int_ev.steered, int_ev.merged_turn_ids.as_slice()),
+            (Some(true), true, &[15, 16][..])
+        );
         assert_eq!(int_ev.str_field("quote"), Some("earlier text"));
-        assert_eq!(int_ev.quote_id, Some(12));
-        assert_eq!(int_ev.watch_id.as_deref(), Some("w1"));
-        assert_eq!(int_ev.replaces, Some(98));
-        assert_eq!(int_ev.turn_id, Some(17));
-        assert_eq!(int_ev.merged_turn_ids, vec![15, 16]);
-
-        let str_from: EventRecord =
-            serde_json::from_str(r#"{"id":100,"type":"user","from":"seimei"}"#).expect("string from decodes");
-        assert_eq!(str_from.from_str(), Some("seimei"));
-        assert_eq!(str_from.str_field("from"), Some("seimei"));
+        let str_from: EventRecord = decode(r#"{"id":100,"type":"user","from":"seimei"}"#);
+        assert_eq!((str_from.from_str(), str_from.str_field("from")), (Some("seimei"), Some("seimei")));
     }
-
     #[test]
     fn device_info_accepts_null_used() {
-        let dev: DeviceInfo = serde_json::from_str(
-            r#"{"id":"d2","name":"fresh-laptop","created":1700000000.0,"used":null,"push":false,"this":true}"#,
-        )
-        .expect("device with null used decodes");
-        assert_eq!(dev.id, "d2");
-        assert_eq!(dev.used, 0.0);
-        assert!(dev.this);
+        let dev: DeviceInfo =
+            decode(r#"{"id":"d2","name":"fresh-laptop","created":1700000000.0,"used":null,"push":false,"this":true}"#);
+        assert_eq!((dev.id.as_str(), dev.used, dev.this), ("d2", 0.0, true));
     }
-
     #[test]
     fn thread_info_serializes_shikigami_and_context_keys() {
-        let th: ThreadInfo = serde_json::from_str(
-            r#"{"id":"t1","name":"side","state":"done","shikigami":"w9","context":0.42,"archived":false}"#,
-        )
-        .expect("thread decodes");
-        assert_eq!(th.worker_id.as_deref(), Some("w9"));
-        assert_eq!(th.context_pct, Some(0.42));
-
+        let th: ThreadInfo =
+            decode(r#"{"id":"t1","name":"side","state":"done","shikigami":"w9","context":0.42,"archived":false}"#);
+        assert_eq!((th.worker_id.as_deref(), th.context_pct), (Some("w9"), Some(0.42)));
         let v = serde_json::to_value(&th).expect("thread serializes");
         assert_eq!(v["shikigami"], serde_json::json!("w9"));
         assert_eq!(v["context"], serde_json::json!(0.42));
         assert!(v.get("worker_id").is_none());
         assert!(v.get("context_pct").is_none());
-
         // Legacy aliases still deserialize cleanly.
-        let legacy: ThreadInfo =
-            serde_json::from_str(r#"{"id":"t2","worker_id":"w8","context_pct":0.5}"#).expect("legacy thread decodes");
-        assert_eq!(legacy.worker_id.as_deref(), Some("w8"));
-        assert_eq!(legacy.context_pct, Some(0.5));
+        let legacy: ThreadInfo = decode(r#"{"id":"t2","worker_id":"w8","context_pct":0.5}"#);
+        assert_eq!((legacy.worker_id.as_deref(), legacy.context_pct), (Some("w8"), Some(0.5)));
     }
-
     #[test]
     fn serde_json_preserves_object_key_order() {
-        let v: Value = serde_json::from_str(r#"{"claude": 1, "agy": 2, "codex": 3}"#).unwrap();
+        let v: Value = decode(r#"{"claude": 1, "agy": 2, "codex": 3}"#);
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["claude", "agy", "codex"]);
     }
-
     #[test]
     fn decodes_audit_local_config_watch_and_session_fields() {
-        let audit: AuditResponse = serde_json::from_str(
+        let audit: AuditResponse = decode(
             r#"{"calls":[{"event":"call","t":10.0,"who":"dispatcher","tool":"Bash","input":{"cmd":"ls"},"failed":true}]}"#,
-        )
-        .expect("audit decodes");
-        assert_eq!(audit.calls.len(), 1);
-        assert_eq!(audit.calls[0].tool, "Bash");
-        assert!(audit.calls[0].failed);
-
-        let watch: WatchItem = serde_json::from_str(
-            r#"{
-                "id":"w1","group":"time","title":"check build","sub":"seimei",
-                "running":false,"hook":{"path":"/hooks/w1","secret":"legacy","auth":"token"}
-            }"#,
-        )
-        .expect("watch decodes");
-        assert_eq!(watch.id, "w1");
-        assert_eq!(watch.group, "time");
-        assert_eq!(watch.title, "check build");
-
-        let local: LocalFileResponse = serde_json::from_str(
+        );
+        assert_eq!((audit.calls.len(), audit.calls[0].tool.as_str(), audit.calls[0].failed), (1, "Bash", true));
+        let watch: WatchItem = decode(
+            r#"{"id":"w1","group":"time","title":"check build","sub":"seimei","running":false,"hook":{"path":"/hooks/w1","secret":"legacy","auth":"token"}}"#,
+        );
+        assert_eq!((watch.id.as_str(), watch.group.as_str(), watch.title.as_str()), ("w1", "time", "check build"));
+        let local: LocalFileResponse = decode(
             r#"{"kind":"text","name":"a.rs","path":"/tmp/a.rs","size":12,"lines":["fn main() {}"],"truncated":false}"#,
-        )
-        .expect("local file decodes");
-        assert_eq!(local.kind, "text");
+        );
+        assert_eq!((local.kind.as_str(), local.truncated), ("text", false));
         assert_eq!(local.lines, vec!["fn main() {}"]);
-        assert!(!local.truncated);
-
-        let cfg: ConfigResponse = serde_json::from_str(
-            r#"{"toml":"[server]\nport = 8431\n","config":{"server":{"port":8431}},"meta":{"exists":true}}"#,
-        )
-        .expect("config decodes");
+        let cfg: ConfigResponse =
+            decode(r#"{"toml":"[server]\nport = 8431\n","config":{"server":{"port":8431}},"meta":{"exists":true}}"#);
         assert!(cfg.toml.contains("port = 8431"));
         assert_eq!(cfg.meta["exists"], serde_json::json!(true));
-
-        let sess: UserSessionInfo = serde_json::from_str(
-            r#"{
-                "pid": 1234, "name": "cli", "session_id": "s-1", "status": "asking",
-                "question": true, "waiting_for": "AskUserQuestion", "waiting_text": "Waiting",
-                "active": 55.0, "context": 0.35, "model": "opus", "effort": "high",
-                "reach": "tty", "via": "seimei", "stoppable": true, "diff": {"files": []}
-            }"#,
-        )
-        .expect("session decodes");
-        assert_eq!(sess.session_id.as_deref(), Some("s-1"));
-        assert!(sess.question);
-        assert_eq!(sess.waiting_for.as_deref(), Some("AskUserQuestion"));
-        assert_eq!(sess.waiting_text.as_deref(), Some("Waiting"));
-        assert_eq!(sess.active, Some(55.0));
-        assert_eq!(sess.context_pct, Some(0.35));
-        assert_eq!(sess.model.as_deref(), Some("opus"));
-        assert_eq!(sess.effort.as_deref(), Some("high"));
-        assert_eq!(sess.reach.as_deref(), Some("tty"));
-        assert_eq!(sess.via.as_deref(), Some("seimei"));
-        assert!(sess.stoppable);
-        assert!(sess.diff.is_some());
-
-        let state: DispatcherState = serde_json::from_str(
-            r#"{
-                "connected": true, "busy": true, "quick_busy": 1, "queued": 2,
-                "harness": "claude", "model": "sonnet", "effort": "high",
-                "turn_id": 77, "turn_started": 123.5, "turn_steps": 4, "turn_doing": "Reading"
-            }"#,
-        )
-        .expect("state decodes");
-        assert_eq!(state.queued, 2);
-        assert_eq!(state.effort.as_deref(), Some("high"));
-        assert_eq!(state.turn_id, Some(77));
-        assert_eq!(state.turn_started, Some(123.5));
-        assert_eq!(state.turn_steps, Some(4));
-        assert_eq!(state.turn_doing.as_deref(), Some("Reading"));
+        let sess: UserSessionInfo = decode(
+            r#"{"pid":1234,"name":"cli","session_id":"s-1","status":"asking","question":true,"waiting_for":"AskUserQuestion","waiting_text":"Waiting","active":55.0,"context":0.35,"model":"opus","effort":"high","reach":"tty","via":"seimei","stoppable":true,"diff":{"files":[]}}"#,
+        );
+        assert_eq!(
+            (sess.session_id.as_deref(), sess.waiting_for.as_deref(), sess.waiting_text.as_deref(), sess.question),
+            (Some("s-1"), Some("AskUserQuestion"), Some("Waiting"), true)
+        );
+        assert_eq!(
+            (sess.active, sess.context_pct, sess.model.as_deref(), sess.effort.as_deref()),
+            (Some(55.0), Some(0.35), Some("opus"), Some("high"))
+        );
+        assert_eq!(
+            (sess.reach.as_deref(), sess.via.as_deref(), sess.stoppable, sess.diff.is_some()),
+            (Some("tty"), Some("seimei"), true, true)
+        );
+        let state: DispatcherState = decode(
+            r#"{"connected":true,"busy":true,"quick_busy":1,"queued":2,"harness":"claude","model":"sonnet","effort":"high","turn_id":77,"turn_started":123.5,"turn_steps":4,"turn_doing":"Reading"}"#,
+        );
+        assert_eq!((state.queued, state.effort.as_deref(), state.turn_id), (2, Some("high"), Some(77)));
+        let st = &state;
+        assert_eq!((st.turn_started, st.turn_steps, st.turn_doing.as_deref()), (Some(123.5), Some(4), Some("Reading")));
     }
-
     #[test]
     fn doing_line_humanizes_tool_verbs_and_session_elapsed() {
-        assert_eq!(
-            doing_line(Some(&serde_json::json!({"name": "Read", "summary": "src/main.rs"}))).as_deref(),
-            Some("Reading a file: src/main.rs")
-        );
-        assert_eq!(
-            doing_line(Some(&serde_json::json!({"name": "Grep", "summary": "needle"}))).as_deref(),
-            Some("Searching the files: needle")
-        );
-        assert_eq!(doing_line(Some(&serde_json::json!({"name": "Edit"}))).as_deref(), Some("Editing a file"));
-        assert_eq!(
-            doing_line(Some(&serde_json::json!({"name": "Bash", "summary": "cargo test"}))).as_deref(),
-            Some("cargo test")
-        );
-        assert_eq!(doing_line(Some(&serde_json::json!({"name": "Bash"}))).as_deref(), Some("Running a command"));
-        assert_eq!(
-            doing_line(Some(&serde_json::json!({"name": "mcp__seimei__browser_open", "summary": "docs"}))).as_deref(),
-            Some("Using browser open: docs")
-        );
-
-        assert_eq!(
-            session_doing_line(Some(&serde_json::json!({"tool": "Read", "what": "Cargo.toml", "since": 100.0})), 142.0)
-                .as_deref(),
-            Some("Reading a file: Cargo.toml, 42s")
-        );
-        assert_eq!(
-            session_doing_line(
-                Some(&serde_json::json!({"tool": "Bash", "what": "cargo clippy", "since": 100.0})),
-                352.0
-            )
-            .as_deref(),
-            Some("cargo clippy, 4m")
-        );
+        let d = |v: Value| doing_line(Some(&v));
+        let s = |v: Value, now: f64| session_doing_line(Some(&v), now);
+        let check = |got: Option<String>, want: &str| assert_eq!(got.as_deref(), Some(want));
+        check(d(json!({"name": "Read", "summary": "src/main.rs"})), "Reading a file: src/main.rs");
+        check(d(json!({"name": "Grep", "summary": "needle"})), "Searching the files: needle");
+        check(d(json!({"name": "Edit"})), "Editing a file");
+        check(d(json!({"name": "Bash", "summary": "cargo test"})), "cargo test");
+        check(d(json!({"name": "Bash"})), "Running a command");
+        check(d(json!({"name": "mcp__seimei__browser_open", "summary": "docs"})), "Using browser open: docs");
+        let want_read = "Reading a file: Cargo.toml, 42s";
+        check(s(json!({"tool": "Read", "what": "Cargo.toml", "since": 100.0}), 142.0), want_read);
+        check(s(json!({"tool": "Bash", "what": "cargo clippy", "since": 100.0}), 352.0), "cargo clippy, 4m");
     }
-
     #[test]
     fn harness_entries_prefers_items_and_capabilities_with_list_fallback() {
         let items = serde_json::json!({
@@ -1263,48 +1064,33 @@ mod tests {
             "list": {"old": {"id": "acp:old"}}
         });
         let entries = harness_entries(&items);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["id"], "codex");
-        assert_eq!(entries[0]["capabilities"]["steer"], false);
-        assert_eq!(entries[0]["capabilities"]["account"], true);
-        assert_eq!(entries[0]["capabilities"]["effort"], true);
-
+        let c = |k: &str| entries[0]["capabilities"][k].as_bool();
+        assert_eq!((entries.len(), entries[0]["id"].as_str()), (1, Some("codex")));
+        assert_eq!((c("effort"), c("steer"), c("account")), (Some(true), Some(false), Some(true)));
         let actual_v1 = serde_json::json!({
             "default": "claude",
             "list": [{"id": "claude", "label": "Claude", "builtin": true, "models": ["opus"], "efforts": ["low", "high"], "default_model": "opus"}]
         });
         let entries = harness_entries(&actual_v1);
+        let c = |k: &str| entries[0]["capabilities"][k].as_bool();
         assert_eq!(entries[0]["id"], "claude");
-        assert_eq!(entries[0]["capabilities"]["effort"], true);
-        assert_eq!(entries[0]["capabilities"]["steer"], true);
-        assert_eq!(entries[0]["capabilities"]["resume"], true);
+        assert_eq!((c("effort"), c("steer"), c("resume")), (Some(true), Some(true), Some(true)));
         let old_map = serde_json::json!({"list": {"acp:agy": {"models": ["gemini"], "efforts": ["high"]}}});
         let entries = harness_entries(&old_map);
+        let c = |k: &str| entries[0]["capabilities"][k].as_bool();
         assert_eq!(entries[0]["id"], "agy");
-        assert_eq!(entries[0]["capabilities"]["effort"], true);
-        assert_eq!(entries[0]["capabilities"]["account"], false);
+        assert_eq!((c("effort"), c("account")), (Some(true), Some(false)));
     }
-
     #[test]
     fn panels_decode_and_watches_are_extracted() {
-        let panel: Panel = serde_json::from_str(
-            r#"{
-            "id":"watches","title":"Watches","icon":"watch","empty":"Timers and active triggers appear here.",
-            "badge":"1","sections":[{"id":"time","title":"Timers","items":[
-                {"id":"w1","title":"check build","subtitle":"seimei","badge":"Every 1h","active":true,
-                 "meta":{"group":"time","at":1700000000.0,"every":"1h","running":true},
-                 "actions":[{"id":"remove","label":"Remove","confirm":"seimei will be notified.","style":"danger"}]}
-            ]}]
-        }"#,
-        )
-        .expect("panel decodes");
+        let panel: Panel = decode(
+            r#"{"id":"watches","title":"Watches","icon":"watch","empty":"Timers and active triggers appear here.","badge":"1","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"check build","subtitle":"seimei","badge":"Every 1h","active":true,"meta":{"group":"time","at":1700000000.0,"every":"1h","running":true},"actions":[{"id":"remove","label":"Remove","confirm":"seimei will be notified.","style":"danger"}]}]}]}"#,
+        );
         assert_eq!(panel.sections[0].id, "time");
         let watches = watches_from_panels(&[panel]);
         assert_eq!(watches.len(), 1);
-        assert_eq!(watches[0].id, "w1");
-        assert_eq!(watches[0].group, "time");
-        assert_eq!(watches[0].title, "check build");
-        assert_eq!(watches[0].every.as_deref(), Some("1h"));
-        assert!(watches[0].running);
+        let w = &watches[0];
+        assert_eq!((w.id.as_str(), w.group.as_str(), w.title.as_str()), ("w1", "time", "check build"));
+        assert_eq!((w.every.as_deref(), w.running), (Some("1h"), true));
     }
 }

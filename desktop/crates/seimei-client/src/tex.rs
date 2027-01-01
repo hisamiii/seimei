@@ -114,16 +114,7 @@ pub fn render_latex_svg(src: &str, display: bool, color_hex: &str, font_size: f6
 }
 
 fn has_unclosed_environment(s: &str) -> bool {
-    let count = |pat: &str| {
-        let mut n = 0usize;
-        let mut rest = s;
-        while let Some(pos) = rest.find(pat) {
-            n += 1;
-            rest = &rest[pos + pat.len()..];
-        }
-        n
-    };
-    count(r"\begin{") != count(r"\end{")
+    s.matches(r"\begin{").count() != s.matches(r"\end{").count()
 }
 
 // ---------- LaTeX AST parser ----------
@@ -421,17 +412,7 @@ fn parse_environment(env: &str, body: &str, depth: usize) -> Node {
     };
 
     // Strip optional column alignment spec `{cc}` after `\begin{array}`.
-    let body = if env == "array" {
-        let trimmed = body.trim_start();
-        if trimmed.starts_with('{') {
-            let (_, after) = read_arg(trimmed);
-            after
-        } else {
-            body
-        }
-    } else {
-        body
-    };
+    let body = if env == "array" && body.trim_start().starts_with('{') { read_arg(body.trim_start()).1 } else { body };
 
     let raw_rows = split_top_level(body, r"\\");
     let mut rows = Vec::new();
@@ -621,6 +602,12 @@ fn read_until_right(s: &str) -> Option<(&str, String, &str)> {
 
 // ---------- Unicode formatter (inline text & plain fallback) ----------
 
+fn render_inline(node: &Node) -> String {
+    let mut out = String::new();
+    format_node(node, &mut out);
+    out
+}
+
 fn format_node(node: &Node, out: &mut String) {
     match node {
         Node::Seq(items) => {
@@ -654,23 +641,19 @@ fn format_node(node: &Node, out: &mut String) {
         Node::Script { base, sub, sup } => {
             format_node(base, out);
             if let Some(sb) = sub {
-                let mut rendered = String::new();
-                format_node(sb, &mut rendered);
+                let rendered = render_inline(sb);
                 let rendered = rendered.trim();
                 push_script_unicode(out, rendered, false);
             }
             if let Some(sp) = sup {
-                let mut rendered = String::new();
-                format_node(sp, &mut rendered);
+                let rendered = render_inline(sp);
                 let rendered = rendered.trim();
                 push_script_unicode(out, rendered, true);
             }
         }
         Node::Frac { num, den, bar } => {
-            let mut n = String::new();
-            let mut d = String::new();
-            format_node(num, &mut n);
-            format_node(den, &mut d);
+            let n = render_inline(num);
+            let d = render_inline(den);
             let n = n.trim();
             let d = d.trim();
             if *bar {
@@ -691,8 +674,7 @@ fn format_node(node: &Node, out: &mut String) {
         }
         Node::Sqrt { index, body } => {
             if let Some(idx) = index {
-                let mut r = String::new();
-                format_node(idx, &mut r);
+                let r = render_inline(idx);
                 let r = r.trim();
                 let mapped: Option<String> = r.chars().map(to_sup).collect();
                 match mapped {
@@ -704,8 +686,7 @@ fn format_node(node: &Node, out: &mut String) {
                     }
                 }
             }
-            let mut inner = String::new();
-            format_node(body, &mut inner);
+            let inner = render_inline(body);
             let inner = inner.trim();
             out.push('\u{221a}');
             if inner.chars().count() > 1 {
@@ -717,8 +698,7 @@ fn format_node(node: &Node, out: &mut String) {
             }
         }
         Node::Accent { kind, body } => {
-            let mut inner = String::new();
-            format_node(body, &mut inner);
+            let inner = render_inline(body);
             let inner = inner.trim();
             let comb = match kind {
                 AccentKind::Hat => Some('\u{0302}'),
@@ -739,8 +719,7 @@ fn format_node(node: &Node, out: &mut String) {
             }
         }
         Node::Styled { style, body } => {
-            let mut inner = String::new();
-            format_node(body, &mut inner);
+            let inner = render_inline(body);
             out.push_str(&apply_font_str(&inner, Some(*style)));
         }
         Node::Delim { left, right, body } => {
@@ -758,8 +737,7 @@ fn format_node(node: &Node, out: &mut String) {
                     if ci > 0 {
                         out.push_str(", ");
                     }
-                    let mut c = String::new();
-                    format_node(cell, &mut c);
+                    let c = render_inline(cell);
                     out.push_str(c.trim());
                 }
             }
@@ -896,16 +874,9 @@ fn layout_node(node: &Node, fs: f64, display: bool, color: &str, font: Option<Ma
             }
             LayoutBox { width: x, ascent: asc, descent: desc, svg }
         }
-        Node::Ident(s) => {
+        Node::Ident(s) | Node::Text(s) => {
             let mapped = apply_font_str(s, font);
-            let italic = matches!(font, None | Some(MathFont::Italic));
-            let bold = matches!(font, Some(MathFont::Bold));
-            let mono = matches!(font, Some(MathFont::Mono));
-            text_box(&mapped, fs, color, italic, bold, mono)
-        }
-        Node::Text(s) => {
-            let mapped = apply_font_str(s, font);
-            let italic = matches!(font, Some(MathFont::Italic));
+            let italic = matches!(font, Some(MathFont::Italic)) || (matches!(node, Node::Ident(_)) && font.is_none());
             let bold = matches!(font, Some(MathFont::Bold));
             let mono = matches!(font, Some(MathFont::Mono));
             text_box(&mapped, fs, color, italic, bold, mono)
@@ -1343,21 +1314,18 @@ fn to_calligraphic(c: char) -> Option<char> {
 
 #[rustfmt::skip]
 static SUP_CHARS: &[(char, char)] = &[
-    ('(', '\u{207d}'), (')', '\u{207e}'), ('+', '\u{207a}'), ('-', '\u{207b}'),
-    ('0', '\u{2070}'), ('1', '\u{00b9}'), ('2', '\u{00b2}'), ('3', '\u{00b3}'),
-    ('4', '\u{2074}'), ('5', '\u{2075}'), ('6', '\u{2076}'), ('7', '\u{2077}'),
-    ('8', '\u{2078}'), ('9', '\u{2079}'), ('=', '\u{207c}'), ('A', '\u{1d2c}'),
-    ('B', '\u{1d2e}'), ('D', '\u{1d30}'), ('E', '\u{1d31}'), ('G', '\u{1d33}'),
-    ('H', '\u{1d34}'), ('I', '\u{1d35}'), ('J', '\u{1d36}'), ('K', '\u{1d37}'),
-    ('L', '\u{1d38}'), ('M', '\u{1d39}'), ('N', '\u{1d3a}'), ('O', '\u{1d3c}'),
-    ('P', '\u{1d3e}'), ('R', '\u{1d3f}'), ('T', '\u{1d40}'), ('U', '\u{1d41}'),
-    ('V', '\u{2c7d}'), ('W', '\u{1d42}'), ('a', '\u{1d43}'), ('b', '\u{1d47}'),
-    ('c', '\u{1d9c}'), ('d', '\u{1d48}'), ('e', '\u{1d49}'), ('f', '\u{1da0}'),
-    ('g', '\u{1d4d}'), ('h', '\u{02b0}'), ('i', '\u{2071}'), ('j', '\u{02b2}'),
-    ('k', '\u{1d4f}'), ('l', '\u{02e1}'), ('m', '\u{1d50}'), ('n', '\u{207f}'),
-    ('o', '\u{1d52}'), ('p', '\u{1d56}'), ('r', '\u{02b3}'), ('s', '\u{02e2}'),
-    ('t', '\u{1d57}'), ('u', '\u{1d58}'), ('v', '\u{1d5b}'), ('w', '\u{02b7}'),
-    ('x', '\u{02e3}'), ('y', '\u{02b8}'), ('z', '\u{1dbb}'), ('\u{2212}', '\u{207b}'),
+    ('(', '\u{207d}'), (')', '\u{207e}'), ('+', '\u{207a}'), ('-', '\u{207b}'), ('0', '\u{2070}'),
+    ('1', '\u{00b9}'), ('2', '\u{00b2}'), ('3', '\u{00b3}'), ('4', '\u{2074}'), ('5', '\u{2075}'),
+    ('6', '\u{2076}'), ('7', '\u{2077}'), ('8', '\u{2078}'), ('9', '\u{2079}'), ('=', '\u{207c}'),
+    ('A', '\u{1d2c}'), ('B', '\u{1d2e}'), ('D', '\u{1d30}'), ('E', '\u{1d31}'), ('G', '\u{1d33}'),
+    ('H', '\u{1d34}'), ('I', '\u{1d35}'), ('J', '\u{1d36}'), ('K', '\u{1d37}'), ('L', '\u{1d38}'),
+    ('M', '\u{1d39}'), ('N', '\u{1d3a}'), ('O', '\u{1d3c}'), ('P', '\u{1d3e}'), ('R', '\u{1d3f}'),
+    ('T', '\u{1d40}'), ('U', '\u{1d41}'), ('V', '\u{2c7d}'), ('W', '\u{1d42}'), ('a', '\u{1d43}'),
+    ('b', '\u{1d47}'), ('c', '\u{1d9c}'), ('d', '\u{1d48}'), ('e', '\u{1d49}'), ('f', '\u{1da0}'),
+    ('g', '\u{1d4d}'), ('h', '\u{02b0}'), ('i', '\u{2071}'), ('j', '\u{02b2}'), ('k', '\u{1d4f}'),
+    ('l', '\u{02e1}'), ('m', '\u{1d50}'), ('n', '\u{207f}'), ('o', '\u{1d52}'), ('p', '\u{1d56}'),
+    ('r', '\u{02b3}'), ('s', '\u{02e2}'), ('t', '\u{1d57}'), ('u', '\u{1d58}'), ('v', '\u{1d5b}'),
+    ('w', '\u{02b7}'), ('x', '\u{02e3}'), ('y', '\u{02b8}'), ('z', '\u{1dbb}'), ('\u{2212}', '\u{207b}'),
 ];
 
 fn to_sup(c: char) -> Option<char> {
@@ -1366,15 +1334,13 @@ fn to_sup(c: char) -> Option<char> {
 
 #[rustfmt::skip]
 static SUB_CHARS: &[(char, char)] = &[
-    ('(', '\u{208d}'), (')', '\u{208e}'), ('+', '\u{208a}'), ('-', '\u{208b}'),
-    ('0', '\u{2080}'), ('1', '\u{2081}'), ('2', '\u{2082}'), ('3', '\u{2083}'),
-    ('4', '\u{2084}'), ('5', '\u{2085}'), ('6', '\u{2086}'), ('7', '\u{2087}'),
-    ('8', '\u{2088}'), ('9', '\u{2089}'), ('=', '\u{208c}'), ('a', '\u{2090}'),
-    ('e', '\u{2091}'), ('h', '\u{2095}'), ('i', '\u{1d62}'), ('j', '\u{2c7c}'),
-    ('k', '\u{2096}'), ('l', '\u{2097}'), ('m', '\u{2098}'), ('n', '\u{2099}'),
-    ('o', '\u{2092}'), ('p', '\u{209a}'), ('r', '\u{1d63}'), ('s', '\u{209b}'),
-    ('t', '\u{209c}'), ('u', '\u{1d64}'), ('v', '\u{1d65}'), ('x', '\u{2093}'),
-    ('\u{2212}', '\u{208b}'),
+    ('(', '\u{208d}'), (')', '\u{208e}'), ('+', '\u{208a}'), ('-', '\u{208b}'), ('0', '\u{2080}'),
+    ('1', '\u{2081}'), ('2', '\u{2082}'), ('3', '\u{2083}'), ('4', '\u{2084}'), ('5', '\u{2085}'),
+    ('6', '\u{2086}'), ('7', '\u{2087}'), ('8', '\u{2088}'), ('9', '\u{2089}'), ('=', '\u{208c}'),
+    ('a', '\u{2090}'), ('e', '\u{2091}'), ('h', '\u{2095}'), ('i', '\u{1d62}'), ('j', '\u{2c7c}'),
+    ('k', '\u{2096}'), ('l', '\u{2097}'), ('m', '\u{2098}'), ('n', '\u{2099}'), ('o', '\u{2092}'),
+    ('p', '\u{209a}'), ('r', '\u{1d63}'), ('s', '\u{209b}'), ('t', '\u{209c}'), ('u', '\u{1d64}'),
+    ('v', '\u{1d65}'), ('x', '\u{2093}'), ('\u{2212}', '\u{208b}'),
 ];
 
 fn to_sub(c: char) -> Option<char> {
@@ -1386,8 +1352,7 @@ static BIG_OPERATORS: &[(&str, &str, bool)] = &[
     ("bigcap", "\u{22c2}", true), ("bigcup", "\u{22c3}", true), ("bigoplus", "\u{2a01}", true),
     ("bigotimes", "\u{2a02}", true), ("bigvee", "\u{22c1}", true), ("bigwedge", "\u{22c0}", true),
     ("coprod", "\u{2210}", true), ("iiint", "\u{222d}", false), ("iint", "\u{222c}", false),
-    ("int", "\u{222b}", false), ("oint", "\u{222e}", false), ("prod", "\u{220f}", true),
-    ("sum", "\u{2211}", true),
+    ("int", "\u{222b}", false), ("oint", "\u{222e}", false), ("prod", "\u{220f}", true), ("sum", "\u{2211}", true),
 ];
 
 fn big_operator(cmd: &str) -> Option<(&'static str, bool)> {
@@ -1396,15 +1361,12 @@ fn big_operator(cmd: &str) -> Option<(&'static str, bool)> {
 
 #[rustfmt::skip]
 static NAMED_OPERATORS: &[(&str, &str)] = &[
-    ("Pr", "Pr"), ("arccos", "arccos"), ("arcsin", "arcsin"), ("arctan", "arctan"),
-    ("arg", "arg"), ("bmod", "mod"), ("cos", "cos"), ("cosh", "cosh"),
-    ("cot", "cot"), ("coth", "coth"), ("csc", "csc"), ("deg", "deg"),
-    ("det", "det"), ("dim", "dim"), ("exp", "exp"), ("gcd", "gcd"),
-    ("hom", "hom"), ("inf", "inf"), ("ker", "ker"), ("lg", "lg"),
-    ("lim", "lim"), ("liminf", "lim inf"), ("limsup", "lim sup"), ("ln", "ln"),
-    ("log", "log"), ("max", "max"), ("min", "min"), ("mod", "mod"),
-    ("sec", "sec"), ("sin", "sin"), ("sinh", "sinh"), ("sup", "sup"),
-    ("tan", "tan"), ("tanh", "tanh"),
+    ("Pr", "Pr"), ("arccos", "arccos"), ("arcsin", "arcsin"), ("arctan", "arctan"), ("arg", "arg"),
+    ("bmod", "mod"), ("cos", "cos"), ("cosh", "cosh"), ("cot", "cot"), ("coth", "coth"), ("csc", "csc"),
+    ("deg", "deg"), ("det", "det"), ("dim", "dim"), ("exp", "exp"), ("gcd", "gcd"), ("hom", "hom"), ("inf", "inf"),
+    ("ker", "ker"), ("lg", "lg"), ("lim", "lim"), ("liminf", "lim inf"), ("limsup", "lim sup"), ("ln", "ln"),
+    ("log", "log"), ("max", "max"), ("min", "min"), ("mod", "mod"), ("sec", "sec"), ("sin", "sin"),
+    ("sinh", "sinh"), ("sup", "sup"), ("tan", "tan"), ("tanh", "tanh"),
 ];
 
 fn named_operator(cmd: &str) -> Option<&'static str> {
@@ -1413,27 +1375,21 @@ fn named_operator(cmd: &str) -> Option<&'static str> {
 
 #[rustfmt::skip]
 static SPACED_OPERATORS: &[(&str, &str)] = &[
-    ("Leftarrow", "\u{21d0}"), ("Leftrightarrow", "\u{21d4}"), ("Rightarrow", "\u{21d2}"),
-    ("approx", "\u{2248}"), ("ast", "\u{2217}"), ("bullet", "\u{2022}"),
-    ("cap", "\u{2229}"), ("cdot", "\u{00b7}"), ("circ", "\u{2218}"),
-    ("cong", "\u{2245}"), ("cup", "\u{222a}"), ("div", "\u{00f7}"),
-    ("equiv", "\u{2261}"), ("ge", "\u{2265}"), ("geq", "\u{2265}"),
-    ("gets", "\u{2190}"), ("gg", "\u{226b}"), ("iff", "\u{21d4}"),
-    ("impliedby", "\u{21d0}"), ("implies", "\u{21d2}"), ("in", "\u{2208}"),
-    ("land", "\u{2227}"), ("le", "\u{2264}"), ("leftarrow", "\u{2190}"),
-    ("leftrightarrow", "\u{2194}"), ("leq", "\u{2264}"), ("ll", "\u{226a}"),
+    ("Leftarrow", "\u{21d0}"), ("Leftrightarrow", "\u{21d4}"), ("Rightarrow", "\u{21d2}"), ("approx", "\u{2248}"),
+    ("ast", "\u{2217}"), ("bullet", "\u{2022}"), ("cap", "\u{2229}"), ("cdot", "\u{00b7}"), ("circ", "\u{2218}"),
+    ("cong", "\u{2245}"), ("cup", "\u{222a}"), ("div", "\u{00f7}"), ("equiv", "\u{2261}"), ("ge", "\u{2265}"),
+    ("geq", "\u{2265}"), ("gets", "\u{2190}"), ("gg", "\u{226b}"), ("iff", "\u{21d4}"), ("impliedby", "\u{21d0}"),
+    ("implies", "\u{21d2}"), ("in", "\u{2208}"), ("land", "\u{2227}"), ("le", "\u{2264}"),
+    ("leftarrow", "\u{2190}"), ("leftrightarrow", "\u{2194}"), ("leq", "\u{2264}"), ("ll", "\u{226a}"),
     ("longleftarrow", "\u{27f5}"), ("longleftrightarrow", "\u{27f7}"), ("longmapsto", "\u{27fc}"),
-    ("longrightarrow", "\u{27f6}"), ("lor", "\u{2228}"), ("mapsto", "\u{21a6}"),
-    ("mid", "|"), ("models", "\u{22a8}"), ("mp", "\u{2213}"),
-    ("ne", "\u{2260}"), ("neq", "\u{2260}"), ("ni", "\u{220b}"),
-    ("notin", "\u{2209}"), ("odot", "\u{2299}"), ("oplus", "\u{2295}"),
-    ("otimes", "\u{2297}"), ("parallel", "\u{2225}"), ("perp", "\u{22a5}"),
-    ("pm", "\u{00b1}"), ("prec", "\u{227a}"), ("preceq", "\u{227c}"),
-    ("propto", "\u{221d}"), ("rightarrow", "\u{2192}"), ("setminus", "\u{2216}"),
-    ("sim", "\u{223c}"), ("simeq", "\u{2243}"), ("star", "\u{22c6}"),
-    ("subset", "\u{2282}"), ("subseteq", "\u{2286}"), ("succ", "\u{227b}"),
-    ("succeq", "\u{227d}"), ("supset", "\u{2283}"), ("supseteq", "\u{2287}"),
-    ("times", "\u{00d7}"), ("to", "\u{2192}"), ("vdash", "\u{22a2}"),
+    ("longrightarrow", "\u{27f6}"), ("lor", "\u{2228}"), ("mapsto", "\u{21a6}"), ("mid", "|"),
+    ("models", "\u{22a8}"), ("mp", "\u{2213}"), ("ne", "\u{2260}"), ("neq", "\u{2260}"), ("ni", "\u{220b}"),
+    ("notin", "\u{2209}"), ("odot", "\u{2299}"), ("oplus", "\u{2295}"), ("otimes", "\u{2297}"),
+    ("parallel", "\u{2225}"), ("perp", "\u{22a5}"), ("pm", "\u{00b1}"), ("prec", "\u{227a}"),
+    ("preceq", "\u{227c}"), ("propto", "\u{221d}"), ("rightarrow", "\u{2192}"), ("setminus", "\u{2216}"),
+    ("sim", "\u{223c}"), ("simeq", "\u{2243}"), ("star", "\u{22c6}"), ("subset", "\u{2282}"),
+    ("subseteq", "\u{2286}"), ("succ", "\u{227b}"), ("succeq", "\u{227d}"), ("supset", "\u{2283}"),
+    ("supseteq", "\u{2287}"), ("times", "\u{00d7}"), ("to", "\u{2192}"), ("vdash", "\u{22a2}"),
     ("vee", "\u{2228}"), ("wedge", "\u{2227}"),
 ];
 
@@ -1443,46 +1399,25 @@ fn spaced_operator(cmd: &str) -> Option<&'static str> {
 
 #[rustfmt::skip]
 static LATEX_SYMBOLS: &[(&str, &str)] = &[
-    ("Delta", "\u{0394}"), ("Gamma", "\u{0393}"),
-    ("Im", "\u{2111}"), ("Lambda", "\u{039b}"),
-    ("Omega", "\u{03a9}"), ("Phi", "\u{03a6}"),
-    ("Pi", "\u{03a0}"), ("Psi", "\u{03a8}"),
-    ("Re", "\u{211c}"), ("Sigma", "\u{03a3}"),
-    ("Theta", "\u{0398}"), ("Upsilon", "\u{03a5}"),
-    ("Xi", "\u{039e}"), ("aleph", "\u{2135}"),
-    ("alpha", "\u{03b1}"), ("angle", "\u{2220}"),
-    ("beta", "\u{03b2}"), ("cdots", "\u{22ef}"),
-    ("chi", "\u{03c7}"), ("dagger", "\u{2020}"),
-    ("ddagger", "\u{2021}"), ("ddots", "\u{22f1}"),
-    ("degree", "\u{00b0}"), ("delta", "\u{03b4}"),
-    ("diamond", "\u{25c7}"), ("dots", "\u{2026}"),
-    ("downarrow", "\u{2193}"), ("ell", "\u{2113}"),
-    ("emptyset", "\u{2205}"), ("epsilon", "\u{03b5}"),
-    ("eta", "\u{03b7}"), ("exists", "\u{2203}"),
-    ("forall", "\u{2200}"), ("gamma", "\u{03b3}"),
-    ("hbar", "\u{210f}"), ("infty", "\u{221e}"),
-    ("iota", "\u{03b9}"), ("kappa", "\u{03ba}"),
-    ("lambda", "\u{03bb}"), ("langle", "\u{27e8}"),
-    ("lceil", "\u{2308}"), ("ldots", "\u{2026}"),
-    ("lfloor", "\u{230a}"), ("lnot", "\u{00ac}"),
-    ("mu", "\u{03bc}"), ("nabla", "\u{2207}"),
-    ("nearrow", "\u{2197}"), ("neg", "\u{00ac}"),
-    ("nexists", "\u{2204}"), ("nu", "\u{03bd}"),
-    ("omega", "\u{03c9}"), ("partial", "\u{2202}"),
-    ("phi", "\u{03c6}"), ("pi", "\u{03c0}"),
-    ("prime", "\u{2032}"), ("psi", "\u{03c8}"),
-    ("rangle", "\u{27e9}"), ("rceil", "\u{2309}"),
-    ("rfloor", "\u{230b}"), ("rho", "\u{03c1}"),
-    ("searrow", "\u{2198}"), ("sigma", "\u{03c3}"),
-    ("square", "\u{25a1}"), ("tau", "\u{03c4}"),
-    ("theta", "\u{03b8}"), ("triangle", "\u{25b3}"),
-    ("uparrow", "\u{2191}"), ("updownarrow", "\u{2195}"),
-    ("upsilon", "\u{03c5}"), ("varepsilon", "\u{03b5}"),
-    ("varnothing", "\u{2205}"), ("varphi", "\u{03c6}"),
-    ("varpi", "\u{03c0}"), ("varrho", "\u{03c1}"),
-    ("varsigma", "\u{03c3}"), ("vartheta", "\u{03b8}"),
-    ("vdots", "\u{22ee}"), ("wp", "\u{2118}"),
-    ("xi", "\u{03be}"), ("zeta", "\u{03b6}"),
+    ("Delta", "\u{0394}"), ("Gamma", "\u{0393}"), ("Im", "\u{2111}"), ("Lambda", "\u{039b}"),
+    ("Omega", "\u{03a9}"), ("Phi", "\u{03a6}"), ("Pi", "\u{03a0}"), ("Psi", "\u{03a8}"), ("Re", "\u{211c}"),
+    ("Sigma", "\u{03a3}"), ("Theta", "\u{0398}"), ("Upsilon", "\u{03a5}"), ("Xi", "\u{039e}"),
+    ("aleph", "\u{2135}"), ("alpha", "\u{03b1}"), ("angle", "\u{2220}"), ("beta", "\u{03b2}"),
+    ("cdots", "\u{22ef}"), ("chi", "\u{03c7}"), ("dagger", "\u{2020}"), ("ddagger", "\u{2021}"),
+    ("ddots", "\u{22f1}"), ("degree", "\u{00b0}"), ("delta", "\u{03b4}"), ("diamond", "\u{25c7}"),
+    ("dots", "\u{2026}"), ("downarrow", "\u{2193}"), ("ell", "\u{2113}"), ("emptyset", "\u{2205}"),
+    ("epsilon", "\u{03b5}"), ("eta", "\u{03b7}"), ("exists", "\u{2203}"), ("forall", "\u{2200}"),
+    ("gamma", "\u{03b3}"), ("hbar", "\u{210f}"), ("infty", "\u{221e}"), ("iota", "\u{03b9}"),
+    ("kappa", "\u{03ba}"), ("lambda", "\u{03bb}"), ("langle", "\u{27e8}"), ("lceil", "\u{2308}"),
+    ("ldots", "\u{2026}"), ("lfloor", "\u{230a}"), ("lnot", "\u{00ac}"), ("mu", "\u{03bc}"), ("nabla", "\u{2207}"),
+    ("nearrow", "\u{2197}"), ("neg", "\u{00ac}"), ("nexists", "\u{2204}"), ("nu", "\u{03bd}"),
+    ("omega", "\u{03c9}"), ("partial", "\u{2202}"), ("phi", "\u{03c6}"), ("pi", "\u{03c0}"), ("prime", "\u{2032}"),
+    ("psi", "\u{03c8}"), ("rangle", "\u{27e9}"), ("rceil", "\u{2309}"), ("rfloor", "\u{230b}"),
+    ("rho", "\u{03c1}"), ("searrow", "\u{2198}"), ("sigma", "\u{03c3}"), ("square", "\u{25a1}"),
+    ("tau", "\u{03c4}"), ("theta", "\u{03b8}"), ("triangle", "\u{25b3}"), ("uparrow", "\u{2191}"),
+    ("updownarrow", "\u{2195}"), ("upsilon", "\u{03c5}"), ("varepsilon", "\u{03b5}"), ("varnothing", "\u{2205}"),
+    ("varphi", "\u{03c6}"), ("varpi", "\u{03c0}"), ("varrho", "\u{03c1}"), ("varsigma", "\u{03c3}"),
+    ("vartheta", "\u{03b8}"), ("vdots", "\u{22ee}"), ("wp", "\u{2118}"), ("xi", "\u{03be}"), ("zeta", "\u{03b6}"),
 ];
 
 fn latex_symbol(cmd: &str) -> Option<&'static str> {
@@ -1492,7 +1427,6 @@ fn latex_symbol(cmd: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn formats_common_latex() {
         assert_eq!(format_latex("x^2 + y_1"), "x\u{00b2} + y\u{2081}");
@@ -1500,7 +1434,6 @@ mod tests {
         assert_eq!(format_latex(r"\frac{a+b}{c+d}"), "(a + b)/(c + d)");
         assert_eq!(format_latex(r"\alpha \le \beta"), "\u{03b1} \u{2264} \u{03b2}");
     }
-
     #[test]
     fn formats_roots_fonts_accents_operators_and_environments() {
         assert_eq!(format_latex(r"\sqrt[3]{x}"), "\u{00b3}\u{221a}x");
@@ -1516,72 +1449,52 @@ mod tests {
             "\u{230a}x\u{230b} + \u{27e8}u, v\u{27e9}"
         );
     }
-
     #[test]
     fn renders_2d_svg_for_fractions_radicals_limits_and_matrices() {
         let frac = render_latex_svg(r"\frac{a+b}{c+d}", true, "#cdd6f4", 18.0).unwrap();
         assert!(frac.svg.contains("<line"));
         assert!(frac.height > 24.0);
-
         let sqrt = render_latex_svg(r"\sqrt[3]{x^2 + 1}", true, "#cdd6f4", 18.0).unwrap();
         assert!(sqrt.svg.contains("<path"));
         assert!(sqrt.svg.contains(">3<"));
-
         let sum = render_latex_svg(r"\sum_{i=1}^{n} i^2 = \frac{n(n+1)(2n+1)}{6}", true, "#cdd6f4", 18.0).unwrap();
         assert!(sum.svg.contains("\u{2211}"));
         assert!(sum.height > 32.0);
-
         let mat = render_latex_svg(r"\begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}", true, "#cdd6f4", 18.0).unwrap();
         assert!(mat.svg.contains("<path"));
         assert!(mat.height > 30.0);
-
         // Unclosed environment returns None so callers can fall back cleanly.
         assert!(render_latex_svg(r"\begin{pmatrix} 1 & 2", true, "#cdd6f4", 18.0).is_none());
     }
-
     #[test]
     fn symbol_tables_are_sorted_and_searchable() {
-        for w in SUP_CHARS.windows(2) {
-            assert!(w[0].0 < w[1].0, "SUP_CHARS not sorted at {:?}", w[0].0);
+        fn check<K: Copy + Ord + std::fmt::Debug, V: Copy + PartialEq + std::fmt::Debug>(
+            table: &[(K, V)],
+            lookup: impl Fn(K) -> Option<V>,
+            name: &str,
+        ) {
+            for w in table.windows(2) {
+                assert!(w[0].0 < w[1].0, "{name} not sorted at {:?}", w[0].0);
+            }
+            for &(k, v) in table {
+                assert_eq!(lookup(k), Some(v), "{name} lookup({k:?}) failed");
+            }
         }
-        for &(k, v) in SUP_CHARS {
-            assert_eq!(to_sup(k), Some(v), "to_sup({:?}) failed", k);
-        }
-        for w in SUB_CHARS.windows(2) {
-            assert!(w[0].0 < w[1].0, "SUB_CHARS not sorted at {:?}", w[0].0);
-        }
-        for &(k, v) in SUB_CHARS {
-            assert_eq!(to_sub(k), Some(v), "to_sub({:?}) failed", k);
-        }
-        for w in LATEX_SYMBOLS.windows(2) {
-            assert!(w[0].0 < w[1].0, "LATEX_SYMBOLS not sorted at {}", w[0].0);
-        }
-        for &(k, v) in LATEX_SYMBOLS {
-            assert_eq!(latex_symbol(k), Some(v), "latex_symbol({:?}) failed", k);
-        }
+        check(SUP_CHARS, to_sup, "SUP_CHARS");
+        check(SUB_CHARS, to_sub, "SUB_CHARS");
+        check(LATEX_SYMBOLS, latex_symbol, "LATEX_SYMBOLS");
+        check(NAMED_OPERATORS, named_operator, "NAMED_OPERATORS");
+        check(SPACED_OPERATORS, spaced_operator, "SPACED_OPERATORS");
         for w in BIG_OPERATORS.windows(2) {
             assert!(w[0].0 < w[1].0, "BIG_OPERATORS not sorted at {}", w[0].0);
         }
         for &(k, v, b) in BIG_OPERATORS {
             assert_eq!(big_operator(k), Some((v, b)), "big_operator({:?}) failed", k);
         }
-        for w in NAMED_OPERATORS.windows(2) {
-            assert!(w[0].0 < w[1].0, "NAMED_OPERATORS not sorted at {}", w[0].0);
-        }
-        for &(k, v) in NAMED_OPERATORS {
-            assert_eq!(named_operator(k), Some(v), "named_operator({:?}) failed", k);
-        }
-        for w in SPACED_OPERATORS.windows(2) {
-            assert!(w[0].0 < w[1].0, "SPACED_OPERATORS not sorted at {}", w[0].0);
-        }
-        for &(k, v) in SPACED_OPERATORS {
-            assert_eq!(spaced_operator(k), Some(v), "spaced_operator({:?}) failed", k);
-        }
-        assert_eq!(to_sup('q'), None);
-        assert_eq!(to_sub('b'), None);
-        assert_eq!(latex_symbol("nonexistent"), None);
-        assert_eq!(big_operator("nonexistent"), None);
-        assert_eq!(named_operator("nonexistent"), None);
-        assert_eq!(spaced_operator("nonexistent"), None);
+        assert_eq!((to_sup('q'), to_sub('b'), latex_symbol("nonexistent")), (None, None, None));
+        assert_eq!(
+            (big_operator("nonexistent"), named_operator("nonexistent"), spaced_operator("nonexistent")),
+            (None, None, None)
+        );
     }
 }

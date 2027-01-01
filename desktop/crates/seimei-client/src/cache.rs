@@ -63,6 +63,8 @@ pub struct UiPrefs {
     pub open_projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_server: Option<String>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub closed_thread_groups: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -77,6 +79,7 @@ impl Default for UiPrefs {
             session_seen: HashMap::new(),
             open_projects: Vec::new(),
             last_server: None,
+            closed_thread_groups: Vec::new(),
         }
     }
 }
@@ -153,33 +156,18 @@ fn resolve_platform_data_root(
     fn non_empty(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|s| !s.is_empty())
     }
-    match os {
-        "macos" => {
-            if let Some(h) = non_empty(home) {
-                return PathBuf::from(h).join("Library/Application Support");
-            }
-        }
-        "windows" => {
-            if let Some(la) = non_empty(local_appdata) {
-                return PathBuf::from(la);
-            }
-            if let Some(a) = non_empty(appdata) {
-                return PathBuf::from(a);
-            }
-            if let Some(up) = non_empty(userprofile) {
-                return PathBuf::from(up).join("AppData").join("Local");
-            }
-        }
-        _ => {
-            if let Some(xdg) = non_empty(xdg_data_home) {
-                return PathBuf::from(xdg);
-            }
-            if let Some(h) = non_empty(home) {
-                return PathBuf::from(h).join(".local/share");
-            }
-        }
-    }
-    cwd.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".seimei-data")
+    let root = match os {
+        "macos" => non_empty(home).map(|h| PathBuf::from(h).join("Library/Application Support")),
+        "windows" => non_empty(local_appdata).map(PathBuf::from).or_else(|| {
+            non_empty(appdata)
+                .map(PathBuf::from)
+                .or_else(|| non_empty(userprofile).map(|up| PathBuf::from(up).join("AppData").join("Local")))
+        }),
+        _ => non_empty(xdg_data_home)
+            .map(PathBuf::from)
+            .or_else(|| non_empty(home).map(|h| PathBuf::from(h).join(".local/share"))),
+    };
+    root.unwrap_or_else(|| cwd.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".seimei-data"))
 }
 
 /// Migrates existing files from the legacy `seimei-desktop` sibling directory when the target directory has none yet.
@@ -454,37 +442,35 @@ pub fn write_prefs_async(handle: &tokio::runtime::Handle, dir: PathBuf, prefs: U
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("seimei-cache-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
-
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
     #[test]
     fn platform_data_root_matches_app_id_and_avoids_temp_dir() {
         let linux_xdg = resolve_platform_data_root("linux", Some("/xdg"), Some("/home/u"), None, None, None, None);
         assert_eq!(linux_xdg.join(APP_DATA_ID), PathBuf::from("/xdg/com.hisamiowo.seimei.desktop"));
-
         let linux_home = resolve_platform_data_root("linux", None, Some("/home/u"), None, None, None, None);
         assert_eq!(linux_home.join(APP_DATA_ID), PathBuf::from("/home/u/.local/share/com.hisamiowo.seimei.desktop"));
-
         let mac = resolve_platform_data_root("macos", Some("/xdg"), Some("/Users/u"), None, None, None, None);
         assert_eq!(
             mac.join(APP_DATA_ID),
             PathBuf::from("/Users/u/Library/Application Support/com.hisamiowo.seimei.desktop")
         );
-
         let win =
             resolve_platform_data_root("windows", None, None, Some("C:\\Users\\u\\AppData\\Local"), None, None, None);
         assert_eq!(win.join(APP_DATA_ID), PathBuf::from("C:\\Users\\u\\AppData\\Local/com.hisamiowo.seimei.desktop"));
-
         let fallback = resolve_platform_data_root("linux", None, None, None, None, None, Some(Path::new("/work")));
         assert!(!fallback.starts_with(std::env::temp_dir()));
         assert_eq!(fallback, PathBuf::from("/work/.seimei-data"));
     }
-
     #[test]
     fn migrates_legacy_seimei_desktop_files_preserving_private_key_mode() {
         let root = temp_test_dir("migrate");
@@ -494,24 +480,18 @@ mod tests {
         crate::device::write(&legacy.join("device.pem"), b"KEYDATA", true).unwrap();
         crate::device::write(&legacy.join("seimei.json"), b"{\"server\":\"https://a\"}", false).unwrap();
         crate::device::write(&legacy.join("ui-prefs.json"), b"{\"theme\":\"nord\"}", false).unwrap();
-
         migrate_legacy_dir(&legacy, &target);
         assert_eq!(fs::read(target.join("device.pem")).unwrap(), b"KEYDATA");
         assert_eq!(fs::read(target.join("seimei.json")).unwrap(), b"{\"server\":\"https://a\"}");
         assert_eq!(fs::read(target.join("ui-prefs.json")).unwrap(), b"{\"theme\":\"nord\"}");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(target.join("device.pem")).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-
+        assert_eq!(mode(&target.join("device.pem")), 0o600);
         // Subsequent runs never overwrite newer target files.
         crate::device::write(&target.join("ui-prefs.json"), b"{\"theme\":\"gruvbox\"}", false).unwrap();
         migrate_legacy_dir(&legacy, &target);
         assert_eq!(fs::read(target.join("ui-prefs.json")).unwrap(), b"{\"theme\":\"gruvbox\"}");
         let _ = fs::remove_dir_all(&root);
     }
-
     #[test]
     fn ui_prefs_sparse_defaults_backwards_compat_and_session_seen() {
         let def = UiPrefs::default();
@@ -520,17 +500,11 @@ mod tests {
         assert_eq!(def.accent, None);
         assert_eq!(def.seed, None);
         assert_eq!(def.tasks_view, "now");
-
         // Sparse default omits theme/mode/accent/seed/empty collections on disk.
         let serialized = serde_json::to_value(&def).unwrap();
-        assert!(serialized.get("theme").is_none());
-        assert!(serialized.get("mode").is_none());
-        assert!(serialized.get("accent").is_none());
-        assert!(serialized.get("seed").is_none());
-        assert!(serialized.get("session_seen").is_none());
-        assert!(serialized.get("open_projects").is_none());
-        assert!(serialized.get("last_server").is_none());
-
+        for key in ["theme", "mode", "accent", "seed", "session_seen", "open_projects", "last_server"] {
+            assert!(serialized.get(key).is_none(), "unexpected default field {key}");
+        }
         // Legacy ui-prefs.json still deserializes cleanly.
         let legacy: UiPrefs = serde_json::from_str(
             r#"{"theme":"catppuccin","mode":"dark","accent":"mauve","seed":null,"tasks_view":"all","usage_harness":"claude"}"#,
@@ -541,7 +515,6 @@ mod tests {
         assert_eq!(legacy.accent.as_deref(), Some("mauve"));
         assert_eq!(legacy.tasks_view, "all");
         assert_eq!(legacy.usage_harness.as_deref(), Some("claude"));
-
         // New fields round-trip cleanly.
         let mut prefs = UiPrefs {
             open_projects: vec!["seimei".into(), "docs".into()],
@@ -570,11 +543,9 @@ mod tests {
         assert!(prefs.is_session_fresh("s2", 100.0));
         assert!(prefs.mark_session_seen("s2", 100.0));
         assert!(!prefs.is_session_fresh("s2", 100.0));
-
         let roundtrip: UiPrefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert_eq!(roundtrip, prefs);
     }
-
     #[test]
     fn drift_check_and_bounded_page_cache() {
         assert!(cache_needs_full_reload(0, 10));
@@ -582,7 +553,6 @@ mod tests {
         assert!(cache_needs_full_reload(10, 10 + KEEP_CHAT as u64 + 1));
         assert!(!cache_needs_full_reload(10, 10 + KEEP_CHAT as u64));
         assert!(!cache_needs_full_reload(10, 10));
-
         let dir = temp_test_dir("pages");
         for i in 0..(KEEP_PAGES + 5) {
             let key = format!("worker:w{i}");
@@ -598,30 +568,24 @@ mod tests {
         assert_eq!(idx.len(), KEEP_PAGES);
         assert!(read_cached_page(&dir, "worker:latest").is_some());
         assert!(read_cached_page(&dir, "worker:w0").is_none());
-
         clear_cached_pages(&dir);
         assert!(read_cached_page(&dir, "worker:latest").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn saved_session_roundtrip_clear_and_private_permissions() {
         let dir = temp_test_dir("session");
         assert_eq!(load_saved_session(&dir), None);
-
         let with_cookie =
             SavedSession { server: "https://seimei.example".into(), cookie: Some("__Host-seimei=secret-token".into()) };
         save_session(&dir, &with_cookie).unwrap();
         assert_eq!(load_saved_session(&dir), Some(with_cookie));
-
         let path = session_file_path(&dir);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let mode = mode(&path);
             assert_eq!(mode, 0o600, "session.json must be owner-only (0600), got {mode:o}");
         }
-
         // Overwriting with an unauthenticated (--dev) server omits the cookie field and stays private.
         let dev_session = SavedSession { server: "http://127.0.0.1:8431".into(), cookie: None };
         save_session(&dir, &dev_session).unwrap();
@@ -630,24 +594,19 @@ mod tests {
         assert!(!raw.contains("cookie"), "expected None cookie to be omitted: {raw}");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let mode = mode(&path);
             assert_eq!(mode, 0o600, "overwritten session.json must remain 0600, got {mode:o}");
         }
-
         // Empty server is rejected on save and ignored on load.
         assert!(save_session(&dir, &SavedSession { server: "  ".into(), cookie: None }).is_err());
         crate::device::write(&path, br#"{"server":"  ","cookie":"seimei=x"}"#, true).unwrap();
         assert_eq!(load_saved_session(&dir), None);
-
         clear_saved_session(&dir);
         assert!(!path.exists());
         assert_eq!(load_saved_session(&dir), None);
-
         // AuthMode::cookie_value exposes the stored cookie pair cleanly.
         assert_eq!(crate::auth::AuthMode::none().cookie_value(), None);
         assert_eq!(crate::auth::AuthMode::cookie("seimei=abc".into()).cookie_value(), Some("seimei=abc".into()));
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

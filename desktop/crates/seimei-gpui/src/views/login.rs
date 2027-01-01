@@ -19,6 +19,10 @@ pub(crate) fn request_password_refocus() {
     PENDING_PW_REFOCUS.store(true, Ordering::Relaxed);
 }
 
+fn submit_pill(el: gpui::Stateful<Div>, busy: bool) -> gpui::Stateful<Div> {
+    el.w_full().h(px(56.0)).rounded(px(28.0)).text_size(px(16.0)).when(busy, |el| el.opacity(0.6).cursor_default())
+}
+
 /// Renders the login/pairing screen with window-aware 2px primary focus rings and password refocus on 401.
 pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut Context<SeimeiApp>) -> Div {
     if PENDING_PW_REFOCUS.swap(false, Ordering::Relaxed) && app.state.auth_mode == AuthScreenMode::Password {
@@ -129,12 +133,7 @@ pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut C
             form = form
                 .child(field_box("Password", pw_focused, app.login_password_input.clone().into_any_element()))
                 .child(
-                    tonal_pill("login-submit", if busy { "Signing in..." } else { "Log in" }, t)
-                        .w_full()
-                        .h(px(56.0))
-                        .rounded(px(28.0))
-                        .text_size(px(16.0))
-                        .when(busy, |el| el.opacity(0.6).cursor_default())
+                    submit_pill(tonal_pill("login-submit", if busy { "Signing in..." } else { "Log in" }, t), busy)
                         .when(!busy, |el| {
                             el.on_click(cx.listener(|app, _, window, cx| app.submit_password_login(window, cx)))
                         }),
@@ -162,12 +161,7 @@ pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut C
                         .child("Get a code with `seimei pair` or web Settings -> Phone app."),
                 )
                 .child(
-                    filled_pill("pair-submit", if busy { "Pairing..." } else { "Pair" }, t)
-                        .w_full()
-                        .h(px(56.0))
-                        .rounded(px(28.0))
-                        .text_size(px(16.0))
-                        .when(busy, |el| el.opacity(0.6).cursor_default())
+                    submit_pill(filled_pill("pair-submit", if busy { "Pairing..." } else { "Pair" }, t), busy)
                         .when(!busy, |el| {
                             el.on_click(cx.listener(|app, _, window, cx| app.submit_device_pair(window, cx)))
                         }),

@@ -90,7 +90,7 @@ pub fn task_tick_path(tid: &str) -> String {
     format!("api/tasks/{enc}/tick")
 }
 
-fn desktop_default_headers() -> reqwest::header::HeaderMap {
+pub(crate) fn desktop_default_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::HeaderName::from_static("x-seimei-client"),
@@ -100,23 +100,80 @@ fn desktop_default_headers() -> reqwest::header::HeaderMap {
 }
 
 fn build_http_clients() -> (reqwest::Client, reqwest::Client) {
-    let http = reqwest::Client::builder()
-        .user_agent(crate::device::AGENT)
-        .default_headers(desktop_default_headers())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("reqwest client builds");
-    let http_unbounded = reqwest::Client::builder()
-        .user_agent(crate::device::AGENT)
-        .default_headers(desktop_default_headers())
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .expect("unbounded reqwest client builds");
-    (http, http_unbounded)
+    let build = |timeout: Option<Duration>| {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(crate::device::AGENT)
+            .default_headers(desktop_default_headers())
+            .connect_timeout(Duration::from_secs(15));
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        builder.build().expect("reqwest client builds")
+    };
+    (build(Some(Duration::from_secs(60))), build(None))
 }
 
-type EtagCache = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
+const ETAG_CACHE_MAX_ENTRIES: usize = 64;
+const ETAG_CACHE_MAX_BODY: usize = 512 * 1024;
+
+struct EtagEntry {
+    etag: String,
+    bytes: Vec<u8>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct EtagCache {
+    entries: HashMap<String, EtagEntry>,
+    clock: u64,
+    auth: String,
+}
+
+impl EtagCache {
+    fn get(&mut self, key: &str) -> Option<(String, Vec<u8>)> {
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.stamp = self.clock;
+        Some((entry.etag.clone(), entry.bytes.clone()))
+    }
+
+    fn insert(&mut self, key: String, etag: String, bytes: Vec<u8>) {
+        if bytes.len() > ETAG_CACHE_MAX_BODY {
+            self.entries.remove(&key);
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= ETAG_CACHE_MAX_ENTRIES
+            && let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, EtagEntry { etag, bytes, stamp: self.clock });
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn ensure_auth(&mut self, auth: &str) {
+        if self.auth != auth {
+            self.entries.clear();
+            self.auth = auth.to_string();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+type EtagCacheHandle = Arc<Mutex<EtagCache>>;
 
 #[derive(Clone)]
 pub struct SeimeiClient {
@@ -125,12 +182,17 @@ pub struct SeimeiClient {
     auth: AuthMode,
     http: reqwest::Client,
     http_unbounded: reqwest::Client,
-    etag_cache: EtagCache,
+    etag_cache: EtagCacheHandle,
 }
 
 /// Percent-encodes a query-string value (form-urlencoding).
 fn form_enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn text_files_body(text: Option<&str>, files: Option<&[String]>) -> Value {
+    let pairs = [("text", text.map(|t| json!(t))), ("files", files.map(|f| json!(f)))];
+    Value::Object(pairs.into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect())
 }
 
 /// Generates the repetitive typed-endpoint wrappers with signatures identical to hand-written ones.
@@ -143,6 +205,11 @@ macro_rules! endpoint {
     (get_typed $name:ident, $ty:ty, $path:literal) => {
         pub async fn $name(&self) -> Result<$ty, ApiError> {
             self.get_json($path).await
+        }
+    };
+    (get_list $name:ident, $ty:ty, $path:literal, $key:literal) => {
+        pub async fn $name(&self) -> Result<Vec<$ty>, ApiError> {
+            self.get_list($path, $key).await
         }
     };
     (post_empty $name:ident, $path:literal) => {
@@ -165,6 +232,11 @@ macro_rules! endpoint {
             self.post_id($base, id, $action, body).await
         }
     };
+    (post_id_field $name:ident, $base:literal, $action:literal, $key:literal, $ty:ty) => {
+        pub async fn $name(&self, id: &str, value: $ty) -> Result<Value, ApiError> {
+            self.post_id($base, id, $action, json!({ $key: value })).await
+        }
+    };
 }
 
 impl SeimeiClient {
@@ -172,7 +244,14 @@ impl SeimeiClient {
         let base = base.trim_end_matches('/').to_string();
         let origin = origin_for_base(&base);
         let (http, http_unbounded) = build_http_clients();
-        SeimeiClient { base, origin, auth, http, http_unbounded, etag_cache: Arc::new(Mutex::new(HashMap::new())) }
+        SeimeiClient {
+            base,
+            origin,
+            auth,
+            http,
+            http_unbounded,
+            etag_cache: Arc::new(Mutex::new(EtagCache::default())),
+        }
     }
 
     pub fn base(&self) -> &str {
@@ -185,6 +264,13 @@ impl SeimeiClient {
 
     pub fn auth(&self) -> &AuthMode {
         &self.auth
+    }
+
+    /// Drops cached conditional-GET bodies, e.g. on logout, unpair, server or credential change.
+    pub fn clear_etag_cache(&self) {
+        if let Ok(mut g) = self.etag_cache.lock() {
+            g.clear();
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -237,6 +323,7 @@ impl SeimeiClient {
         hdr: &Option<(&'static str, String)>,
     ) -> bool {
         if status == 401 && attempt == 0 && send_auth && matches!(self.auth, AuthMode::Device(_)) {
+            self.clear_etag_cache();
             self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
             true
         } else {
@@ -264,11 +351,10 @@ impl SeimeiClient {
 
     /// Logs in with a password and returns a cookie-authenticated client on success.
     pub async fn login_password(base: &str, password: &str) -> Result<Self, ApiError> {
-        let base = base.trim_end_matches('/').to_string();
-        let (http, http_unbounded) = build_http_clients();
-        let origin = origin_for_base(&base);
-        let mut req = http.post(format!("{base}/api/auth/password")).json(&json!({ "password": password }));
-        if let Some(ref orig) = origin {
+        let mut client = Self::new(base.to_string(), AuthMode::none());
+        let mut req =
+            client.http.post(format!("{}/api/auth/password", client.base)).json(&json!({ "password": password }));
+        if let Some(ref orig) = client.origin {
             req = req.header("Origin", orig);
         }
         let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
@@ -295,51 +381,74 @@ impl SeimeiClient {
             Some(c) => AuthMode::cookie(c),
             None => AuthMode::none(),
         };
-        Ok(SeimeiClient { base, origin, auth, http, http_unbounded, etag_cache: Arc::new(Mutex::new(HashMap::new())) })
+        client.auth = auth;
+        Ok(client)
     }
 
-    async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
-        let url = self.url(path);
-        let get = method == Method::GET && body.is_none();
-        let cached = if get { self.etag_cache.lock().ok().and_then(|g| g.get(&url).cloned()) } else { None };
+    async fn send_with_etag(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        cacheable: bool,
+        send_auth: bool,
+        mut build: impl FnMut(&reqwest::Client, &Option<(&'static str, String)>, Option<&str>) -> reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>, ApiError> {
         for attempt in 0..2 {
-            let hdr = self.auth.auth_header().await?;
-            let mut req = self.http.request(method.clone(), &url);
-            req = Self::apply_auth(req, &hdr);
-            req = self.with_origin(req, &method);
-            if let Some((etag, _)) = &cached {
-                req = req.header("If-None-Match", etag);
-            }
-            let req = match &body {
-                Some(b) => req.header("Content-Type", "application/json").json(b),
-                None => req,
+            let hdr = if send_auth { self.auth.auth_header().await? } else { None };
+            let auth_key = hdr.as_ref().map(|(k, v)| format!("{k}:{v}")).unwrap_or_default();
+            let cached = if cacheable {
+                self.etag_cache.lock().ok().and_then(|mut g| {
+                    g.ensure_auth(&auth_key);
+                    g.get(url)
+                })
+            } else {
+                None
             };
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+            let etag = cached.as_ref().map(|(e, _)| e.as_str());
+            let resp = build(http, &hdr, etag).send().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status().as_u16();
             let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
             if status == 304 {
-                if let Some((_, bytes)) = cached {
-                    return Ok(bytes);
+                if let Some((_, bytes)) = &cached {
+                    return Ok(bytes.clone());
                 }
                 return Err(ApiError::Status(304, "Not Modified".into()));
             }
             let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if self.retry_401(status, attempt, true, &hdr).await {
+            if self.retry_401(status, attempt, send_auth, &hdr).await {
                 continue;
             }
             if !(200..300).contains(&status) {
                 return Err(status_error(status, &bytes));
             }
-            if get && let Ok(mut g) = self.etag_cache.lock() {
+            if cacheable && let Ok(mut g) = self.etag_cache.lock() {
                 if let Some(e) = etag {
-                    g.insert(url.clone(), (e, bytes.to_vec()));
+                    g.insert(url.to_string(), e, bytes.to_vec());
                 } else {
-                    g.remove(&url);
+                    g.remove(url);
                 }
             }
             return Ok(bytes.to_vec());
         }
         Err(ApiError::Unauthorized)
+    }
+
+    async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
+        let url = self.url(path);
+        let get = method == Method::GET && body.is_none();
+        self.send_with_etag(&self.http, &url, get, true, |http, hdr, etag| {
+            let mut req = http.request(method.clone(), &url);
+            req = Self::apply_auth(req, hdr);
+            req = self.with_origin(req, &method);
+            if let Some(etag) = etag {
+                req = req.header("If-None-Match", etag);
+            }
+            match &body {
+                Some(b) => req.header("Content-Type", "application/json").json(b),
+                None => req,
+            }
+        })
+        .await
     }
 
     /// Fetches authenticated response bytes with no 60s total timeout (for large downloads and exports).
@@ -354,44 +463,18 @@ impl SeimeiClient {
     ) -> Result<Vec<u8>, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
         let cacheable = range.is_none();
-        let cached = if cacheable { self.etag_cache.lock().ok().and_then(|g| g.get(&url).cloned()) } else { None };
-        for attempt in 0..2 {
-            let hdr = if send_auth { self.auth.auth_header().await? } else { None };
-            let mut req = self.http_unbounded.get(&url);
-            req = Self::apply_auth(req, &hdr);
-            if let Some((etag, _)) = &cached {
+        self.send_with_etag(&self.http_unbounded, &url, cacheable, send_auth, |http, hdr, etag| {
+            let mut req = http.get(&url);
+            req = Self::apply_auth(req, hdr);
+            if let Some(etag) = etag {
                 req = req.header("If-None-Match", etag);
             }
-            let req = match range {
+            match range {
                 Some(r) => req.header("Range", r),
                 None => req,
-            };
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
-            if status == 304 {
-                if let Some((_, bytes)) = cached {
-                    return Ok(bytes);
-                }
-                return Err(ApiError::Status(304, "Not Modified".into()));
             }
-            let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if self.retry_401(status, attempt, send_auth, &hdr).await {
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &bytes));
-            }
-            if cacheable && let Ok(mut g) = self.etag_cache.lock() {
-                if let Some(e) = etag {
-                    g.insert(url.clone(), (e, bytes.to_vec()));
-                } else {
-                    g.remove(&url);
-                }
-            }
-            return Ok(bytes.to_vec());
-        }
-        Err(ApiError::Unauthorized)
+        })
+        .await
     }
 
     /// Streams an authenticated GET response directly to `dest_path` with no 60s total timeout.
@@ -479,9 +562,14 @@ impl SeimeiClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
-    pub async fn upload_file(&self, name: &str, mut data: Vec<u8>) -> Result<UploadResponse, ApiError> {
-        let encoded = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
-        let url = self.url(&format!("api/upload?name={encoded}"));
+    async fn post_raw_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        mut data: Vec<u8>,
+        extra_header: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let url = self.url(path);
         for attempt in 0..2 {
             let hdr = self.auth.auth_header().await?;
             let payload = if attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
@@ -489,9 +577,13 @@ impl SeimeiClient {
             } else {
                 std::mem::take(&mut data)
             };
-            let req = self.http_unbounded.post(&url).header("Content-Type", "application/octet-stream").body(payload);
+            let req = self.http_unbounded.post(&url).header("Content-Type", content_type).body(payload);
             let req = Self::apply_auth(req, &hdr);
             let req = self.with_origin(req, &Method::POST);
+            let req = match extra_header {
+                Some((k, v)) => req.header(k, v),
+                None => req,
+            };
             let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status().as_u16();
             let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
@@ -501,15 +593,20 @@ impl SeimeiClient {
             if !(200..300).contains(&status) {
                 return Err(status_error(status, &bytes));
             }
-            return serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()));
+            return Ok(bytes.to_vec());
         }
         Err(ApiError::Unauthorized)
+    }
+
+    pub async fn upload_file(&self, name: &str, data: Vec<u8>) -> Result<UploadResponse, ApiError> {
+        let path = format!("api/upload?name={}", form_enc(name));
+        let bytes = self.post_raw_bytes(&path, "application/octet-stream", data, None).await?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
     // ---------- typed endpoints ----------
 
     endpoint!(get_typed me, AuthMe, "api/auth/me");
-
     endpoint!(get app_info, "api/app");
 
     pub async fn history(&self, before: Option<u64>, limit: usize) -> Result<HistoryResponse, ApiError> {
@@ -564,9 +661,7 @@ impl SeimeiClient {
         self.post_value(&format!("api/approvals/{enc}"), body).await
     }
 
-    pub async fn submit_secret(&self, aid: &str, value: &str) -> Result<Value, ApiError> {
-        self.post_id("api/approvals", aid, "secret", json!({ "value": value })).await
-    }
+    endpoint!(post_id_field submit_secret, "api/approvals", "secret", "value", &str);
 
     endpoint!(get tasks, "api/tasks");
 
@@ -600,13 +695,7 @@ impl SeimeiClient {
         files: Option<&[String]>,
         cid: Option<&str>,
     ) -> Result<Value, ApiError> {
-        let mut body = json!({});
-        if let Some(t) = text {
-            body["text"] = json!(t);
-        }
-        if let Some(f) = files {
-            body["files"] = json!(f);
-        }
+        let mut body = text_files_body(text, files);
         if let Some(c) = cid {
             body["cid"] = json!(c);
         }
@@ -615,18 +704,12 @@ impl SeimeiClient {
     }
 
     endpoint!(post_id_empty worker_stop, "api/workers", "stop");
-
     endpoint!(post_id_empty worker_settle, "api/workers", "settle");
-
     endpoint!(post_id_empty worker_release, "api/workers", "release");
-
     endpoint!(post_id_empty worker_laptop, "api/workers", "laptop");
-
     endpoint!(post_id_body worker_tune, "api/workers", "tune");
 
-    pub async fn worker_archive(&self, id: &str, archived: bool) -> Result<Value, ApiError> {
-        self.post_id("api/workers", id, "archive", json!({ "archived": archived })).await
-    }
+    endpoint!(post_id_field worker_archive, "api/workers", "archive", "archived", bool);
 
     pub async fn session_detail(&self, pid: u64, from: Option<&str>) -> Result<Value, ApiError> {
         let path = match from {
@@ -642,14 +725,7 @@ impl SeimeiClient {
         text: Option<&str>,
         files: Option<&[String]>,
     ) -> Result<Value, ApiError> {
-        let mut body = json!({});
-        if let Some(t) = text {
-            body["text"] = json!(t);
-        }
-        if let Some(f) = files {
-            body["files"] = json!(f);
-        }
-        self.post_value(&format!("api/sessions/{pid}/send"), body).await
+        self.post_value(&format!("api/sessions/{pid}/send"), text_files_body(text, files)).await
     }
 
     pub async fn session_answer(&self, pid: u64, body: Value) -> Result<Value, ApiError> {
@@ -701,41 +777,27 @@ impl SeimeiClient {
     }
 
     endpoint!(post_id_body thread_send, "api/threads", "send");
-
     endpoint!(post_id_empty thread_stop, "api/threads", "stop");
-
     endpoint!(post_id_empty thread_summary, "api/threads", "summary");
 
-    pub async fn thread_post(&self, id: &str, text: &str) -> Result<Value, ApiError> {
-        self.post_id("api/threads", id, "post", json!({ "text": text })).await
-    }
-
-    pub async fn thread_seen(&self, id: &str, last: u64) -> Result<Value, ApiError> {
-        self.post_id("api/threads", id, "seen", json!({ "last": last })).await
-    }
+    endpoint!(post_id_field thread_post, "api/threads", "post", "text", &str);
+    endpoint!(post_id_field thread_seen, "api/threads", "seen", "last", u64);
 
     endpoint!(post_id_body thread_tune, "api/threads", "tune");
 
-    pub async fn thread_mode(&self, id: &str, mode: &str) -> Result<Value, ApiError> {
-        self.post_id("api/threads", id, "mode", json!({ "mode": mode })).await
-    }
+    endpoint!(post_id_field thread_mode, "api/threads", "mode", "mode", &str);
 
     endpoint!(post_id_empty thread_compact, "api/threads", "compact");
-
     endpoint!(get_id thread_metrics, "api/threads", "metrics");
 
-    pub async fn thread_rename(&self, id: &str, name: &str) -> Result<Value, ApiError> {
-        self.post_id("api/threads", id, "rename", json!({ "name": name })).await
-    }
+    endpoint!(post_id_field thread_rename, "api/threads", "rename", "name", &str);
 
     pub async fn thread_delete(&self, id: &str) -> Result<Value, ApiError> {
         let enc = encode_path_segment(id);
         self.delete_value(&format!("api/threads/{enc}")).await
     }
 
-    pub async fn thread_archive(&self, id: &str, archived: bool) -> Result<Value, ApiError> {
-        self.post_id("api/threads", id, "archive", json!({ "archived": archived })).await
-    }
+    endpoint!(post_id_field thread_archive, "api/threads", "archive", "archived", bool);
 
     endpoint!(post_id_body thread_shikigami, "api/threads", "shikigami");
 
@@ -748,10 +810,7 @@ impl SeimeiClient {
         self.get_json(&path).await
     }
 
-    pub async fn watches(&self) -> Result<Vec<WatchItem>, ApiError> {
-        self.get_list("api/watches", "watches").await
-    }
-
+    endpoint!(get_list watches, WatchItem, "api/watches", "watches");
     endpoint!(get state_snapshot, "api/state");
 
     /// Loads watches from the declarative plugin panel, falling back to legacy `/api/watches`.
@@ -776,20 +835,11 @@ impl SeimeiClient {
     }
 
     endpoint!(post_id_empty watch_remove, "api/watches", "remove");
-
     endpoint!(get gallery, "api/gallery");
-
     endpoint!(get usage, "api/usage");
-
     endpoint!(get usage_today, "api/usage/today");
-
     endpoint!(get cost, "api/cost");
-
     endpoint!(get metrics, "api/metrics");
-
-    pub async fn audit(&self, limit: usize) -> Result<Value, ApiError> {
-        self.get_value(&format!("api/audit?limit={limit}")).await
-    }
 
     pub async fn audit_typed(&self, limit: usize) -> Result<AuditResponse, ApiError> {
         self.get_json(&format!("api/audit?limit={limit}")).await
@@ -802,19 +852,10 @@ impl SeimeiClient {
     }
 
     endpoint!(get_typed theme_get, ThemeSeedRecord, "api/theme");
-
-    pub async fn devices(&self) -> Result<Vec<DeviceInfo>, ApiError> {
-        self.get_list("api/devices", "devices").await
-    }
-
+    endpoint!(get_list devices, DeviceInfo, "api/devices", "devices");
     endpoint!(post_empty device_pair, "api/devices/pair");
-
     endpoint!(post_id_empty device_revoke, "api/devices", "revoke");
-
-    pub async fn secrets(&self) -> Result<Vec<SecretInfo>, ApiError> {
-        self.get_list("api/secrets", "secrets").await
-    }
-
+    endpoint!(get_list secrets, SecretInfo, "api/secrets", "secrets");
     endpoint!(post_id_empty secret_delete, "api/secrets", "delete");
 
     pub async fn local_file_preview_typed(&self, path: &str) -> Result<LocalFileResponse, ApiError> {
@@ -852,40 +893,13 @@ impl SeimeiClient {
 
     endpoint!(get_typed asr_status, AsrStatus, "api/asr");
 
-    pub async fn asr_transcribe_with_hint(
-        &self,
-        mut wav_bytes: Vec<u8>,
-        hint: Option<&Value>,
-    ) -> Result<String, ApiError> {
-        let url = self.url("api/asr");
+    pub async fn asr_transcribe_with_hint(&self, wav_bytes: Vec<u8>, hint: Option<&Value>) -> Result<String, ApiError> {
         let hint_hdr = hint.and_then(|h| serde_json::to_string(h).ok());
-        for attempt in 0..2 {
-            let hdr = self.auth.auth_header().await?;
-            let payload = if attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                wav_bytes.clone()
-            } else {
-                std::mem::take(&mut wav_bytes)
-            };
-            let req = self.http_unbounded.post(&url).header("Content-Type", "audio/wav").body(payload);
-            let req = Self::apply_auth(req, &hdr);
-            let req = self.with_origin(req, &Method::POST);
-            let req = match &hint_hdr {
-                Some(h) => req.header("X-Seimei-Asr", h),
-                None => req,
-            };
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let body = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if self.retry_401(status, attempt, true, &hdr).await {
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &body));
-            }
-            let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError::Decode(e.to_string()))?;
-            return Ok(v["text"].as_str().unwrap_or("").to_string());
-        }
-        Err(ApiError::Unauthorized)
+        let body = self
+            .post_raw_bytes("api/asr", "audio/wav", wav_bytes, hint_hdr.as_deref().map(|h| ("X-Seimei-Asr", h)))
+            .await?;
+        let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError::Decode(e.to_string()))?;
+        Ok(v["text"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn asr_edit(&self, dictated: &str, sent: &str) -> Result<Value, ApiError> {
@@ -893,7 +907,6 @@ impl SeimeiClient {
     }
 
     endpoint!(get_typed voice_status, VoiceStatus, "api/voice");
-
     endpoint!(post_empty logout, "api/auth/logout");
 }
 
@@ -908,14 +921,11 @@ fn history_path(base: &str, id: &str, before: Option<u64>, after: Option<u64>) -
 }
 
 fn status_error(status: u16, body: &[u8]) -> ApiError {
-    if status == 401 {
-        return ApiError::Unauthorized;
-    }
-    if status == 421 {
-        return ApiError::WrongHost;
-    }
-    if status == 404 {
-        return ApiError::NotFound;
+    match status {
+        401 => return ApiError::Unauthorized,
+        421 => return ApiError::WrongHost,
+        404 => return ApiError::NotFound,
+        _ => {}
     }
     let msg = serde_json::from_slice::<Value>(body)
         .ok()
@@ -929,45 +939,42 @@ fn status_error(status: u16, body: &[u8]) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    use super::*;
-
     async fn spawn_one_shot_server(
-        response_status: &str,
+        status: &'static str,
         response_body: &'static [u8],
     ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let status = response_status.to_string();
         let handle = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 8192];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response_body.len()
-            );
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: ");
+            let resp = format!("{head}{}\r\nConnection: close\r\n\r\n", response_body.len());
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.write_all(response_body).await;
             req
         });
         (format!("http://{addr}"), handle)
     }
-
+    fn client(base: String) -> SeimeiClient {
+        SeimeiClient::new(base, AuthMode::none())
+    }
+    async fn ok_server(body: &'static [u8]) -> (String, tokio::task::JoinHandle<String>) {
+        spawn_one_shot_server("200 OK", body).await
+    }
     #[test]
     fn origin_strips_subpath_and_default_ports() {
-        assert_eq!(origin_for_base("https://host.example/seimei").as_deref(), Some("https://host.example"));
-        assert_eq!(
-            origin_for_base("https://host.example:8443/seimei/sub").as_deref(),
-            Some("https://host.example:8443")
-        );
-        assert_eq!(origin_for_base("https://host.example:443/seimei").as_deref(), Some("https://host.example"));
-        assert_eq!(origin_for_base("http://127.0.0.1:8431/app").as_deref(), Some("http://127.0.0.1:8431"));
+        let o = origin_for_base;
+        assert_eq!(o("https://host.example/seimei").as_deref(), Some("https://host.example"));
+        assert_eq!(o("https://host.example:8443/seimei/sub").as_deref(), Some("https://host.example:8443"));
+        assert_eq!(o("https://host.example:443/seimei").as_deref(), Some("https://host.example"));
+        assert_eq!(o("http://127.0.0.1:8431/app").as_deref(), Some("http://127.0.0.1:8431"));
     }
-
     #[test]
     fn tick_task_path_strips_hash_and_percent_encodes() {
         assert_eq!(task_tick_path("#55"), "api/tasks/55/tick");
@@ -975,42 +982,35 @@ mod tests {
         assert_eq!(task_tick_path("task with spaces/a#b"), "api/tasks/task%20with%20spaces%2Fa%23b/tick");
         assert_eq!(encode_path_segment("my secret"), "my%20secret");
     }
-
     #[tokio::test]
     async fn post_sends_rfc6454_origin_under_auth_none_and_subpath() {
-        let (base, req_handle) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        let client = SeimeiClient::new(format!("{base}/sub/path"), AuthMode::none());
-        client.tick_task("#55", true).await.expect("tick succeeds");
+        let (base, req_handle) = ok_server(br#"{"ok":true}"#).await;
+        client(format!("{base}/sub/path")).tick_task("#55", true).await.expect("tick succeeds");
         let raw_req = req_handle.await.unwrap();
         assert!(raw_req.starts_with("POST /sub/path/api/tasks/55/tick HTTP/1.1"), "req was: {raw_req}");
         let lower = raw_req.to_ascii_lowercase();
         assert!(lower.contains(&format!("origin: {base}\r\n")), "expected origin {base} in:\n{raw_req}");
         assert!(!lower.contains(&format!("origin: {base}/sub")), "origin must strip subpath:\n{raw_req}");
     }
-
     #[tokio::test]
     async fn answer_session_option_and_text_emit_exact_server_payloads() {
-        let (base, req_handle) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        let client = SeimeiClient::new(base, AuthMode::none());
-        client.answer_session_option(77, "toolu_abc", 2).await.unwrap();
+        let (base, req_handle) = ok_server(br#"{"ok":true}"#).await;
+        client(base).answer_session_option(77, "toolu_abc", 2).await.unwrap();
         let raw_req = req_handle.await.unwrap();
         assert!(raw_req.starts_with("POST /api/sessions/77/answer HTTP/1.1"), "req was: {raw_req}");
         let body: Value = serde_json::from_str(raw_req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body, json!({"tool_id": "toolu_abc", "option": 2}));
-
-        let (base2, req_handle2) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        let client2 = SeimeiClient::new(base2, AuthMode::none());
+        let (base2, req_handle2) = ok_server(br#"{"ok":true}"#).await;
         let files = vec!["u1".to_string()];
-        client2.answer_session_text(77, "toolu_abc", "custom answer", Some(&files)).await.unwrap();
+        client(base2).answer_session_text(77, "toolu_abc", "custom answer", Some(&files)).await.unwrap();
         let raw_req2 = req_handle2.await.unwrap();
         let body2: Value = serde_json::from_str(raw_req2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body2, json!({"tool_id": "toolu_abc", "text": "custom answer", "files": ["u1"]}));
     }
-
     #[tokio::test]
     async fn download_to_file_and_unbounded_bytes_send_auth_cookie() {
         let payload = b"exported-bytes-12345";
-        let (base, req_handle) = spawn_one_shot_server("200 OK", payload).await;
+        let (base, req_handle) = ok_server(payload).await;
         let client = SeimeiClient::new(base, AuthMode::cookie("seimei=tok123".into()));
         let dir = std::env::temp_dir().join(format!("seimei-client-dl-test-{}", std::process::id()));
         let dest = dir.join("out.bin");
@@ -1020,145 +1020,122 @@ mod tests {
         let raw_req = req_handle.await.unwrap();
         assert!(raw_req.to_ascii_lowercase().contains("cookie: seimei=tok123\r\n"));
         let _ = std::fs::remove_dir_all(&dir);
-
-        let (base2, req_handle2) = spawn_one_shot_server("200 OK", b"raw-media").await;
+        let (base2, req_handle2) = ok_server(b"raw-media").await;
         let client2 = SeimeiClient::new(base2, AuthMode::cookie("seimei=tok456".into()));
         let got = client2.get_bytes_unbounded("api/files/pic.png").await.expect("get_bytes_unbounded succeeds");
         assert_eq!(got, b"raw-media");
         let raw_req2 = req_handle2.await.unwrap();
         assert!(raw_req2.to_ascii_lowercase().contains("cookie: seimei=tok456\r\n"));
     }
-
     #[tokio::test]
     async fn login_password_and_asr_send_subpath_stripped_origin_and_hint() {
-        let (base, req_handle) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        let (base, req_handle) = ok_server(br#"{"ok":true}"#).await;
         let _client = SeimeiClient::login_password(&format!("{base}/prefix"), "secret").await.expect("login ok");
         let raw_req = req_handle.await.unwrap();
         assert!(raw_req.starts_with("POST /prefix/api/auth/password HTTP/1.1"), "req was: {raw_req}");
         let lower = raw_req.to_ascii_lowercase();
         assert!(lower.contains(&format!("origin: {base}\r\n")), "expected stripped origin:\n{raw_req}");
-
-        let (base2, req_handle2) = spawn_one_shot_server("200 OK", br#"{"text":"hello world"}"#).await;
-        let client2 = SeimeiClient::new(format!("{base2}/sub"), AuthMode::none());
+        let (base2, req_handle2) = ok_server(br#"{"text":"hello world"}"#).await;
         let hint = json!({"client": "desktop", "draft": "test"});
-        let text = client2.asr_transcribe_with_hint(b"RIFF....".to_vec(), Some(&hint)).await.expect("asr ok");
+        let text = client(format!("{base2}/sub"))
+            .asr_transcribe_with_hint(b"RIFF....".to_vec(), Some(&hint))
+            .await
+            .expect("asr ok");
         assert_eq!(text, "hello world");
         let raw_req2 = req_handle2.await.unwrap();
         let lower2 = raw_req2.to_ascii_lowercase();
         assert!(lower2.contains(&format!("origin: {base2}\r\n")), "expected stripped origin:\n{raw_req2}");
         assert!(lower2.contains("x-seimei-asr: "), "expected X-Seimei-Asr header:\n{raw_req2}");
     }
-
     #[tokio::test]
     async fn login_password_lockout_copy_matches_web() {
         let (base, _h) = spawn_one_shot_server("401 Unauthorized", br#"{"ok":false,"wait":30}"#).await;
         let err = SeimeiClient::login_password(&base, "bad").await.err().expect("must fail");
         assert_eq!(err, ApiError::Status(401, "Too many attempts. Try again in 30s.".into()));
-
         let (base2, _h2) = spawn_one_shot_server("401 Unauthorized", br#"{"ok":false,"wait":0}"#).await;
         let err2 = SeimeiClient::login_password(&base2, "bad").await.err().expect("must fail");
         assert_eq!(err2, ApiError::Status(401, "Wrong password.".into()));
     }
-
     #[tokio::test]
     async fn path_segments_use_rfc3986_percent_encoding_never_plus() {
         let seg = "my key/a#b?c%20";
         let expected = "my%20key%2Fa%23b%3Fc%2520";
         assert_eq!(encode_path_segment(seg), expected);
         assert!(!encode_path_segment(seg).contains('+'));
-
-        let (base, h1) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        SeimeiClient::new(base, AuthMode::none()).secret_delete(seg).await.unwrap();
+        let (base, h1) = ok_server(br#"{"ok":true}"#).await;
+        client(base).secret_delete(seg).await.unwrap();
         let req1 = h1.await.unwrap();
         assert!(req1.starts_with(&format!("POST /api/secrets/{expected}/delete HTTP/1.1")), "got: {req1}");
-
-        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        SeimeiClient::new(base2, AuthMode::none()).watch_remove(seg).await.unwrap();
+        let (base2, h2) = ok_server(br#"{"ok":true}"#).await;
+        client(base2).watch_remove(seg).await.unwrap();
         let req2 = h2.await.unwrap();
         assert!(req2.starts_with(&format!("POST /api/watches/{expected}/remove HTTP/1.1")), "got: {req2}");
-
-        let (base3, h3) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        SeimeiClient::new(base3, AuthMode::none()).device_revoke(seg).await.unwrap();
+        let (base3, h3) = ok_server(br#"{"ok":true}"#).await;
+        client(base3).device_revoke(seg).await.unwrap();
         let req3 = h3.await.unwrap();
         assert!(req3.starts_with(&format!("POST /api/devices/{expected}/revoke HTTP/1.1")), "got: {req3}");
     }
-
     #[tokio::test]
     async fn workers_and_history_drift_check_decode_resiliently() {
-        let (base, _h) =
-            spawn_one_shot_server("200 OK", br#"{"workers":[{"id":"w1","name":"ok"},{"bad":true}]}"#).await;
-        let workers = SeimeiClient::new(base, AuthMode::none()).workers().await.unwrap();
+        let (base, _h) = ok_server(br#"{"workers":[{"id":"w1","name":"ok"},{"bad":true}]}"#).await;
+        let workers = client(base).workers().await.unwrap();
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0].id, "w1");
-
-        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"events":[],"last":500}"#).await;
-        let (resp, reload) = SeimeiClient::new(base2, AuthMode::none()).history_drift_check(100).await.unwrap();
+        let (base2, h2) = ok_server(br#"{"events":[],"last":500}"#).await;
+        let (resp, reload) = client(base2).history_drift_check(100).await.unwrap();
         assert_eq!(resp.last, 500);
         assert!(reload);
         let req2 = h2.await.unwrap();
         assert!(req2.starts_with("GET /api/history?limit=0 HTTP/1.1"), "got: {req2}");
     }
-
     #[tokio::test]
     async fn send_and_thread_send_identify_desktop_client_headers() {
-        let (base, h1) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        let (base, h1) = ok_server(br#"{"ok":true}"#).await;
         let req = SendRequest { text: Some("hello from pc".into()), cid: None, images: None, files: None, reply: None };
-        SeimeiClient::new(base, AuthMode::none()).send(&req).await.unwrap();
+        client(base).send(&req).await.unwrap();
         let raw1 = h1.await.unwrap().to_ascii_lowercase();
         assert!(raw1.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw1}");
         assert!(raw1.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw1}");
-
-        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        SeimeiClient::new(base2, AuthMode::none()).thread_send("t1", json!({"text": "hi thread"})).await.unwrap();
+        let (base2, h2) = ok_server(br#"{"ok":true}"#).await;
+        client(base2).thread_send("t1", json!({"text": "hi thread"})).await.unwrap();
         let raw2 = h2.await.unwrap().to_ascii_lowercase();
         assert!(raw2.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw2}");
         assert!(raw2.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw2}");
     }
-
     #[tokio::test]
     async fn panels_state_and_panel_action_match_v1_wire() {
-        let (base, h1) = spawn_one_shot_server(
-            "200 OK",
+        let (base, h1) = ok_server(
             br#"{"panels":[{"id":"watches","title":"Watches","icon":"watch","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"check build","subtitle":"seimei","badge":"Every 1h","active":true,"meta":{"group":"time","at":1700000000.0,"every":"1h","running":true},"actions":[{"id":"remove","label":"Remove"}]}]}]}]}"#,
         )
         .await;
-        let panels = SeimeiClient::new(base, AuthMode::none()).panels().await.unwrap();
+        let panels = client(base).panels().await.unwrap();
         assert_eq!(panels.len(), 1);
         assert_eq!(panels[0].id, "watches");
         let req1 = h1.await.unwrap();
         assert!(req1.starts_with("GET /api/panels HTTP/1.1"), "got: {req1}");
-
-        let (base2, h2) = spawn_one_shot_server(
-            "200 OK",
+        let (base2, h2) = ok_server(
             br#"{"panels":[{"id":"watches","title":"Watches","icon":"watch","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"check build","meta":{"group":"time","every":"1h","running":false}}]}]}]}"#,
         )
         .await;
-        let watches = SeimeiClient::new(base2, AuthMode::none()).watches_or_panels().await.unwrap();
+        let watches = client(base2).watches_or_panels().await.unwrap();
         assert_eq!(watches.len(), 1);
         assert_eq!(watches[0].id, "w1");
         assert_eq!(watches[0].every.as_deref(), Some("1h"));
         let _ = h2.await.unwrap();
-
-        let (base3, h3) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
-        SeimeiClient::new(base3, AuthMode::none())
-            .panel_action("watches", "remove", json!({"id": "w1"}))
-            .await
-            .unwrap();
+        let (base3, h3) = ok_server(br#"{"ok":true}"#).await;
+        client(base3).panel_action("watches", "remove", json!({"id": "w1"})).await.unwrap();
         let req3 = h3.await.unwrap();
         assert!(req3.starts_with("POST /api/panels/watches/remove HTTP/1.1"), "got: {req3}");
         assert!(req3.contains(r#"{"id":"w1"}"#), "got: {req3}");
-
-        let (base4, h4) = spawn_one_shot_server(
-            "200 OK",
+        let (base4, h4) = ok_server(
             br#"{"state":{"connected":true,"busy":false},"harnesses":{"default":"claude","list":[]},"panels":[],"workers":[],"threads":{"list":[],"archived":0}}"#,
         )
         .await;
-        let state = SeimeiClient::new(base4, AuthMode::none()).state_snapshot().await.unwrap();
+        let state = client(base4).state_snapshot().await.unwrap();
         assert_eq!(state["state"]["connected"], true);
         let req4 = h4.await.unwrap();
         assert!(req4.starts_with("GET /api/state HTTP/1.1"), "got: {req4}");
     }
-
     async fn spawn_etag_server(
         body: &'static [u8],
         content_type: &'static str,
@@ -1166,7 +1143,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let mut second_req = String::new();
             for i in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 8192];
@@ -1186,30 +1162,59 @@ mod tests {
                     let _ = sock.write_all(body).await;
                 }
                 if i == 1 {
-                    second_req = req;
+                    return req;
                 }
             }
-            second_req
+            String::new()
         });
         (format!("http://{addr}"), handle)
     }
-
     #[tokio::test]
     async fn weak_etag_304_reuses_cached_json_and_local_bytes() {
         let (base, h1) = spawn_etag_server(br#"{"ok":true}"#, "application/json").await;
-        let client = SeimeiClient::new(base, AuthMode::none());
-        assert_eq!(client.state_snapshot().await.unwrap(), json!({"ok":true}));
-        assert_eq!(client.state_snapshot().await.unwrap(), json!({"ok":true}));
+        let c1 = client(base);
+        assert_eq!(c1.state_snapshot().await.unwrap(), json!({"ok":true}));
+        assert_eq!(c1.state_snapshot().await.unwrap(), json!({"ok":true}));
         let req2 = h1.await.unwrap();
         assert!(req2.to_ascii_lowercase().contains("if-none-match: w/\"v1\""), "got: {req2}");
-
         let (base2, h2) = spawn_etag_server(b"thumb-bytes", "image/webp").await;
-        let client2 = SeimeiClient::new(base2, AuthMode::none());
+        let client2 = client(base2);
         let first = client2.get_bytes_unbounded("api/local?raw=1&w=thumb&path=%2Ftmp%2Fa.png").await.unwrap();
         let second = client2.get_bytes_unbounded("api/local?raw=1&w=thumb&path=%2Ftmp%2Fa.png").await.unwrap();
         assert_eq!(first, b"thumb-bytes");
         assert_eq!(second, b"thumb-bytes");
         let req2b = h2.await.unwrap();
         assert!(req2b.to_ascii_lowercase().contains("if-none-match: w/\"v1\""), "got: {req2b}");
+    }
+    #[test]
+    fn etag_cache_is_bounded_lru_rejects_large_bodies_and_clears() {
+        let mut c = EtagCache::default();
+        for i in 0..(ETAG_CACHE_MAX_ENTRIES + 4) {
+            c.insert(format!("k{i}"), format!("e{i}"), vec![i as u8]);
+        }
+        assert_eq!(c.len(), ETAG_CACHE_MAX_ENTRIES);
+        assert!(c.get("k0").is_none());
+        assert!(c.get(&format!("k{}", ETAG_CACHE_MAX_ENTRIES + 3)).is_some());
+        // Touch the oldest surviving key so it is not the next eviction victim.
+        let oldest = "k4".to_string();
+        assert!(c.get(&oldest).is_some());
+        c.insert("k-new".into(), "e".into(), vec![9]);
+        assert!(c.get(&oldest).is_some());
+        assert_eq!(c.len(), ETAG_CACHE_MAX_ENTRIES);
+        c.insert("too-big".into(), "ebig".into(), vec![0; ETAG_CACHE_MAX_BODY + 1]);
+        assert!(c.get("too-big").is_none());
+        c.clear();
+        assert!(c.len() == 0);
+        let mut auth_cache = EtagCache::default();
+        auth_cache.ensure_auth("Cookie: seimei=a");
+        auth_cache.insert("u".into(), "e".into(), vec![1]);
+        auth_cache.ensure_auth("Cookie: seimei=a");
+        assert!(auth_cache.get("u").is_some());
+        auth_cache.ensure_auth("Cookie: seimei=b");
+        assert_eq!(auth_cache.len(), 0);
+        let client = client("https://seimei.example".into());
+        client.etag_cache.lock().unwrap().insert("u".into(), "e".into(), vec![1]);
+        client.clear_etag_cache();
+        assert_eq!(client.etag_cache.lock().unwrap().len(), 0);
     }
 }

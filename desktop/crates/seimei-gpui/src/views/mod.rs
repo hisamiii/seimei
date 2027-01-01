@@ -38,14 +38,7 @@ pub fn section_header(label: impl Into<String>, t: &SeimeiTheme) -> Div {
 
 /// Section header with explicit top/bottom margins (for day-group labels, etc.).
 pub fn section_header_spaced(label: impl Into<String>, mt: f32, mb: f32, t: &SeimeiTheme) -> Div {
-    div()
-        .mt(px(mt))
-        .mb(px(mb))
-        .px(px(16.0))
-        .text_size(px(14.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_2)
-        .child(label.into())
+    section_header(label, t).mt(px(mt)).mb(px(mb))
 }
 
 /// Centered loading spinner with a message label (`py(64) + morph_loader + caption`).
@@ -53,38 +46,23 @@ pub fn loading_block(msg: impl Into<String>, t: &SeimeiTheme, freeze_motion: boo
     div()
         .w_full()
         .py(px(64.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(12.0))
+        .col_center_gap(12.0)
         .child(morph_loader(36.0, t.container_high, t.primary, freeze_motion))
         .child(div().text_size(px(14.0)).text_color(t.text_3).child(msg.into()))
 }
 
 /// Rounded-square icon tile (e.g. 40x40 `M3Shape::MD` container with a centered icon).
+fn icon_tile_base(ic: Icon, icon_size: f32, tile_size: f32, bg: Hsla, fg: Hsla) -> Div {
+    div().size(px(tile_size)).flex_none().bg(bg).flex().items_center().justify_center().child(icon(ic, icon_size, fg))
+}
+
 pub fn icon_tile(ic: Icon, icon_size: f32, tile_size: f32, bg: Hsla, fg: Hsla, corner_radius: f32) -> Div {
-    div()
-        .size(px(tile_size))
-        .flex_none()
-        .rounded(px(corner_radius))
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon(ic, icon_size, fg))
+    icon_tile_base(ic, icon_size, tile_size, bg, fg).rounded(px(corner_radius))
 }
 
 /// Circular icon tile variant (`rounded_full`).
 pub fn icon_tile_round(ic: Icon, icon_size: f32, tile_size: f32, bg: Hsla, fg: Hsla) -> Div {
-    div()
-        .size(px(tile_size))
-        .flex_none()
-        .rounded_full()
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon(ic, icon_size, fg))
+    icon_tile_base(ic, icon_size, tile_size, bg, fg).rounded_full()
 }
 
 /// Key-value fact row: fixed-width label column + flexible value (mono or tabular).
@@ -115,6 +93,11 @@ pub fn page_scroll(id: &'static str, content: Div, pt: f32, pb: f32, app: &Seime
     )
 }
 
+/// M3E 16/4 group corner radii for stateful list rows.
+pub fn group_radii(el: gpui::Stateful<Div>, index: usize, count: usize) -> gpui::Stateful<Div> {
+    crate::components::widgets::apply_stateful_group_radii(el, index, count, M3Shape::LG, M3Shape::XS)
+}
+
 /// Disabled pill-shaped submit button (40px height, rounded_full, dimmed colors).
 /// Matches the disabled-state buttons in detail_info sheets (Save/Send/Summon/Apply).
 pub fn disabled_pill(id: &'static str, label: impl Into<String>, t: &SeimeiTheme) -> gpui::Stateful<Div> {
@@ -127,38 +110,28 @@ pub fn disabled_pill(id: &'static str, label: impl Into<String>, t: &SeimeiTheme
         .text_color(t.text.with_alpha(0.38))
         .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .flex()
-        .items_center()
-        .justify_center()
+        .center_row()
         .child(label.into())
 }
 
 /// Form text-input wrapper: rounded MD box with surface_lowest bg, outline border, centered content.
-pub fn form_field(content: impl IntoElement, min_h: f32, t: &SeimeiTheme) -> Div {
+fn form_field_shell(min_h: f32, t: &SeimeiTheme) -> Div {
     div()
         .w_full()
         .min_h(px(min_h))
-        .px(px(14.0))
         .rounded(px(M3Shape::MD))
         .bg(t.surface_lowest)
         .border_1()
         .border_color(t.outline_variant)
-        .flex()
-        .items_center()
-        .child(content)
+}
+
+pub fn form_field(content: impl IntoElement, min_h: f32, t: &SeimeiTheme) -> Div {
+    form_field_shell(min_h, t).px(px(14.0)).flex().items_center().child(content)
 }
 
 /// Form text-input wrapper without flex centering (for multi-line textarea inputs).
 pub fn form_field_block(content: impl IntoElement, min_h: f32, t: &SeimeiTheme) -> Div {
-    div()
-        .w_full()
-        .min_h(px(min_h))
-        .p(px(12.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.surface_lowest)
-        .border_1()
-        .border_color(t.outline_variant)
-        .child(content)
+    form_field_shell(min_h, t).p(px(12.0)).child(content)
 }
 
 /// Sheet footer row: right-aligned Cancel tonal pill + primary action button.
@@ -198,9 +171,7 @@ pub fn section_heading_with_count(title: &'static str, count: usize, color: Hsla
         .mt(px(20.0))
         .mb(px(8.0))
         .px(px(16.0))
-        .flex()
-        .items_baseline()
-        .gap(px(8.0))
+        .baseline_gap(8.0)
         .child(M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(color)).child(title))
         .child(
             M3Type::TITLE_SM
@@ -209,15 +180,111 @@ pub fn section_heading_with_count(title: &'static str, count: usize, color: Hsla
         )
 }
 
+/// Standard panel heading (`TITLE_SM`, semibold, `text_2`).
+pub fn section_title(label: impl Into<String>, t: &SeimeiTheme) -> Div {
+    M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2)).child(label.into())
+}
+
+/// Full-width vertical stack with a fixed gap.
+pub fn v_stack(gap: f32) -> Div {
+    div().w_full().flex().flex_col().gap(px(gap))
+}
+
+/// Common flex layout combinations shared by view rows and stacks.
+pub trait LayoutExt: Styled + Sized {
+    fn col(self) -> Self {
+        self.flex().flex_col()
+    }
+    fn col_gap(self, gap: f32) -> Self {
+        self.col().gap(px(gap))
+    }
+    fn col_items_end(self) -> Self {
+        self.col().items_end()
+    }
+    fn col_center_gap(self, gap: f32) -> Self {
+        self.col().items_center().gap(px(gap))
+    }
+    fn row(self) -> Self {
+        self.flex().items_center()
+    }
+    fn row_gap(self, gap: f32) -> Self {
+        self.row().gap(px(gap))
+    }
+    fn center_row(self) -> Self {
+        self.row().justify_center()
+    }
+    fn between(self) -> Self {
+        self.row().justify_between()
+    }
+    fn between_gap(self, gap: f32) -> Self {
+        self.between().gap(px(gap))
+    }
+    fn baseline_gap(self, gap: f32) -> Self {
+        self.flex().items_baseline().gap(px(gap))
+    }
+    fn baseline_between(self, gap: f32) -> Self {
+        self.flex().items_baseline().justify_between().gap(px(gap))
+    }
+    fn end_between_gap(self, gap: f32) -> Self {
+        self.flex().items_end().justify_between().gap(px(gap))
+    }
+    fn fill(self) -> Self {
+        self.flex_1().min_w_0()
+    }
+    fn pad_xy(self, x: f32, y: f32) -> Self {
+        self.px(px(x)).py(px(y))
+    }
+    fn row_box(self, min_h: f32, x: f32, y: f32) -> Self {
+        self.min_h(px(min_h)).pad_xy(x, y)
+    }
+    fn card_box(self, x: f32, y: f32, radius: f32, bg: Hsla) -> Self {
+        self.pad_xy(x, y).rounded(px(radius)).bg(bg)
+    }
+    fn rounded_bg(self, radius: f32, bg: Hsla) -> Self {
+        self.rounded(px(radius)).bg(bg)
+    }
+    fn caption(self, color: Hsla) -> Self {
+        self.text_size(px(12.0)).line_height(px(16.0)).text_color(color)
+    }
+    fn type_style(self, size: f32, weight: FontWeight, color: Hsla) -> Self {
+        self.text_size(px(size)).font_weight(weight).text_color(color)
+    }
+    fn pointer_hover_press(self, hover: Hsla, press: Hsla) -> Self
+    where
+        Self: InteractiveElement + StatefulInteractiveElement,
+    {
+        self.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
+    }
+}
+impl<T: Styled + Sized> LayoutExt for T {}
+
+/// Tabular numeric label with optional explicit line height.
+pub fn tabular_text(
+    text: impl Into<String>,
+    size: f32,
+    line_height: Option<f32>,
+    color: Hsla,
+    weight: FontWeight,
+) -> Div {
+    let mut el =
+        div().font(tabular_font()).text_size(px(size)).font_weight(weight).text_color(color).child(text.into());
+    if let Some(lh) = line_height {
+        el = el.line_height(px(lh));
+    }
+    el
+}
+
+/// Applies the shared 12/16 tabular font style to a container.
+pub fn tabular_small<E: Styled>(el: E) -> E {
+    el.font(tabular_font()).text_size(px(12.0)).line_height(px(16.0))
+}
+
 /// Error/warning status card: rounded container with padded message text.
 /// Matches `section_status_card` in usage.rs and inline error banners in secondary.rs/tasks.rs.
 pub fn status_card(message: impl Into<String>, is_error: bool, error_fg: Hsla, t: &SeimeiTheme) -> Div {
     div()
         .w_full()
-        .px(px(20.0))
-        .py(px(18.0))
-        .rounded(px(M3Shape::LG_INC))
-        .bg(t.container)
+        .card_box(20.0, 18.0, M3Shape::LG_INC, t.container)
         .text_size(px(14.0))
         .line_height(px(20.0))
         .text_color(if is_error { error_fg } else { t.text_3 })
@@ -226,16 +293,16 @@ pub fn status_card(message: impl Into<String>, is_error: bool, error_fg: Hsla, t
 
 /// Compact error banner: rounded MD error_container with padded message.
 /// Matches the inline error bars in search, tasks, devices, and local-file views.
-pub fn error_banner(message: impl Into<String>, t: &SeimeiTheme) -> Div {
+pub fn error_banner_shell(t: &SeimeiTheme) -> Div {
     div()
         .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.error_container)
+        .card_box(14.0, 10.0, M3Shape::MD, t.error_container)
         .text_size(px(13.0))
         .text_color(t.on_error_container)
-        .child(message.into())
+}
+
+pub fn error_banner(message: impl Into<String>, t: &SeimeiTheme) -> Div {
+    error_banner_shell(t).child(message.into())
 }
 
 /// Settings list row: icon + label + optional chevron, with grouped radii and hover/press states.
@@ -255,20 +322,13 @@ pub fn settings_row(
     let ic_col = if danger { t.error } else { t.text_2 };
     let hover = crate::theme::state_layer_hover(fg, t.container);
     let reduced = crate::motion::is_reduced_motion();
-    let mut row = crate::components::widgets::apply_stateful_group_radii(
-        div().id(id).w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-        idx,
-        total,
-        M3Shape::LG_INC,
-        M3Shape::XS,
-    )
-    .flex()
-    .items_center()
-    .gap(px(14.0))
-    .cursor_pointer()
-    .hover(move |s| s.bg(hover))
-    .child(icon(ic, 22.0, ic_col))
-    .child(div().flex_1().text_size(px(16.0)).text_color(fg).child(label));
+    let mut row =
+        group_radii(div().id(id).w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container), idx, total)
+            .row_gap(14.0)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(icon(ic, 22.0, ic_col))
+            .child(div().flex_1().text_size(px(16.0)).text_color(fg).child(label));
     if has_chevron {
         row = row.child(icon(Icon::ChevronRight, 20.0, t.text_3));
     }
@@ -317,9 +377,7 @@ pub fn action_stack_btn(
                 .rounded(px(24.0))
                 .bg(bg)
                 .text_color(fg)
-                .flex()
-                .items_center()
-                .justify_center()
+                .center_row()
                 .gap(px(10.0)),
         )
         .child(icon(ic, 18.0, fg))
@@ -341,42 +399,27 @@ pub fn scope_toggle(
     on_week: impl Fn(&mut SeimeiApp, &gpui::ClickEvent, &mut gpui::Window, &mut Context<SeimeiApp>) + 'static,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
+    let seg = |id: String, label: String, idx: usize, selected: bool| {
+        crate::components::widgets::connected_segmented_button(
+            ElementId::Name(SharedString::from(id)),
+            label,
+            idx,
+            2,
+            selected,
+            true,
+            t.container,
+            t,
+        )
+        .flex_none()
+        .text_size(px(12.0))
+        .line_height(px(16.0))
+    };
     div()
         .flex_none()
         .flex()
         .gap(px(2.0))
-        .child(
-            crate::components::widgets::connected_segmented_button(
-                ElementId::Name(SharedString::from(format!("{id_prefix}-today"))),
-                "Today",
-                0,
-                2,
-                !week,
-                true,
-                t.container,
-                t,
-            )
-            .flex_none()
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .on_click(cx.listener(on_today)),
-        )
-        .child(
-            crate::components::widgets::connected_segmented_button(
-                ElementId::Name(SharedString::from(format!("{id_prefix}-week"))),
-                week_label,
-                1,
-                2,
-                week,
-                true,
-                t.container,
-                t,
-            )
-            .flex_none()
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .on_click(cx.listener(on_week)),
-        )
+        .child(seg(format!("{id_prefix}-today"), "Today".into(), 0, !week).on_click(cx.listener(on_today)))
+        .child(seg(format!("{id_prefix}-week"), week_label, 1, week).on_click(cx.listener(on_week)))
 }
 
 /// Warn-tone text color: mix of warn and on_warn_container.

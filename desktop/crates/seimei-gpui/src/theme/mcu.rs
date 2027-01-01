@@ -329,6 +329,10 @@ impl ContrastCurve {
     }
 }
 
+const fn cc(low: f64, normal: f64, medium: f64, high: f64) -> ContrastCurve {
+    ContrastCurve::new(low, normal, medium, high)
+}
+
 fn ratio_of_ys(y1: f64, y2: f64) -> f64 {
     let (lighter, darker) = if y1 > y2 { (y1, y2) } else { (y2, y1) };
     (lighter + 5.0) / (darker + 5.0)
@@ -436,19 +440,11 @@ pub struct SchemeTonalSpot {
 
 impl SchemeTonalSpot {
     pub fn new(source: Hct, is_dark: bool, contrast_level: f64) -> Self {
-        let highest_surface = if is_dark {
-            ContrastCurve::new(24.0, 24.0, 29.0, 34.0).get(contrast_level)
-        } else {
-            ContrastCurve::new(87.0, 87.0, 80.0, 75.0).get(contrast_level)
-        };
-        let accent_pair = resolve_nearer_pair(
-            is_dark,
-            contrast_level,
-            highest_surface,
-            (if is_dark { 30.0 } else { 90.0 }, ContrastCurve::new(1.0, 1.0, 3.0, 4.5)),
-            (if is_dark { 80.0 } else { 40.0 }, ContrastCurve::new(3.0, 4.5, 7.0, 7.0)),
-            10.0,
-        );
+        let highest_curve = if is_dark { cc(24.0, 24.0, 29.0, 34.0) } else { cc(87.0, 87.0, 80.0, 75.0) };
+        let highest_surface = highest_curve.get(contrast_level);
+        let nearer = (if is_dark { 30.0 } else { 90.0 }, cc(1.0, 1.0, 3.0, 4.5));
+        let farther = (if is_dark { 80.0 } else { 40.0 }, cc(3.0, 4.5, 7.0, 7.0));
+        let accent_pair = resolve_nearer_pair(is_dark, contrast_level, highest_surface, nearer, farther, 10.0);
         let palette = |chroma: f64| TonalPalette { hue: source.hue, chroma };
         Self {
             is_dark,
@@ -477,75 +473,70 @@ impl SchemeTonalSpot {
         self.neutral_palette.tone(curve.get(self.contrast_level))
     }
 
+    fn palette_on(&self, palette: TonalPalette, bg: f64, dark: f64, light: f64, c: [f64; 4]) -> u32 {
+        palette.tone(self.resolve(dark, light, bg, cc(c[0], c[1], c[2], c[3])))
+    }
+
     pub fn surface(&self) -> u32 {
         self.neutral_palette.tone(if self.is_dark { 6.0 } else { 98.0 })
     }
     pub fn surface_container_lowest(&self) -> u32 {
         if self.is_dark {
-            self.surface_tone(ContrastCurve::new(4.0, 4.0, 2.0, 0.0), ContrastCurve::new(100.0, 100.0, 100.0, 100.0))
+            self.surface_tone(cc(4.0, 4.0, 2.0, 0.0), cc(100.0, 100.0, 100.0, 100.0))
         } else {
             self.neutral_palette.tone(100.0)
         }
     }
     pub fn surface_container(&self) -> u32 {
-        self.surface_tone(ContrastCurve::new(12.0, 12.0, 16.0, 20.0), ContrastCurve::new(94.0, 94.0, 92.0, 90.0))
+        self.surface_tone(cc(12.0, 12.0, 16.0, 20.0), cc(94.0, 94.0, 92.0, 90.0))
     }
     pub fn surface_container_high(&self) -> u32 {
-        self.surface_tone(ContrastCurve::new(17.0, 17.0, 21.0, 25.0), ContrastCurve::new(92.0, 92.0, 88.0, 85.0))
+        self.surface_tone(cc(17.0, 17.0, 21.0, 25.0), cc(92.0, 92.0, 88.0, 85.0))
     }
     pub fn surface_container_highest(&self) -> u32 {
-        self.surface_tone(ContrastCurve::new(22.0, 22.0, 26.0, 30.0), ContrastCurve::new(90.0, 90.0, 84.0, 80.0))
+        self.surface_tone(cc(22.0, 22.0, 26.0, 30.0), cc(90.0, 90.0, 84.0, 80.0))
     }
     pub fn on_surface(&self) -> u32 {
-        let t = self.resolve(90.0, 10.0, self.highest_surface, ContrastCurve::new(4.5, 7.0, 11.0, 21.0));
-        self.neutral_palette.tone(t)
+        self.palette_on(self.neutral_palette, self.highest_surface, 90.0, 10.0, [4.5, 7.0, 11.0, 21.0])
     }
     pub fn on_surface_variant(&self) -> u32 {
-        let t = self.resolve(80.0, 30.0, self.highest_surface, ContrastCurve::new(3.0, 4.5, 7.0, 11.0));
-        self.neutral_variant_palette.tone(t)
+        self.palette_on(self.neutral_variant_palette, self.highest_surface, 80.0, 30.0, [3.0, 4.5, 7.0, 11.0])
     }
     pub fn outline(&self) -> u32 {
-        let t = self.resolve(60.0, 50.0, self.highest_surface, ContrastCurve::new(1.5, 3.0, 4.5, 7.0));
-        self.neutral_variant_palette.tone(t)
+        self.palette_on(self.neutral_variant_palette, self.highest_surface, 60.0, 50.0, [1.5, 3.0, 4.5, 7.0])
     }
     pub fn primary(&self) -> u32 {
         self.primary_palette.tone(self.accent_pair.1)
     }
     pub fn on_primary(&self) -> u32 {
-        let t = self.resolve(20.0, 100.0, self.accent_pair.1, ContrastCurve::new(4.5, 7.0, 11.0, 21.0));
-        self.primary_palette.tone(t)
+        self.palette_on(self.primary_palette, self.accent_pair.1, 20.0, 100.0, [4.5, 7.0, 11.0, 21.0])
     }
     pub fn primary_container(&self) -> u32 {
         self.primary_palette.tone(self.accent_pair.0)
     }
     pub fn on_primary_container(&self) -> u32 {
-        let t = self.resolve(90.0, 30.0, self.accent_pair.0, ContrastCurve::new(3.0, 4.5, 7.0, 11.0));
-        self.primary_palette.tone(t)
+        self.palette_on(self.primary_palette, self.accent_pair.0, 90.0, 30.0, [3.0, 4.5, 7.0, 11.0])
     }
     pub fn inverse_primary(&self) -> u32 {
         let bg = if self.is_dark { 90.0 } else { 20.0 };
-        let t = self.resolve(40.0, 80.0, bg, ContrastCurve::new(3.0, 4.5, 7.0, 7.0));
-        self.primary_palette.tone(t)
+        self.palette_on(self.primary_palette, bg, 40.0, 80.0, [3.0, 4.5, 7.0, 7.0])
     }
     pub fn secondary_container(&self) -> u32 {
         self.secondary_palette.tone(self.accent_pair.0)
     }
     pub fn on_secondary_container(&self) -> u32 {
-        let t = self.resolve(90.0, 30.0, self.accent_pair.0, ContrastCurve::new(3.0, 4.5, 7.0, 11.0));
-        self.secondary_palette.tone(t)
+        self.palette_on(self.secondary_palette, self.accent_pair.0, 90.0, 30.0, [3.0, 4.5, 7.0, 11.0])
     }
     pub fn error(&self) -> u32 {
         self.error_palette.tone(self.accent_pair.1)
     }
     pub fn on_error(&self) -> u32 {
-        let t = self.resolve(20.0, 100.0, self.accent_pair.1, ContrastCurve::new(4.5, 7.0, 11.0, 21.0));
-        self.error_palette.tone(t)
+        self.palette_on(self.error_palette, self.accent_pair.1, 20.0, 100.0, [4.5, 7.0, 11.0, 21.0])
     }
     pub fn error_container(&self) -> u32 {
         self.error_palette.tone(self.accent_pair.0)
     }
     pub fn on_error_container(&self) -> u32 {
-        let t = self.resolve(90.0, 30.0, self.accent_pair.0, ContrastCurve::new(3.0, 4.5, 7.0, 11.0));
-        self.error_palette.tone(t)
+        self.palette_on(self.error_palette, self.accent_pair.0, 90.0, 30.0, [3.0, 4.5, 7.0, 11.0])
     }
 }

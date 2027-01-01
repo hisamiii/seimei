@@ -239,23 +239,22 @@ pub(crate) fn clear_form_input_cache() {
     CONFIG_CONFIRM_ACTION.with(|c| *c.borrow_mut() = None);
 }
 
+fn mark_config_dirty(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp>) {
+    app.state.config_dirty = true;
+    app.state.config_status_msg = None;
+    cx.notify();
+}
+
 fn join_shell_args(args: &[String]) -> String {
+    let needs_quote = |a: &str| {
+        a.is_empty()
+            || a.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '!' | '#' | '&' | ';' | '|' | '<' | '>' | '(' | ')')
+            })
+    };
     args.iter()
-        .map(|a| {
-            if a.is_empty()
-                || a.chars().any(|c| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\'' | '\\' | '$' | '`' | '!' | '#' | '&' | ';' | '|' | '<' | '>' | '(' | ')'
-                        )
-                })
-            {
-                format!("'{}'", a.replace('\\', "\\\\").replace('\'', "\\'"))
-            } else {
-                a.clone()
-            }
-        })
+        .map(|a| if needs_quote(a) { format!("'{}'", a.replace('\\', "\\\\").replace('\'', "\\'")) } else { a.clone() })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -270,34 +269,20 @@ fn split_shell_args(s: &str) -> Vec<String> {
     let mut in_double = false;
     let mut has_content = false;
     while let Some(c) = chars.next() {
-        if in_single {
+        if in_single || in_double {
             has_content = true;
             if c == '\\' {
-                if let Some(&next) = chars.peek()
-                    && (next == '\\' || next == '\'')
-                {
+                let escaped = chars.peek().is_some_and(|&next| {
+                    (in_single && matches!(next, '\\' | '\'')) || (!in_single && matches!(next, '"' | '\\' | '$' | '`'))
+                });
+                if escaped {
+                    let next = chars.next().unwrap();
                     cur.push(next);
-                    chars.next();
                     continue;
                 }
                 cur.push(c);
-            } else if c == '\'' {
+            } else if (in_single && c == '\'') || (in_double && c == '"') {
                 in_single = false;
-            } else {
-                cur.push(c);
-            }
-        } else if in_double {
-            has_content = true;
-            if c == '\\' {
-                if let Some(&next) = chars.peek()
-                    && matches!(next, '"' | '\\' | '$' | '`')
-                {
-                    cur.push(next);
-                    chars.next();
-                    continue;
-                }
-                cur.push(c);
-            } else if c == '"' {
                 in_double = false;
             } else {
                 cur.push(c);
@@ -484,10 +469,7 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
     Ok(json!({ "config": cfg }))
 }
 
-/// Recursively filters a JSON config value for TOML serialization, dropping entries TOML
-/// cannot represent or that the raw editor omits: nulls, empty strings, empty arrays, and
-/// objects that become empty after filtering. Empty strings are dropped only as object field
-/// values; empty strings inside arrays are preserved (e.g. `args: ["", "empty"]` round-trips).
+/// Drops nulls, empty strings and empty containers for TOML; empty strings inside arrays are kept.
 fn filter_for_toml(v: &Value) -> Option<Value> {
     filter_for_toml_inner(v, false)
 }
@@ -513,9 +495,7 @@ fn filter_for_toml_inner(v: &Value, in_array: bool) -> Option<Value> {
     }
 }
 
-/// Rewrites TOML datetimes deserialized into `serde_json::Value` (which serde represents as a
-/// `{"$__toml_private_datetime": "..."}` single-key object) back into plain strings, matching the
-/// previous hand-rolled `toml_value_to_json` datetime arm.
+/// Rewrites TOML datetime wrapper objects back into plain strings.
 fn fix_datetimes(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -531,22 +511,14 @@ fn fix_datetimes(v: &Value) -> Value {
     }
 }
 
-/// Converts the validated form draft to Raw TOML by serializing the payload `config` object
-/// through `toml_edit`'s serde support (`ser::to_string_pretty`), which handles quoting of keys,
-/// strings with `#`, arrays with commas, and nested `[section.sub]` tables correctly.
-/// Empty strings/arrays and nulls are omitted via `filter_for_toml`, matching the previous
-/// hand-rolled serializer; section order follows the payload (`server` .. `voice`), and
-/// empty-gated sections (`sessions`, `workers`) drop out naturally when their fields are empty.
+/// Converts the validated form draft to Raw TOML through `toml_edit`, dropping empty values.
 pub(crate) fn draft_to_toml(d: &Value) -> Result<String, String> {
     let payload = draft_to_payload(d)?;
     let filtered = filter_for_toml(&payload["config"]).unwrap_or(Value::Object(Map::new()));
     toml_edit::ser::to_string_pretty(&filtered).map_err(|e| e.to_string())
 }
 
-/// Parses Raw TOML back into a form draft by deserializing through `toml_edit`'s serde support
-/// (`de::from_str`), which handles `#` inside quoted values, quoted keys with dots, quoted commas
-/// in arrays, and all other TOML syntax correctly. Datetimes are normalized back to plain strings
-/// via `fix_datetimes`, then merged over the fallback config (parsed wins for keys it defines).
+/// Parses Raw TOML back into a form draft, merged over the fallback config.
 pub(crate) fn toml_to_draft(text: &str, fallback_cfg: &Value) -> Value {
     let mut cfg = if fallback_cfg.is_object() { fallback_cfg.clone() } else { json!({}) };
 
@@ -602,8 +574,7 @@ fn get_or_create_input(
     on_edit: impl Fn(&mut SeimeiApp, String) + 'static,
     cx: &mut Context<SeimeiApp>,
 ) -> Entity<TextInput> {
-    let existing = CONFIG_FIELD_INPUTS.with(|m| m.borrow().get(key).cloned());
-    if let Some(inp) = existing {
+    if let Some(inp) = CONFIG_FIELD_INPUTS.with(|m| m.borrow().get(key).cloned()) {
         return inp;
     }
     let weak = cx.entity().downgrade();
@@ -615,9 +586,7 @@ fn get_or_create_input(
             let next = v.to_string();
             let _ = weak.update(cx, |app, cx| {
                 on_edit(app, next);
-                app.state.config_dirty = true;
-                app.state.config_status_msg = None;
-                cx.notify();
+                mark_config_dirty(app, cx);
             });
         });
         i.set_colors(tc, pc, pr);
@@ -662,6 +631,27 @@ fn render_text_field(
         )
 }
 
+fn config_chip(
+    id: String,
+    label: &str,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    selected: bool,
+    full: bool,
+) -> gpui::Stateful<Div> {
+    let base = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .px(px(12.0))
+        .py(px(6.0))
+        .bg(bg)
+        .text_size(px(12.5))
+        .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .text_color(fg)
+        .cursor_pointer();
+    let base = if full { base.rounded_full() } else { base.rounded(px(16.0)) };
+    base.child(label.to_string())
+}
+
 fn render_choice_field(
     app: &SeimeiApp,
     id_prefix: &str,
@@ -683,18 +673,9 @@ fn render_choice_field(
         let border = if selected { t.primary } else { t.outline_variant };
         let hover = state_layer_hover(fg, bg);
         let press = state_layer_press(fg, bg);
-        let mut chip = div()
-            .id(ElementId::Name(SharedString::from(format!("{id_prefix}-{idx}"))))
-            .px(px(12.0))
-            .py(px(6.0))
-            .rounded(px(16.0))
-            .bg(bg)
+        let mut chip = config_chip(format!("{id_prefix}-{idx}"), text, bg, fg, selected, false)
             .border_1()
             .border_color(border)
-            .text_size(px(12.5))
-            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-            .text_color(fg)
-            .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| {
                 let s = s.bg(press);
@@ -702,11 +683,8 @@ fn render_choice_field(
             })
             .on_click(cx.listener(move |app, _, _, cx| {
                 cb(app, val_s.clone());
-                app.state.config_dirty = true;
-                app.state.config_status_msg = None;
-                cx.notify();
-            }))
-            .child((*text).to_string());
+                mark_config_dirty(app, cx);
+            }));
         if !reduced {
             chip = chip.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).border_color(effects_fast()));
         }
@@ -741,9 +719,7 @@ fn render_toggle_field(
         .child(m3_switch(ElementId::Name(SharedString::from(id.to_string())), checked, t).on_click(cx.listener(
             move |app, _, _, cx| {
                 on_toggle(app, !checked);
-                app.state.config_dirty = true;
-                app.state.config_status_msg = None;
-                cx.notify();
+                mark_config_dirty(app, cx);
             },
         )))
 }
@@ -752,7 +728,7 @@ fn render_section(
     app: &SeimeiApp,
     sec_id: &'static str,
     title: &'static str,
-    build_body: impl FnOnce(&mut Context<SeimeiApp>) -> Div,
+    fields: &'static [Field],
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let t = &app.theme;
@@ -787,7 +763,8 @@ fn render_section(
     let mut box_el =
         div().w_full().rounded(px(M3Shape::LG)).bg(t.container_high).overflow_hidden().flex().flex_col().child(hdr_btn);
     if is_open {
-        box_el = box_el.child(div().px(px(14.0)).pb(px(14.0)).pt(px(2.0)).child(build_body(cx)));
+        box_el = box_el
+            .child(div().px(px(14.0)).pb(px(14.0)).pt(px(2.0)).child(render_section_body(app, sec_id, fields, cx)));
     }
     box_el
 }
@@ -804,45 +781,50 @@ fn set_agent_field(draft: &mut Value, idx: usize, key: &'static str, value: Valu
     }
 }
 
-fn render_field(app: &SeimeiApp, sec_id: &'static str, f: &'static Field, cx: &mut Context<SeimeiApp>) -> Div {
-    let cur = &app.state.config_form_draft[sec_id][f.key];
+fn render_config_field(
+    app: &SeimeiApp,
+    f: &'static Field,
+    cur: &Value,
+    toggle_id: String,
+    input_key: String,
+    on_change: impl Fn(&mut SeimeiApp, Value) + Clone + 'static,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
     match f.kind {
         Kind::Bool => {
             let checked = cur.as_bool().unwrap_or(f.default == "true");
-            render_toggle_field(
-                app,
-                &format!("cfg-{sec_id}-{}", f.key),
-                f.label,
-                checked,
-                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
-                cx,
-            )
+            render_toggle_field(app, &toggle_id, f.label, checked, move |app, v| on_change(app, json!(v)), cx)
         }
         Kind::Enum(opts) => {
             let cur_s = draft_str(cur);
-            render_choice_field(
-                app,
-                &format!("cfg-{sec_id}-{}", f.key),
-                f.label,
-                &cur_s,
-                opts,
-                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
-                cx,
-            )
+            render_choice_field(app, &toggle_id, f.label, &cur_s, opts, move |app, v| on_change(app, json!(v)), cx)
         }
         _ => {
             let initial = draft_str(cur);
             render_text_field(
                 app,
-                &format!("{sec_id}.{}", f.key),
+                &input_key,
                 f.label,
                 f.placeholder,
                 &initial,
-                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
+                move |app, v| on_change(app, json!(v)),
                 cx,
             )
         }
     }
+}
+
+fn render_field(app: &SeimeiApp, sec_id: &'static str, f: &'static Field, cx: &mut Context<SeimeiApp>) -> Div {
+    let cur = &app.state.config_form_draft[sec_id][f.key];
+    render_config_field(
+        app,
+        f,
+        cur,
+        format!("cfg-{sec_id}-{}", f.key),
+        format!("{sec_id}.{}", f.key),
+        move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], v),
+        cx,
+    )
 }
 
 fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<SeimeiApp>) -> Div {
@@ -873,48 +855,23 @@ fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<Se
                                 && idx < arr.len()
                             {
                                 arr.remove(idx);
-                                app.state.config_dirty = true;
-                                app.state.config_status_msg = None;
                                 clear_form_input_cache();
-                                cx.notify();
+                                mark_config_dirty(app, cx);
                             }
                         })),
                 ),
         );
     for f in AGENT_FIELDS {
         let cur = &a[f.key];
-        let field = match f.kind {
-            Kind::Bool => {
-                let checked = cur.as_bool().unwrap_or(f.default == "true");
-                render_toggle_field(
-                    app,
-                    &format!("cfg-ag-{idx}-{}", f.key),
-                    f.label,
-                    checked,
-                    move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
-                    cx,
-                )
-            }
-            Kind::Enum(opts) => render_choice_field(
-                app,
-                &format!("cfg-ag-{idx}-{}", f.key),
-                f.label,
-                &draft_str(cur),
-                opts,
-                move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
-                cx,
-            ),
-            _ => render_text_field(
-                app,
-                &format!("ag.{idx}.{}", f.key),
-                f.label,
-                f.placeholder,
-                &draft_str(cur),
-                move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
-                cx,
-            ),
-        };
-        card = card.child(field);
+        card = card.child(render_config_field(
+            app,
+            f,
+            cur,
+            format!("cfg-ag-{idx}-{}", f.key),
+            format!("ag.{idx}.{}", f.key),
+            move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, v),
+            cx,
+        ));
     }
     card
 }
@@ -927,43 +884,27 @@ fn render_section_body(
 ) -> Div {
     let t = &app.theme;
     if sec_id == "plugins" {
-        let enabled: Vec<String> = app.state.config_form_draft["plugins"]["enabled"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-            .unwrap_or_default();
+        let enabled = app.state.config_form_draft["plugins"]["enabled"].as_array().cloned().unwrap_or_default();
         let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
         for p in BUILTIN_PLUGINS {
-            let on = enabled.iter().any(|x| x == p);
+            let on = enabled.iter().any(|x| x.as_str() == Some(p));
             let bg = if on { t.primary_container } else { t.surface_lowest };
             let fg = if on { t.on_primary_container } else { t.text_2 };
-            chips = chips.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("cfg-plug-{p}"))))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded_full()
-                    .bg(bg)
-                    .text_size(px(12.5))
-                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.state.config_form_draft["plugins"]["enabled"].is_array() {
-                            app.state.config_form_draft["plugins"]["enabled"] = json!([]);
+            chips = chips.child(config_chip(format!("cfg-plug-{p}"), p, bg, fg, on, true).on_click(cx.listener(
+                move |app, _, _, cx| {
+                    if !app.state.config_form_draft["plugins"]["enabled"].is_array() {
+                        app.state.config_form_draft["plugins"]["enabled"] = json!([]);
+                    }
+                    if let Some(arr) = app.state.config_form_draft["plugins"]["enabled"].as_array_mut() {
+                        if let Some(pos) = arr.iter().position(|v| v.as_str() == Some(p)) {
+                            arr.remove(pos);
+                        } else {
+                            arr.push(json!(p));
                         }
-                        if let Some(arr) = app.state.config_form_draft["plugins"]["enabled"].as_array_mut() {
-                            if let Some(pos) = arr.iter().position(|v| v.as_str() == Some(p)) {
-                                arr.remove(pos);
-                            } else {
-                                arr.push(json!(p));
-                            }
-                        }
-                        app.state.config_dirty = true;
-                        app.state.config_status_msg = None;
-                        cx.notify();
-                    }))
-                    .child(p),
-            );
+                    }
+                    mark_config_dirty(app, cx);
+                },
+            )));
         }
         return div().flex().flex_col().gap(px(10.0)).child(chips);
     }
@@ -987,9 +928,7 @@ fn render_section_body(
                     arr.push(Value::Object(a));
                 }
                 app.state.config_open_sections.insert("agents".into());
-                app.state.config_dirty = true;
-                app.state.config_status_msg = None;
-                cx.notify();
+                mark_config_dirty(app, cx);
             },
         )));
     }
@@ -1029,22 +968,27 @@ fn mask_config_path(path: &str) -> String {
     p.to_string()
 }
 
+fn config_raw_dirty(app: &SeimeiApp, cx: &gpui::App) -> bool {
+    app.state.config_resp.as_ref().is_some_and(|r| app.config_toml_input.read(cx).value() != r.toml)
+}
+
+fn config_banner(bg: gpui::Hsla, fg: gpui::Hsla) -> Div {
+    div().w_full().px(px(14.0)).py(px(10.0)).rounded(px(M3Shape::MD)).bg(bg).text_size(px(13.0)).text_color(fg)
+}
+
 pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let resp = app.state.config_resp.as_ref();
     let saving = app.state.config_saving;
     let mode_raw = app.state.config_mode_raw;
-    let current_toml = app.config_toml_input.read(cx).value();
-    let raw_dirty = resp.is_some_and(|r| current_toml != r.toml);
+    let raw_dirty = config_raw_dirty(app, cx);
     let is_dirty = app.state.config_dirty || raw_dirty;
     let pending_confirm = CONFIG_CONFIRM_ACTION.with(|c| *c.borrow());
 
     let config_path = resp.and_then(|r| r.meta["config_path"].as_str()).unwrap_or("");
-    let redacted_count = resp
-        .and_then(|r| {
-            r.meta["redacted"].as_array().map(|a| a.len()).or_else(|| r.meta["redacted"].as_u64().map(|n| n as usize))
-        })
-        .unwrap_or(0);
+    let redacted = resp.map(|r| &r.meta["redacted"]);
+    let redacted_count =
+        redacted.and_then(|v| v.as_array().map(Vec::len).or_else(|| v.as_u64().map(|n| n as usize))).unwrap_or(0);
 
     let header = div()
         .flex()
@@ -1085,31 +1029,11 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
     if let Some((msg, is_restart)) = &app.state.config_status_msg {
         let (bg, fg) =
             if *is_restart { (t.warn_container, t.on_warn_container) } else { (t.ok_container, t.on_ok_container) };
-        body = body.child(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(bg)
-                .text_size(px(13.0))
-                .text_color(fg)
-                .child(msg.clone()),
-        );
+        body = body.child(config_banner(bg, fg).child(msg.clone()));
     }
 
     if let Some(err) = &app.state.config_error {
-        body = body.child(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.error_container)
-                .text_size(px(13.0))
-                .text_color(t.on_error_container)
-                .child(err.clone()),
-        );
+        body = body.child(config_banner(t.error_container, t.on_error_container).child(err.clone()));
     }
 
     if let Some(act) = pending_confirm {
@@ -1118,12 +1042,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
             PendingDiscardAction::Close => ("Discard unsaved edits to server config?", "Discard & close"),
         };
         body = body.child(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.warn_container)
+            config_banner(t.warn_container, t.on_warn_container)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1191,16 +1110,8 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                 );
         } else {
             let mut sections = div().flex().flex_col().gap(px(8.0));
-            for (sec_id, title, fields) in SECTIONS {
-                let sec_id = *sec_id;
-                let title = *title;
-                sections = sections.child(render_section(
-                    app,
-                    sec_id,
-                    title,
-                    |cx| render_section_body(app, sec_id, fields, cx),
-                    cx,
-                ));
+            for &(sec_id, title, fields) in SECTIONS {
+                sections = sections.child(render_section(app, sec_id, title, fields, cx));
             }
             body = body.child(sections);
         }
@@ -1223,9 +1134,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
         .when(saving, |el| el.opacity(0.45).cursor_default())
         .when(!saving, |el| {
             el.on_click(cx.listener(move |app, _, _, cx| {
-                let raw_mod =
-                    app.state.config_resp.as_ref().is_some_and(|r| app.config_toml_input.read(cx).value() != r.toml);
-                if app.state.config_dirty || raw_mod {
+                if app.state.config_dirty || config_raw_dirty(app, cx) {
                     CONFIG_CONFIRM_ACTION.with(|c| *c.borrow_mut() = Some(PendingDiscardAction::Reload));
                     cx.notify();
                 } else {
@@ -1248,9 +1157,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
         720.0,
         t,
         cx.listener(|app, _, _, cx| {
-            let raw_mod =
-                app.state.config_resp.as_ref().is_some_and(|r| app.config_toml_input.read(cx).value() != r.toml);
-            if app.state.config_dirty || raw_mod {
+            if app.state.config_dirty || config_raw_dirty(app, cx) {
                 CONFIG_CONFIRM_ACTION.with(|c| *c.borrow_mut() = Some(PendingDiscardAction::Close));
                 app.show_snack("Unsaved config changes. Save or discard before closing.".into(), None, cx);
                 cx.notify();
@@ -1281,7 +1188,6 @@ mod tests {
         assert_eq!(draft["plugins"]["enabled"], json!(["desktop", "watch"]));
         assert_eq!(draft["workers"]["permissions"], "auto");
         assert_eq!(draft["agents"].as_array().unwrap().len(), 1);
-
         let payload = draft_to_payload(&draft).expect("valid payload");
         assert_eq!(payload["config"]["server"]["port"], 8417);
         assert_eq!(payload["config"]["plugins"]["enabled"], json!(["desktop", "watch"]));
@@ -1290,11 +1196,9 @@ mod tests {
         assert_eq!(payload["config"]["voice"]["audio_speed"], 1.15);
         assert_eq!(payload["config"]["voice"]["end_finished_ms"], 900);
         assert_eq!(payload["config"]["workers"]["permissions"], "auto");
-
         let mut bad_port = draft.clone();
         bad_port["server"]["port"] = json!("abc");
         assert!(draft_to_payload(&bad_port).unwrap_err().contains("integer"));
-
         let mut bad_agent = draft.clone();
         bad_agent["agents"][0]["name"] = json!("   ");
         assert!(draft_to_payload(&bad_agent).unwrap_err().contains("Agent name"));
@@ -1312,7 +1216,6 @@ mod tests {
         assert!(toml_text.contains("[server]"));
         assert!(toml_text.contains("port = 8420"));
         assert!(toml_text.contains("[agents.dsh]"));
-
         let parsed = toml_to_draft(&toml_text, &cfg);
         assert_eq!(parsed["server"]["port"], "8420");
         assert_eq!(parsed["server"]["web"], false);

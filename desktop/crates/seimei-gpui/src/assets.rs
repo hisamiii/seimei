@@ -24,88 +24,6 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
-macro_rules! define_icons {
-    ($($variant:ident => $path:literal),* $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Icon {
-            $($variant,)*
-        }
-
-        impl Icon {
-            pub fn path(self) -> &'static str {
-                match self {
-                    $(Icon::$variant => $path,)*
-                }
-            }
-        }
-
-        const ALL_ICON_PATHS: &[&str] = &[$($path,)*];
-    };
-}
-
-define_icons! {
-    Mark => "icons/mark.svg",
-    Menu => "icons/menu.svg",
-    Compose => "icons/compose.svg",
-    Voice => "icons/voice.svg",
-    Search => "icons/search.svg",
-    Thread => "icons/thread.svg",
-    Archive => "icons/archive.svg",
-    Files => "icons/files.svg",
-    Settings => "icons/settings.svg",
-    ChevronRight => "icons/chev-right.svg",
-    ChevronDown => "icons/chev-down.svg",
-    ChevronUp => "icons/chev-up.svg",
-    Back => "icons/back.svg",
-    Close => "icons/close.svg",
-    Check => "icons/check.svg",
-    Send => "icons/send.svg",
-    Attach => "icons/attach.svg",
-    Mic => "icons/mic.svg",
-    MicOff => "icons/mic-off.svg",
-    Reply => "icons/reply.svg",
-    Lock => "icons/lock.svg",
-    Groups => "icons/groups.svg",
-    Question => "icons/question.svg",
-    Review => "icons/review.svg",
-    Laptop => "icons/laptop.svg",
-    List => "icons/list.svg",
-    Download => "icons/download.svg",
-    Copy => "icons/copy.svg",
-    Expand => "icons/expand.svg",
-    Clock => "icons/clock.svg",
-    Timer => "icons/timer.svg",
-    Bell => "icons/bell.svg",
-    Webhook => "icons/webhook.svg",
-    Terminal => "icons/terminal.svg",
-    Reboot => "icons/reboot.svg",
-    Eye => "icons/eye.svg",
-    EyeOff => "icons/eye-off.svg",
-    Code => "icons/code.svg",
-    OpenDot => "icons/open-dot.svg",
-    Info => "icons/info.svg",
-    Key => "icons/key.svg",
-    StopSquare => "icons/stop-square.svg",
-    Interrupted => "icons/interrupted.svg",
-    Alert => "icons/alert.svg",
-    Theme => "icons/theme.svg",
-    Server => "icons/server.svg",
-    Phone => "icons/phone.svg",
-    Audit => "icons/audit.svg",
-    Logout => "icons/logout.svg",
-    FileDoc => "icons/file-doc.svg",
-    FileArchive => "icons/file-archive.svg",
-    FileAudio => "icons/file-audio.svg",
-    FileVideo => "icons/file-video.svg",
-    FileImage => "icons/file-image.svg",
-}
-
-/// Renders an embedded icon as a single-color mask in `color`.
-/// GPUI paints `svg()` only when its own `text_color` is set; a parent div's color is not inherited.
-pub fn icon(kind: Icon, size: f32, color: Hsla) -> Svg {
-    svg().path(kind.path()).size(px(size)).text_color(color).flex_none()
-}
-
 macro_rules! stroke_svg {
     ($body:expr, $w:expr) => {
         Cow::Borrowed(
@@ -121,167 +39,181 @@ macro_rules! stroke_svg {
     };
 }
 
+macro_rules! define_icons {
+    ($($variant:ident => $path:literal, $svg:expr),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Icon {
+            $($variant,)*
+        }
+
+        impl Icon {
+            pub fn path(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => $path,)*
+                }
+            }
+
+            fn bytes(self) -> Cow<'static, [u8]> {
+                match self {
+                    $(Icon::$variant => $svg,)*
+                }
+            }
+        }
+
+        const ALL_ICON_PATHS: &[&str] = &[$($path,)*];
+
+        fn icon_from_path(path: &str) -> Option<Icon> {
+            match path {
+                $($path => Some(Icon::$variant),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+define_icons! {
+    Mark => "icons/mark.svg", Cow::Borrowed(ICON_MARK),
+    Menu => "icons/menu.svg", stroke_svg!(r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#, "2"),
+    Compose => "icons/compose.svg", stroke_svg!(
+        r#"<path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z"/>"#,
+        "1.8"
+    ),
+    Voice => "icons/voice.svg", stroke_svg!(r#"<path d="M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4"/>"#, "2"),
+    Search => "icons/search.svg", stroke_svg!(r#"<path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5"/>"#, "2"),
+    Thread => "icons/thread.svg", stroke_svg!(
+        r#"<path d="M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16"/>"#,
+        "2"
+    ),
+    Archive => "icons/archive.svg", stroke_svg!(r#"<path d="M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>"#, "2"),
+    Files => "icons/files.svg", stroke_svg!(
+        r#"<path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01"/>"#,
+        "2"
+    ),
+    Settings => "icons/settings.svg", stroke_svg!(
+        r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/>"#,
+        "2"
+    ),
+    ChevronRight => "icons/chev-right.svg", stroke_svg!(r#"<path d="M9 6l6 6-6 6"/>"#, "2"),
+    ChevronDown => "icons/chev-down.svg", stroke_svg!(r#"<path d="M6 9l6 6 6-6"/>"#, "2"),
+    ChevronUp => "icons/chev-up.svg", stroke_svg!(r#"<path d="M18 15l-6-6-6 6"/>"#, "2"),
+    Back => "icons/back.svg", stroke_svg!(r#"<path d="M15 5l-7 7 7 7"/>"#, "2"),
+    Close => "icons/close.svg", stroke_svg!(r#"<path d="M6 6l12 12M18 6L6 18"/>"#, "2"),
+    Check => "icons/check.svg", stroke_svg!(r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#, "2"),
+    Send => "icons/send.svg", stroke_svg!(r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/>"#, "2.4"),
+    Attach => "icons/attach.svg", stroke_svg!(
+        r#"<path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>"#,
+        "1.8"
+    ),
+    Mic => "icons/mic.svg", stroke_svg!(
+        r#"<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>"#,
+        "1.8"
+    ),
+    MicOff => "icons/mic-off.svg", stroke_svg!(
+        r#"<path d="M15 9.5V6.5a3 3 0 0 0-5.6-1.5M9 9v2.5a3 3 0 0 0 4.6 2.5M5.5 11.5a6.5 6.5 0 0 0 10.4 5.2M18.4 13a6.5 6.5 0 0 0 .1-1.5M12 18v2.5M4 4l16 16"/>"#,
+        "1.8"
+    ),
+    Reply => "icons/reply.svg", stroke_svg!(r#"<path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#, "2"),
+    Lock => "icons/lock.svg", stroke_svg!(
+        r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#,
+        "2"
+    ),
+    Groups => "icons/groups.svg", stroke_svg!(
+        r#"<path d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20v-1.5C2.5 15.5 5 14 9 14s6.5 1.5 6.5 4.5V20M16 11a3 3 0 1 0 0-6M17.5 14c2.5.4 4 1.9 4 4.5V20"/>"#,
+        "2"
+    ),
+    Question => "icons/question.svg", stroke_svg!(
+        r#"<path d="M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1"/>"#,
+        "2"
+    ),
+    Review => "icons/review.svg", stroke_svg!(
+        r#"<path d="M9 4h6v3H9zM6 6H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-1M9 13l2 2 4-4"/>"#,
+        "2"
+    ),
+    Laptop => "icons/laptop.svg", stroke_svg!(
+        r#"<path d="M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V15H5zM3 18h18"/>"#,
+        "2"
+    ),
+    List => "icons/list.svg", stroke_svg!(r#"<path d="M8 7h11M8 12h11M8 17h7M4.5 7h.01M4.5 12h.01M4.5 17h.01"/>"#, "2"),
+    Download => "icons/download.svg", stroke_svg!(r#"<path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/>"#, "2"),
+    Copy => "icons/copy.svg", stroke_svg!(
+        r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>"#,
+        "2"
+    ),
+    Expand => "icons/expand.svg", stroke_svg!(r#"<path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/>"#, "2"),
+    Clock => "icons/clock.svg", stroke_svg!(r#"<path d="M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2"/>"#, "2"),
+    Timer => "icons/timer.svg", stroke_svg!(
+        r#"<path d="M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z"/>"#,
+        "2"
+    ),
+    Bell => "icons/bell.svg", stroke_svg!(r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0"/>"#, "2"),
+    Webhook => "icons/webhook.svg", stroke_svg!(
+        r#"<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>"#,
+        "2"
+    ),
+    Terminal => "icons/terminal.svg", stroke_svg!(r#"<path d="M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16"/>"#, "2"),
+    Reboot => "icons/reboot.svg", stroke_svg!(r#"<path d="M12 3v8M7 6.5a7 7 0 1 0 10 0"/>"#, "2"),
+    Eye => "icons/eye.svg", stroke_svg!(
+        r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/>"#,
+        "2"
+    ),
+    EyeOff => "icons/eye-off.svg", stroke_svg!(
+        r#"<path d="M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 3.4 3.4M9.9 5.2A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.4 4.2M6.5 6.8C4 8.6 2 12 2 12s3.5 7 10 7c1.5 0 2.9-.3 4.1-.8"/>"#,
+        "2"
+    ),
+    Code => "icons/code.svg", stroke_svg!(r#"<path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/>"#, "2"),
+    OpenDot => "icons/open-dot.svg", stroke_svg!(r#"<path d="M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z"/>"#, "2"),
+    Info => "icons/info.svg", stroke_svg!(r#"<path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01"/>"#, "2"),
+    Key => "icons/key.svg", stroke_svg!(
+        r#"<path d="M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01"/>"#,
+        "2"
+    ),
+    StopSquare => "icons/stop-square.svg", stroke_svg!(r#"<path d="M7.5 7.5h9v9h-9z"/>"#, "2"),
+    Interrupted => "icons/interrupted.svg", stroke_svg!(r#"<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4"/>"#, "2"),
+    Alert => "icons/alert.svg", stroke_svg!(r#"<path d="M12 7v6M12 17v.01"/>"#, "2"),
+    Theme => "icons/theme.svg", stroke_svg!(
+        r#"<path d="M12 21a9 9 0 1 1 0-18c4.97 0 9 3.58 9 8 0 2.76-2.24 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21zM7.5 11.5v.01M10 7.5v.01M14.5 7.5v.01M17 11v.01"/>"#,
+        "2"
+    ),
+    Server => "icons/server.svg", stroke_svg!(
+        r#"<path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zM4 15a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3zM8 7.5h.01M8 16.5h.01"/>"#,
+        "2"
+    ),
+    Phone => "icons/phone.svg", stroke_svg!(
+        r#"<path d="M9 3h6a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 15 21H9a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 9 3zM11 17.5h2"/>"#,
+        "2"
+    ),
+    Audit => "icons/audit.svg", stroke_svg!(
+        r#"<path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3zM9 12h6M9 15.5h4"/>"#,
+        "2"
+    ),
+    Logout => "icons/logout.svg", stroke_svg!(
+        r#"<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/>"#,
+        "2"
+    ),
+    FileDoc => "icons/file-doc.svg", stroke_svg!(r#"<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6"/>"#, "2"),
+    FileArchive => "icons/file-archive.svg", stroke_svg!(r#"<path d="M4 7.5 12 3.5l8 4v9l-8 4-8-4zM4 7.5l8 4 8-4M12 11.5v9"/>"#, "2"),
+    FileAudio => "icons/file-audio.svg", stroke_svg!(
+        r#"<path d="M9 18V5.5l10-2v12.5M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"/>"#,
+        "2"
+    ),
+    FileVideo => "icons/file-video.svg", stroke_svg!(r#"<path d="M4 6.5h11v11H4zM15 10.5l5-3v9l-5-3"/>"#, "2"),
+    FileImage => "icons/file-image.svg", stroke_svg!(
+        r#"<path d="M6.5 4.5h11a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-11a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM20.5 15.5l-4.2-4.2a1.5 1.5 0 0 0-2.1 0L5.5 19.5"/>"#,
+        "2"
+    ),
+}
+
+/// Renders an embedded icon as a single-color mask in `color`.
+/// GPUI paints `svg()` only when its own `text_color` is set; a parent div's color is not inherited.
+pub fn icon(kind: Icon, size: f32, color: Hsla) -> Svg {
+    svg().path(kind.path()).size(px(size)).text_color(color).flex_none()
+}
+
 pub struct EmbeddedAssets;
 
 impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        let bytes: Option<Cow<'static, [u8]>> = match path {
-            "icons/mark.svg" => Some(Cow::Borrowed(ICON_MARK)),
-            "icons/menu.svg" => Some(stroke_svg!(r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#, "2")),
-            "icons/compose.svg" => Some(stroke_svg!(
-                r#"<path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z"/>"#,
-                "1.8"
-            )),
-            "icons/voice.svg" => Some(stroke_svg!(r#"<path d="M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4"/>"#, "2")),
-            "icons/search.svg" => {
-                Some(stroke_svg!(r#"<path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5"/>"#, "2"))
-            }
-            // Exact web/threads.js THR path.
-            "icons/thread.svg" => Some(stroke_svg!(
-                r#"<path d="M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16"/>"#,
-                "2"
-            )),
-            "icons/archive.svg" => {
-                Some(stroke_svg!(r#"<path d="M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/>"#, "2"))
-            }
-            "icons/files.svg" => Some(stroke_svg!(
-                r#"<path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01"/>"#,
-                "2"
-            )),
-            "icons/settings.svg" => Some(stroke_svg!(
-                r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/>"#,
-                "2"
-            )),
-            "icons/chev-right.svg" => Some(stroke_svg!(r#"<path d="M9 6l6 6-6 6"/>"#, "2")),
-            "icons/chev-down.svg" => Some(stroke_svg!(r#"<path d="M6 9l6 6 6-6"/>"#, "2")),
-            "icons/chev-up.svg" => Some(stroke_svg!(r#"<path d="M18 15l-6-6-6 6"/>"#, "2")),
-            "icons/back.svg" => Some(stroke_svg!(r#"<path d="M15 5l-7 7 7 7"/>"#, "2")),
-            "icons/close.svg" => Some(stroke_svg!(r#"<path d="M6 6l12 12M18 6L6 18"/>"#, "2")),
-            "icons/check.svg" => Some(stroke_svg!(r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#, "2")),
-            "icons/send.svg" => Some(stroke_svg!(r#"<path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/>"#, "2.4")),
-            "icons/attach.svg" => Some(stroke_svg!(
-                r#"<path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/>"#,
-                "1.8"
-            )),
-            "icons/mic.svg" => Some(stroke_svg!(
-                r#"<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>"#,
-                "1.8"
-            )),
-            "icons/mic-off.svg" => Some(stroke_svg!(
-                r#"<path d="M15 9.5V6.5a3 3 0 0 0-5.6-1.5M9 9v2.5a3 3 0 0 0 4.6 2.5M5.5 11.5a6.5 6.5 0 0 0 10.4 5.2M18.4 13a6.5 6.5 0 0 0 .1-1.5M12 18v2.5M4 4l16 16"/>"#,
-                "1.8"
-            )),
-            "icons/reply.svg" => Some(stroke_svg!(r#"<path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#, "2")),
-            "icons/lock.svg" => Some(stroke_svg!(
-                r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#,
-                "2"
-            )),
-            "icons/groups.svg" => Some(stroke_svg!(
-                r#"<path d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20v-1.5C2.5 15.5 5 14 9 14s6.5 1.5 6.5 4.5V20M16 11a3 3 0 1 0 0-6M17.5 14c2.5.4 4 1.9 4 4.5V20"/>"#,
-                "2"
-            )),
-            // Exact web/agents.js Q_ICON path.
-            "icons/question.svg" => Some(stroke_svg!(
-                r#"<path d="M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1"/>"#,
-                "2"
-            )),
-            "icons/review.svg" => Some(stroke_svg!(
-                r#"<path d="M9 4h6v3H9zM6 6H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-1M9 13l2 2 4-4"/>"#,
-                "2"
-            )),
-            "icons/laptop.svg" => Some(stroke_svg!(
-                r#"<path d="M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V15H5zM3 18h18"/>"#,
-                "2"
-            )),
-            "icons/list.svg" => {
-                Some(stroke_svg!(r#"<path d="M8 7h11M8 12h11M8 17h7M4.5 7h.01M4.5 12h.01M4.5 17h.01"/>"#, "2"))
-            }
-            "icons/download.svg" => Some(stroke_svg!(r#"<path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/>"#, "2")),
-            "icons/copy.svg" => Some(stroke_svg!(
-                r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>"#,
-                "2"
-            )),
-            "icons/expand.svg" => Some(stroke_svg!(r#"<path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/>"#, "2")),
-            // Exact web/agents.js CLOCK path (idle agent tile).
-            "icons/clock.svg" => {
-                Some(stroke_svg!(r#"<path d="M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2"/>"#, "2"))
-            }
-            // Exact web/pages.js WATCH_ICON paths.
-            "icons/timer.svg" => Some(stroke_svg!(
-                r#"<path d="M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z"/>"#,
-                "2"
-            )),
-            "icons/bell.svg" => {
-                Some(stroke_svg!(r#"<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0"/>"#, "2"))
-            }
-            "icons/webhook.svg" => Some(stroke_svg!(
-                r#"<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>"#,
-                "2"
-            )),
-            "icons/terminal.svg" => {
-                Some(stroke_svg!(r#"<path d="M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16"/>"#, "2"))
-            }
-            "icons/reboot.svg" => Some(stroke_svg!(r#"<path d="M12 3v8M7 6.5a7 7 0 1 0 10 0"/>"#, "2")),
-            "icons/eye.svg" => Some(stroke_svg!(
-                r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/>"#,
-                "2"
-            )),
-            "icons/eye-off.svg" => Some(stroke_svg!(
-                r#"<path d="M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 3.4 3.4M9.9 5.2A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.4 4.2M6.5 6.8C4 8.6 2 12 2 12s3.5 7 10 7c1.5 0 2.9-.3 4.1-.8"/>"#,
-                "2"
-            )),
-            "icons/code.svg" => Some(stroke_svg!(r#"<path d="M9 8l-4 4 4 4M15 8l4 4-4 4"/>"#, "2")),
-            "icons/open-dot.svg" => {
-                Some(stroke_svg!(r#"<path d="M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z"/>"#, "2"))
-            }
-            "icons/info.svg" => {
-                Some(stroke_svg!(r#"<path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01"/>"#, "2"))
-            }
-            "icons/key.svg" => Some(stroke_svg!(
-                r#"<path d="M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01"/>"#,
-                "2"
-            )),
-            "icons/stop-square.svg" => Some(stroke_svg!(r#"<path d="M7.5 7.5h9v9h-9z"/>"#, "2")),
-            "icons/interrupted.svg" => Some(stroke_svg!(r#"<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4"/>"#, "2")),
-            "icons/alert.svg" => Some(stroke_svg!(r#"<path d="M12 7v6M12 17v.01"/>"#, "2")),
-            // Settings icons matching web/account.js.
-            "icons/theme.svg" => Some(stroke_svg!(
-                r#"<path d="M12 21a9 9 0 1 1 0-18c4.97 0 9 3.58 9 8 0 2.76-2.24 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21zM7.5 11.5v.01M10 7.5v.01M14.5 7.5v.01M17 11v.01"/>"#,
-                "2"
-            )),
-            "icons/server.svg" => Some(stroke_svg!(
-                r#"<path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zM4 15a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3zM8 7.5h.01M8 16.5h.01"/>"#,
-                "2"
-            )),
-            "icons/phone.svg" => Some(stroke_svg!(
-                r#"<path d="M9 3h6a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 15 21H9a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 9 3zM11 17.5h2"/>"#,
-                "2"
-            )),
-            "icons/audit.svg" => Some(stroke_svg!(
-                r#"<path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3zM9 12h6M9 15.5h4"/>"#,
-                "2"
-            )),
-            "icons/logout.svg" => Some(stroke_svg!(
-                r#"<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/>"#,
-                "2"
-            )),
-            // File-kind icons matching web/chat.js FILE_ICON.
-            "icons/file-doc.svg" => Some(stroke_svg!(r#"<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6"/>"#, "2")),
-            "icons/file-archive.svg" => {
-                Some(stroke_svg!(r#"<path d="M4 7.5 12 3.5l8 4v9l-8 4-8-4zM4 7.5l8 4 8-4M12 11.5v9"/>"#, "2"))
-            }
-            "icons/file-audio.svg" => Some(stroke_svg!(
-                r#"<path d="M9 18V5.5l10-2v12.5M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"/>"#,
-                "2"
-            )),
-            "icons/file-video.svg" => Some(stroke_svg!(r#"<path d="M4 6.5h11v11H4zM15 10.5l5-3v9l-5-3"/>"#, "2")),
-            "icons/file-image.svg" => Some(stroke_svg!(
-                r#"<path d="M6.5 4.5h11a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-11a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM20.5 15.5l-4.2-4.2a1.5 1.5 0 0 0-2.1 0L5.5 19.5"/>"#,
-                "2"
-            )),
-            _ => None,
-        };
-        Ok(bytes)
+        Ok(icon_from_path(path).map(Icon::bytes))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

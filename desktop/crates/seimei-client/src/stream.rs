@@ -13,8 +13,8 @@ use crate::api::SeimeiClient;
 use crate::format::now_ms;
 use crate::models::{DispatcherState, EventRecord, StreamEvent, StreamStatus, ThemeSeedRecord, WorkerInfo};
 
-/// Server pings every 15s; 40s of silence marks the connection away and reconnects.
-const SILENT_TIMEOUT: Duration = Duration::from_secs(40);
+/// Server pings every 45s; 75s of silence marks the connection away and reconnects.
+const SILENT_TIMEOUT: Duration = Duration::from_secs(75);
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 
@@ -64,8 +64,12 @@ impl SseLineDecoder {
     }
 }
 
+fn decode_array<T: serde::de::DeserializeOwned>(v: &Value, key: &str) -> Vec<T> {
+    v[key].as_array().map(|a| a.iter().filter_map(|x| T::deserialize(x).ok()).collect()).unwrap_or_default()
+}
+
 fn decode_list<T: serde::de::DeserializeOwned>(v: &Value) -> Vec<T> {
-    v["list"].as_array().map(|arr| arr.iter().filter_map(|x| T::deserialize(x).ok()).collect()).unwrap_or_default()
+    decode_array(v, "list")
 }
 
 /// Parses one JSON payload from an SSE `data:` frame into a `StreamEvent`.
@@ -105,15 +109,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         "sessions" => Some(StreamEvent::Sessions(decode_list(&v))),
         "threads" => Some(StreamEvent::Threads(v)),
         "tasks" => Some(StreamEvent::Tasks(v)),
-        "panels" => {
-            let panels = v["panels"]
-                .as_array()
-                .map(|a| {
-                    a.iter().filter_map(|p| serde_json::from_value::<crate::models::Panel>(p.clone()).ok()).collect()
-                })
-                .unwrap_or_default();
-            Some(StreamEvent::Panels(panels))
-        }
+        "panels" => Some(StreamEvent::Panels(decode_array(&v, "panels"))),
         "usage" => Some(StreamEvent::Usage(v)),
         "theme" => serde_json::from_value::<ThemeSeedRecord>(v).ok().map(StreamEvent::Theme),
         "notify" => Some(StreamEvent::Notify {
@@ -133,14 +129,9 @@ pub async fn run_stream_full(
     wake: Arc<Notify>,
     last_error: Option<Arc<Mutex<Option<String>>>>,
 ) {
-    let mut default_headers = reqwest::header::HeaderMap::new();
-    default_headers.insert(
-        reqwest::header::HeaderName::from_static("x-seimei-client"),
-        reqwest::header::HeaderValue::from_static("desktop"),
-    );
     let http = reqwest::Client::builder()
         .user_agent(crate::device::AGENT)
-        .default_headers(default_headers)
+        .default_headers(crate::api::desktop_default_headers())
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("sse reqwest client builds");
@@ -290,10 +281,17 @@ async fn wait_or_wake(delay: Duration, wake: &Notify, retry: &mut Duration) {
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
     use crate::auth::AuthMode;
+
+    async fn accept_req(listener: &TcpListener) -> (TcpStream, String) {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        (sock, String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
 
     #[test]
     fn parses_sse_variants() {
@@ -314,7 +312,7 @@ mod tests {
 
     #[test]
     fn sse_line_decoder_reassembles_split_multibyte_utf8() {
-        let frame = "data: {\"type\":\"delta\",\"text\":\"日本語 🎉 café\",\"stream\":\"main\"}\r\n\n";
+        let frame = "data: {\"type\":\"delta\",\"text\":\"\u{65e5}\u{672c}\u{8a9e} \u{1f389} caf\u{e9}\",\"stream\":\"main\"}\r\n\n";
         let bytes = frame.as_bytes();
         let mut decoder = SseLineDecoder::default();
         let mut lines = Vec::new();
@@ -325,7 +323,9 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let payload = lines[0].strip_prefix("data:").unwrap().trim();
         let ev = parse_sse_payload(payload).expect("utf8 json decodes cleanly");
-        assert!(matches!(ev, StreamEvent::Delta { text, .. } if text == "日本語 🎉 café"));
+        assert!(
+            matches!(ev, StreamEvent::Delta { text, .. } if text == "\u{65e5}\u{672c}\u{8a9e} \u{1f389} caf\u{e9}")
+        );
     }
 
     #[test]
@@ -355,19 +355,14 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             // Request 1: return 421 Misdirected Request.
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n1 = s1.read(&mut buf).await.unwrap_or(0);
-            let req1 = String::from_utf8_lossy(&buf[..n1]).into_owned();
+            let (mut s1, req1) = accept_req(&listener).await;
             let _ = s1
                 .write_all(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
             drop(s1);
 
             // Request 2 (after manual wake): succeed with one SSE event.
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let n2 = s2.read(&mut buf).await.unwrap_or(0);
-            let req2 = String::from_utf8_lossy(&buf[..n2]).into_owned();
+            let (mut s2, req2) = accept_req(&listener).await;
             let body = "id: 77\ndata: {\"id\":77,\"type\":\"assistant\",\"text\":\"ok\",\"t\":10}\n\n";
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
             let _ = s2.write_all(resp.as_bytes()).await;
@@ -413,5 +408,9 @@ mod tests {
         assert!(matches!(ev, StreamEvent::Reset));
         // Ping still returns None.
         assert!(parse_sse_payload(r#"{"type":"ping"}"#).is_none());
+    }
+    #[test]
+    fn silent_timeout_exceeds_server_ping_interval() {
+        assert!(SILENT_TIMEOUT >= Duration::from_secs(75));
     }
 }

@@ -25,24 +25,6 @@ pub enum Block {
     Rule,
 }
 
-/// Extracts all inline math expressions from a line using the exact Pandoc rules of web/md.js.
-/// Tested against the shared maths vectors.
-pub fn extract_inline_maths(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_maths(&parse_inlines(line), &mut out);
-    out
-}
-
-fn collect_maths(inlines: &[Inline], out: &mut Vec<String>) {
-    for item in inlines {
-        match item {
-            Inline::Math(tex) => out.push(tex.clone()),
-            Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => collect_maths(v, out),
-            _ => {}
-        }
-    }
-}
-
 /// Parses a Markdown document into structured blocks. When `live` is true, unclosed math fences stay open.
 pub fn parse_markdown(src: &str, live: bool) -> Vec<Block> {
     if src.contains('\r') {
@@ -377,6 +359,20 @@ fn parse_display_math(lines: &[&str], i: usize, live: bool) -> Option<(String, u
 }
 
 /// Parses inline markdown elements: code, file/web links, inline math, bold, italic, strikethrough.
+fn flush(buf: &mut String, out: &mut Vec<Inline>) {
+    if !buf.is_empty() {
+        out.push(Inline::Text(std::mem::take(buf)));
+    }
+}
+
+fn code_span(rest: &str) -> Option<(&str, usize)> {
+    let end = rest[1..].find('`')?;
+    if end == 0 || rest[1..1 + end].contains('\n') {
+        return None;
+    }
+    Some((&rest[1..1 + end], end + 2))
+}
+
 pub fn parse_inlines(src: &str) -> Vec<Inline> {
     let mut out = Vec::new();
     let mut buf = String::new();
@@ -384,24 +380,16 @@ pub fn parse_inlines(src: &str) -> Vec<Inline> {
     let len = src.len();
     let mut i = 0;
 
-    let flush = |buf: &mut String, out: &mut Vec<Inline>| {
-        if !buf.is_empty() {
-            out.push(Inline::Text(std::mem::take(buf)));
-        }
-    };
-
     while i < len {
         let rest = &src[i..];
 
         // Inline code: `...` (no newlines).
         if bytes[i] == b'`'
-            && let Some(end) = rest[1..].find('`')
-            && !rest[1..1 + end].contains('\n')
-            && end > 0
+            && let Some((code, consumed)) = code_span(rest)
         {
             flush(&mut buf, &mut out);
-            out.push(Inline::Code(rest[1..1 + end].to_string()));
-            i += end + 2;
+            out.push(Inline::Code(code.to_string()));
+            i += consumed;
             continue;
         }
 
@@ -580,22 +568,14 @@ fn parse_link_label_inlines(src: &str) -> Vec<Inline> {
     let len = src.len();
     let mut i = 0;
 
-    let flush = |buf: &mut String, out: &mut Vec<Inline>| {
-        if !buf.is_empty() {
-            out.push(Inline::Text(std::mem::take(buf)));
-        }
-    };
-
     while i < len {
         let rest = &src[i..];
         if bytes[i] == b'`'
-            && let Some(end) = rest[1..].find('`')
-            && !rest[1..1 + end].contains('\n')
-            && end > 0
+            && let Some((code, consumed)) = code_span(rest)
         {
             flush(&mut buf, &mut out);
-            out.push(Inline::Code(rest[1..1 + end].to_string()));
-            i += end + 2;
+            out.push(Inline::Code(code.to_string()));
+            i += consumed;
             continue;
         }
         if rest.starts_with("**")
@@ -806,7 +786,9 @@ pub fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    fn text(s: &str) -> Inline {
+        Inline::Text(s.into())
+    }
     #[test]
     fn parses_blocks() {
         let md =
@@ -817,7 +799,6 @@ mod tests {
         assert!(matches!(blocks[2], Block::Table { .. }));
         assert!(matches!(blocks[3], Block::CodeBlock { ref lang, .. } if lang == "rust"));
     }
-
     #[test]
     fn split_table_cells_preserves_backslashes() {
         assert_eq!(
@@ -826,7 +807,6 @@ mod tests {
         );
         assert_eq!(split_table_cells(r"| left | end\|"), vec!["left", "end|"]);
         assert_eq!(split_table_cells(r"| trail \ | x |"), vec![r"trail \", "x"]);
-
         // Ensure LaTeX inside a full Markdown table keeps its backslashes intact.
         let md = "| Expr | Path |\n| --- | --- |\n| $\\frac{a}{b}$ | C:\\dir\\a\\|b |";
         let blocks = parse_markdown(md, false);
@@ -836,60 +816,45 @@ mod tests {
         assert_eq!(rows[0][0], vec![Inline::Math(r"\frac{a}{b}".to_string())]);
         assert_eq!(rows[0][1], vec![Inline::Text(r"C:\dir\a|b".to_string())]);
     }
-
     #[test]
     fn parses_nested_bold_italic_and_links() {
         assert_eq!(
             parse_inlines("***bold italic***"),
-            vec![Inline::Strong(vec![Inline::Em(vec![Inline::Text("bold italic".into())])])]
+            vec![Inline::Strong(vec![Inline::Em(vec![text("bold italic")])])]
         );
         assert_eq!(
             parse_inlines("**bold *and italic***"),
-            vec![Inline::Strong(vec![
-                Inline::Text("bold ".into()),
-                Inline::Em(vec![Inline::Text("and italic".into())]),
-            ])]
+            vec![Inline::Strong(vec![text("bold "), Inline::Em(vec![text("and italic")])])]
         );
         assert_eq!(
             parse_inlines("~~**struck bold**~~"),
-            vec![Inline::Strike(vec![Inline::Strong(vec![Inline::Text("struck bold".into())])])]
+            vec![Inline::Strike(vec![Inline::Strong(vec![text("struck bold")])])]
         );
         assert_eq!(
             parse_inlines("**see [docs](https://example.com) and `cmd`**"),
             vec![Inline::Strong(vec![
-                Inline::Text("see ".into()),
-                Inline::Link { label: vec![Inline::Text("docs".into())], url: "https://example.com".into() },
-                Inline::Text(" and ".into()),
+                text("see "),
+                Inline::Link { label: vec![text("docs")], url: "https://example.com".into() },
+                text(" and "),
                 Inline::Code("cmd".into()),
             ])]
         );
     }
-
     #[test]
     fn parses_inline_code_in_link_labels_and_single_star_in_bold() {
         assert_eq!(
             parse_inlines("[see `foo` and `bar`](https://example.com)"),
             vec![Inline::Link {
-                label: vec![
-                    Inline::Text("see ".into()),
-                    Inline::Code("foo".into()),
-                    Inline::Text(" and ".into()),
-                    Inline::Code("bar".into()),
-                ],
+                label: vec![text("see "), Inline::Code("foo".into()), text(" and "), Inline::Code("bar".into())],
                 url: "https://example.com".into(),
             }]
         );
-        assert_eq!(parse_inlines("**2 * 3 = 6**"), vec![Inline::Strong(vec![Inline::Text("2 * 3 = 6".into())])]);
+        assert_eq!(parse_inlines("**2 * 3 = 6**"), vec![Inline::Strong(vec![text("2 * 3 = 6")])]);
         assert_eq!(
             parse_inlines("**bold *italic* end**"),
-            vec![Inline::Strong(vec![
-                Inline::Text("bold ".into()),
-                Inline::Em(vec![Inline::Text("italic".into())]),
-                Inline::Text(" end".into()),
-            ])]
+            vec![Inline::Strong(vec![text("bold "), Inline::Em(vec![text("italic")]), text(" end")])]
         );
     }
-
     #[test]
     fn normalizes_standalone_cr_line_endings() {
         let blocks = parse_markdown("# Title\r\rParagraph one\rLine two\r\n\r\n- item 1\r- item 2", false);
@@ -898,13 +863,12 @@ mod tests {
         assert!(matches!(blocks[1], Block::Paragraph(_)));
         assert!(matches!(blocks[2], Block::List { ref items, .. } if items.len() == 2));
     }
-
     #[test]
     fn percent_decode_handles_multibyte_utf8_without_panic() {
         // '%' followed by a 3-byte UTF-8 char then ASCII must not slice on a non-char boundary.
-        assert_eq!(percent_decode("%€x"), "%€x");
+        assert_eq!(percent_decode("%\u{20ac}x"), "%\u{20ac}x");
         // '%' followed by a 4-byte UTF-8 char.
-        assert_eq!(percent_decode("%😀"), "%😀");
+        assert_eq!(percent_decode("%\u{1f600}"), "%\u{1f600}");
         // Valid percent-encoding still decodes.
         assert_eq!(percent_decode("%41%42"), "AB");
         assert_eq!(percent_decode("a%20b"), "a b");
@@ -915,13 +879,12 @@ mod tests {
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("%g1"), "%g1");
     }
-
     #[test]
     fn is_local_image_handles_multibyte_utf8_without_panic() {
         // A 3-byte UTF-8 char at the extension split must not panic on a non-char boundary.
-        assert!(!is_local_image("a€bc"));
-        assert!(!is_local_image("€"));
-        assert!(!is_local_image("a€.pngx"));
+        assert!(!is_local_image("a\u{20ac}bc"));
+        assert!(!is_local_image("\u{20ac}"));
+        assert!(!is_local_image("a\u{20ac}.pngx"));
         // Normal cases still work.
         assert!(is_local_image("foo.png"));
         assert!(is_local_image("foo.PNG"));

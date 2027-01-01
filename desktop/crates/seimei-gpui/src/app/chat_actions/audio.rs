@@ -46,6 +46,12 @@ impl Drop for StopOnDrop {
     }
 }
 
+fn with_snap<T>(snap: &Mutex<T>, f: impl FnOnce(&mut T)) {
+    if let Ok(mut s) = snap.lock() {
+        f(&mut s);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared audio helpers & WebSocket auth
 // ---------------------------------------------------------------------------
@@ -55,14 +61,7 @@ async fn connect_ws(
     client: &SeimeiClient,
     rel_path: &str,
 ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String> {
-    let http_url = client.url(rel_path);
-    let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = http_url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        http_url
-    };
+    let ws_url = seimei_client::device::ws_url(client.base(), rel_path.trim_start_matches('/'));
     let mut req = ws_url.into_client_request().map_err(|e| format!("Invalid WebSocket URL: {e}"))?;
     if let Some((k, v)) = client.auth().auth_header().await.map_err(|e| e.to_string())? {
         let hv = HeaderValue::from_str(&v).map_err(|e| format!("Invalid auth header: {e}"))?;
@@ -198,6 +197,68 @@ where
         .map_err(|e| format!("Couldn't open speaker stream: {e}"))
 }
 
+struct OutputSetup {
+    device: cpal::Device,
+    cfg: StreamConfig,
+    rate: u32,
+    channels: usize,
+    fmt: SampleFormat,
+}
+
+fn open_output(missing: &str, config_err: &str) -> Result<OutputSetup, String> {
+    let device = cpal::default_host().default_output_device().ok_or_else(|| missing.to_string())?;
+    let supported = device.default_output_config().map_err(|e| format!("{config_err}: {e}"))?;
+    Ok(OutputSetup {
+        rate: supported.sample_rate(),
+        channels: usize::from(supported.channels()).max(1),
+        fmt: supported.sample_format(),
+        cfg: supported.into(),
+        device,
+    })
+}
+
+fn spawn_output(
+    setup: OutputSetup,
+    thread_name: &'static str,
+    fill: impl FnMut(&mut [f32]) + Send + 'static,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let OutputSetup { device, cfg, channels, fmt, .. } = setup;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            let err_cb = |e: cpal::Error| eprintln!("seimei-gpui audio output error: {e}");
+            let stream_res = match fmt {
+                SampleFormat::F32 => build_out::<f32>(&device, cfg, channels, fill, err_cb),
+                SampleFormat::I16 => build_out::<i16>(&device, cfg, channels, fill, err_cb),
+                SampleFormat::U16 => build_out::<u16>(&device, cfg, channels, fill, err_cb),
+                SampleFormat::I32 => build_out::<i32>(&device, cfg, channels, fill, err_cb),
+                SampleFormat::F64 => build_out::<f64>(&device, cfg, channels, fill, err_cb),
+                other => Err(format!("Unsupported output format: {other:?}")),
+            };
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            if let Err(e) = stream.play() {
+                let _ = ready_tx.send(Err(format!("Couldn't start audio output: {e}")));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            drop(stream);
+        })
+        .map_err(|e| format!("Couldn't spawn audio output thread: {e}"))?;
+    ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Timed out starting audio output".to_string())??;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Inline Audio Player (.achip)
 // ---------------------------------------------------------------------------
@@ -235,11 +296,8 @@ fn decode_audio_bytes(bytes: Vec<u8>, ext: Option<&str>) -> Result<DecodedTrack,
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("Cannot decode this audio format: {e}"))?;
     let track = format.default_track(TrackType::Audio).ok_or_else(|| "No audio track found".to_string())?;
-    let audio_params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| "Missing audio codec parameters".to_string())?;
+    let missing = || "Missing audio codec parameters".to_string();
+    let audio_params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(missing)?;
     let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
     let mut channels = audio_params.channels.as_ref().map(|c| c.count()).unwrap_or(2).max(1);
     let track_id = track.id;
@@ -250,13 +308,7 @@ fn decode_audio_bytes(bytes: Vec<u8>, ext: Option<&str>) -> Result<DecodedTrack,
 
     let mut out = Vec::new();
     let mut scratch = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(SymError::ResetRequired) => break,
-            Err(_) => break,
-        };
+    while let Ok(Some(packet)) = format.next_packet() {
         if packet.track_id != track_id {
             continue;
         }
@@ -359,15 +411,8 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
     let track = Arc::new(decode_audio_bytes(bytes, ext)?);
     let duration = track.duration_secs();
 
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "No audio output device found; click download instead.".to_string())?;
-    let supported = device.default_output_config().map_err(|e| format!("Audio output unavailable: {e}"))?;
-    let out_rate = supported.sample_rate();
-    let out_ch = usize::from(supported.channels()).max(1);
-    let fmt = supported.sample_format();
-    let cfg: StreamConfig = supported.into();
+    let setup = open_output("No audio output device found; click download instead.", "Audio output unavailable")?;
+    let out_rate = setup.rate;
 
     let frame_pos = Arc::new(AtomicUsize::new(0));
     let playing = Arc::new(AtomicBool::new(true));
@@ -376,79 +421,42 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
     let t_cb = track.clone();
     let pos_cb = frame_pos.clone();
     let play_cb = playing.clone();
-    let stop_thread = stop.clone();
-
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-    std::thread::Builder::new()
-        .name("seimei-audio-play".into())
-        .spawn(move || {
-            let ratio = (t_cb.sample_rate as f64) / (out_rate.max(1) as f64);
-            let mut frac_pos = 0.0f64;
-            let mut last_atomic = 0usize;
-
-            let fill = move |buf: &mut [f32]| {
-                if !play_cb.load(Ordering::Relaxed) {
-                    buf.fill(0.0);
-                    return;
-                }
-                let atomic_now = pos_cb.load(Ordering::Relaxed);
-                if atomic_now != last_atomic {
-                    frac_pos = atomic_now as f64;
-                }
-                let total_frames = t_cb.total_frames();
-                let ch = t_cb.channels.max(1);
-                for slot in buf.iter_mut() {
-                    let idx = frac_pos as usize;
-                    if idx >= total_frames {
-                        *slot = 0.0;
-                        play_cb.store(false, Ordering::Relaxed);
-                        pos_cb.store(total_frames, Ordering::Relaxed);
-                        last_atomic = total_frames;
-                        continue;
-                    }
-                    let base = idx * ch;
-                    let mut sum = 0.0f32;
-                    for c in 0..ch {
-                        sum += t_cb.samples.get(base + c).copied().unwrap_or(0.0);
-                    }
-                    *slot = sum / (ch as f32);
-                    frac_pos += ratio;
-                }
-                let next_idx = (frac_pos as usize).min(total_frames);
-                pos_cb.store(next_idx, Ordering::Relaxed);
-                last_atomic = next_idx;
-            };
-
-            let err_cb = |e: cpal::Error| eprintln!("seimei-gpui audio output error: {e}");
-            let stream_res = match fmt {
-                SampleFormat::F32 => build_out::<f32>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::I16 => build_out::<i16>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::U16 => build_out::<u16>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::I32 => build_out::<i32>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::F64 => build_out::<f64>(&device, cfg, out_ch, fill, err_cb),
-                other => Err(format!("Unsupported output sample format: {other:?}")),
-            };
-            let stream = match stream_res {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-            if let Err(e) = stream.play() {
-                let _ = ready_tx.send(Err(format!("Couldn't start playback: {e}")));
-                return;
+    let ratio = (t_cb.sample_rate as f64) / (out_rate.max(1) as f64);
+    let mut frac_pos = 0.0f64;
+    let mut last_atomic = 0usize;
+    let fill = move |buf: &mut [f32]| {
+        if !play_cb.load(Ordering::Relaxed) {
+            buf.fill(0.0);
+            return;
+        }
+        let atomic_now = pos_cb.load(Ordering::Relaxed);
+        if atomic_now != last_atomic {
+            frac_pos = atomic_now as f64;
+        }
+        let total_frames = t_cb.total_frames();
+        let ch = t_cb.channels.max(1);
+        for slot in buf.iter_mut() {
+            let idx = frac_pos as usize;
+            if idx >= total_frames {
+                *slot = 0.0;
+                play_cb.store(false, Ordering::Relaxed);
+                pos_cb.store(total_frames, Ordering::Relaxed);
+                last_atomic = total_frames;
+                continue;
             }
-            let _ = ready_tx.send(Ok(()));
-            while !stop_thread.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(30));
+            let base = idx * ch;
+            let mut sum = 0.0f32;
+            for c in 0..ch {
+                sum += t_cb.samples.get(base + c).copied().unwrap_or(0.0);
             }
-            drop(stream);
-        })
-        .map_err(|e| format!("Couldn't spawn audio player thread: {e}"))?;
-
-    ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Timed out starting audio playback".to_string())??;
+            *slot = sum / (ch as f32);
+            frac_pos += ratio;
+        }
+        let next_idx = (frac_pos as usize).min(total_frames);
+        pos_cb.store(next_idx, Ordering::Relaxed);
+        last_atomic = next_idx;
+    };
+    spawn_output(setup, "seimei-audio-play", fill, stop.clone())?;
 
     if let Ok(mut guard) = ACTIVE_PLAYER.get_or_init(Default::default).lock() {
         *guard = Some(PlayerInner { event_id, track, frame_pos, playing, stop });
@@ -566,8 +574,7 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
     let play_buf = Arc::new(Mutex::new(VecDeque::<f32>::new()));
     let play_db_bits = Arc::new(AtomicU64::new((-120.0f64).to_bits()));
     let out_stop = Arc::new(AtomicBool::new(false));
-    let out_res = spawn_voice_output(play_buf.clone(), out_stop.clone());
-    if let Err(e) = out_res {
+    if let Err(e) = spawn_voice_output(play_buf.clone(), out_stop.clone()) {
         in_stop.store(true, Ordering::SeqCst);
         return Err(e);
     }
@@ -588,10 +595,10 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
         let ws = match connect_ws(&client, &path).await {
             Ok(w) => w,
             Err(e) => {
-                if let Ok(mut s) = snap_task.lock() {
+                with_snap(&snap_task, |s| {
                     s.active = false;
                     s.error = Some(e);
-                }
+                });
                 return;
             }
         };
@@ -664,18 +671,14 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
                                 match m["type"].as_str().unwrap_or("") {
                                     "state" => {
                                         let st = m["state"].as_str().unwrap_or("").to_string();
-                                        if let Ok(mut s) = snap_task.lock() {
-                                            s.status = st.clone();
-                                        }
+                                        with_snap(&snap_task, |s| s.status = st.clone());
                                         if st == "ended" {
                                             break;
                                         }
                                     }
                                     "mute" => {
                                         muted = m["muted"].as_bool().unwrap_or(false);
-                                        if let Ok(mut s) = snap_task.lock() {
-                                            s.muted = muted;
-                                        }
+                                        with_snap(&snap_task, |s| s.muted = muted);
                                     }
                                     "flush" => {
                                         flushes += 1;
@@ -685,9 +688,7 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
                                     }
                                     "error" => {
                                         let err = m["text"].as_str().unwrap_or("Voice call error").to_string();
-                                        if let Ok(mut s) = snap_task.lock() {
-                                            s.error = Some(err);
-                                        }
+                                        with_snap(&snap_task, |s| s.error = Some(err));
                                     }
                                     _ => {}
                                 }
@@ -720,13 +721,13 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
                     }
                     let talking = !muted && barge.talking();
                     let bar_val = if muted { 0.0 } else if is_playing && !talking { heard_lvl } else { mic_lvl };
-                    if let Ok(mut s) = snap_task.lock() {
+                    with_snap(&snap_task, |s| {
                         s.levels.rotate_left(1);
                         s.levels[CALL_BARS - 1] = bar_val;
                         s.elapsed_secs = t0.elapsed().as_secs();
                         s.talking = talking;
                         s.playing = is_playing;
-                    }
+                    });
                     if stats_at.elapsed() >= Duration::from_secs(10) {
                         stats_at = Instant::now();
                         let _ = ws_tx.send(Message::Text(json!({
@@ -744,76 +745,34 @@ pub fn start_voice_session(rt: &crate::runtime::AppRuntime, client: SeimeiClient
             }
         }
 
-        if let Ok(mut s) = snap_task.lock() {
-            s.active = false;
-        }
+        with_snap(&snap_task, |s| s.active = false);
     });
 
     Ok(())
 }
 
 fn spawn_voice_output(play_buf: Arc<Mutex<VecDeque<f32>>>, stop: Arc<AtomicBool>) -> Result<(), String> {
-    let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| "No speaker found on this device".to_string())?;
-    let supported = device.default_output_config().map_err(|e| format!("Speaker config unavailable: {e}"))?;
-    let out_rate = supported.sample_rate();
-    let out_ch = usize::from(supported.channels()).max(1);
-    let fmt = supported.sample_format();
-    let cfg: StreamConfig = supported.into();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-    std::thread::Builder::new()
-        .name("seimei-voice-out".into())
-        .spawn(move || {
-            let ratio = (RATE as f64) / (out_rate.max(1) as f64);
-            let mut acc = 0.0f64;
-            let mut cur_sample = 0.0f32;
-
-            let fill = move |out: &mut [f32]| {
-                let Ok(mut q) = play_buf.lock() else {
-                    out.fill(0.0);
-                    return;
-                };
-                for slot in out.iter_mut() {
-                    acc += ratio;
-                    let steps = acc.floor() as usize;
-                    acc -= steps as f64;
-                    for _ in 0..steps {
-                        cur_sample = q.pop_front().unwrap_or(0.0);
-                    }
-                    *slot = cur_sample;
-                }
-            };
-            let err_cb = |e: cpal::Error| eprintln!("seimei-gpui voice output error: {e}");
-            let stream_res = match fmt {
-                SampleFormat::F32 => build_out::<f32>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::I16 => build_out::<i16>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::U16 => build_out::<u16>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::I32 => build_out::<i32>(&device, cfg, out_ch, fill, err_cb),
-                SampleFormat::F64 => build_out::<f64>(&device, cfg, out_ch, fill, err_cb),
-                other => Err(format!("Unsupported speaker format: {other:?}")),
-            };
-            let stream = match stream_res {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-            if let Err(e) = stream.play() {
-                let _ = ready_tx.send(Err(format!("Couldn't start speaker: {e}")));
-                return;
+    let setup = open_output("No speaker found on this device", "Speaker config unavailable")?;
+    let out_rate = setup.rate;
+    let ratio = (RATE as f64) / (out_rate.max(1) as f64);
+    let mut acc = 0.0f64;
+    let mut cur_sample = 0.0f32;
+    let fill = move |out: &mut [f32]| {
+        let Ok(mut q) = play_buf.lock() else {
+            out.fill(0.0);
+            return;
+        };
+        for slot in out.iter_mut() {
+            acc += ratio;
+            let steps = acc.floor() as usize;
+            acc -= steps as f64;
+            for _ in 0..steps {
+                cur_sample = q.pop_front().unwrap_or(0.0);
             }
-            let _ = ready_tx.send(Ok(()));
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            drop(stream);
-        })
-        .map_err(|e| format!("Couldn't spawn voice output thread: {e}"))?;
-
-    ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Timed out opening speaker".to_string())??;
-    Ok(())
+            *slot = cur_sample;
+        }
+    };
+    spawn_output(setup, "seimei-voice-out", fill, stop)
 }
 
 // ---------------------------------------------------------------------------
@@ -958,28 +917,23 @@ pub fn start_asr_session(
         let mut meter_tick = tokio::time::interval(Duration::from_millis(80));
         let mut cur_lvl = 0.0f32;
 
+        let mut start_msg = json!({
+            "client": "desktop",
+            "chat": chat_id,
+            "screen": screen,
+            "draft": draft.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
+        });
+        let hint = start_msg.clone();
         // Optional live WS connection.
-        let mut ws_opt = if use_ws {
-            match connect_ws(&client, "api/asr/ws").await {
-                Ok(mut w) => {
-                    let start_msg = json!({
-                        "type": "start",
-                        "client": "desktop",
-                        "chat": chat_id,
-                        "screen": screen,
-                        "draft": draft.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
-                    });
-                    if w.send(Message::Text(start_msg.to_string().into())).await.is_ok() {
-                        Some(w)
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
+        let mut ws_opt = None;
+        if use_ws
+            && let Ok(mut w) = connect_ws(&client, "api/asr/ws").await
+        {
+            start_msg["type"] = json!("start");
+            if w.send(Message::Text(start_msg.to_string().into())).await.is_ok() {
+                ws_opt = Some(w);
             }
-        } else {
-            None
-        };
+        }
         let mut ws_ready = false;
         let mut ws_buf: Vec<Vec<u8>> = Vec::new();
 
@@ -990,12 +944,18 @@ pub fn start_asr_session(
         let mut next_phrase_seq = 0u64;
         let mut pending_phrases = 0usize;
 
-        let hint = json!({
-            "client": "desktop",
-            "chat": chat_id,
-            "screen": screen,
-            "draft": draft.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
-        });
+        let drain_fallback = |raw: &mut Vec<Vec<f32>>, pending: &mut usize| -> Phrases {
+            let mut cut = Phrases::new(CUT_CONFIG);
+            for f in raw.drain(..) {
+                for pev in cut.push(f, |_| true) {
+                    if let PhraseEvent::Send { seq, samples } = pev {
+                        *pending += 1;
+                        spawn_phrase_post(client.clone(), hint.clone(), seq, samples, phrase_tx.clone());
+                    }
+                }
+            }
+            cut
+        };
 
         let mut keep_on_end = true;
         let mut stopped = false;
@@ -1071,18 +1031,10 @@ pub fn start_asr_session(
                                     }
                                     "partial" => {
                                         let p = m["text"].as_str().unwrap_or("").trim().to_string();
-                                        if let Ok(mut s) = snap_task.lock() {
-                                            s.partial = p;
-                                        }
+                                        with_snap(&snap_task, |s| s.partial = p);
                                     }
                                     "final" => {
-                                        let t = m["text"].as_str().unwrap_or("").trim().to_string();
-                                        if let Ok(mut s) = snap_task.lock() {
-                                            s.partial.clear();
-                                            if !t.is_empty() {
-                                                s.finalized_chunks.push_back(t);
-                                            }
-                                        }
+                                        push_final(&snap_task, m["text"].as_str().unwrap_or(""));
                                     }
                                     "done" => {
                                         break;
@@ -1092,21 +1044,10 @@ pub fn start_asr_session(
                                             // Fallback to VAD phrase-cutting POST /api/asr.
                                             ws_opt = None;
                                             ws_buf.clear();
-                                            let mut cut = Phrases::new(CUT_CONFIG);
-                                            for f in raw_pre_frames.drain(..) {
-                                                for pev in cut.push(f, |_| true) {
-                                                    if let PhraseEvent::Send { seq, samples } = pev {
-                                                        pending_phrases += 1;
-                                                        spawn_phrase_post(client.clone(), hint.clone(), seq, samples, phrase_tx.clone());
-                                                    }
-                                                }
-                                            }
-                                            phrases = Some(cut);
+                                            phrases = Some(drain_fallback(&mut raw_pre_frames, &mut pending_phrases));
                                         } else {
                                             let msg = m["text"].as_str().unwrap_or("Couldn't transcribe").to_string();
-                                            if let Ok(mut s) = snap_task.lock() {
-                                                s.error = Some(msg);
-                                            }
+                                            with_snap(&snap_task, |s| s.error = Some(msg));
                                             break;
                                         }
                                     }
@@ -1118,16 +1059,7 @@ pub fn start_asr_session(
                             if !ws_ready && !stopped {
                                 ws_opt = None;
                                 ws_buf.clear();
-                                let mut cut = Phrases::new(CUT_CONFIG);
-                                for f in raw_pre_frames.drain(..) {
-                                    for pev in cut.push(f, |_| true) {
-                                        if let PhraseEvent::Send { seq, samples } = pev {
-                                            pending_phrases += 1;
-                                            spawn_phrase_post(client.clone(), hint.clone(), seq, samples, phrase_tx.clone());
-                                        }
-                                    }
-                                }
-                                phrases = Some(cut);
+                                phrases = Some(drain_fallback(&mut raw_pre_frames, &mut pending_phrases));
                             } else {
                                 break;
                             }
@@ -1143,17 +1075,13 @@ pub fn start_asr_session(
                         }
                         Err(e) => {
                             phrase_results.entry(seq).or_insert(None);
-                            if let Ok(mut s) = snap_task.lock() {
-                                s.error = Some(e);
-                            }
+                            with_snap(&snap_task, |s| s.error = Some(e));
                         }
                     }
                     while let Some(entry) = phrase_results.remove(&next_phrase_seq) {
                         next_phrase_seq += 1;
-                        if let Some(txt) = entry
-                            && let Ok(mut s) = snap_task.lock()
-                        {
-                            s.finalized_chunks.push_back(txt);
+                        if let Some(txt) = entry {
+                            with_snap(&snap_task, |s| s.finalized_chunks.push_back(txt));
                         }
                     }
                     if stopped && pending_phrases == 0 {
@@ -1174,9 +1102,7 @@ pub fn start_asr_session(
                     if is_voice_note {
                         if voice_note_samples.len() >= (RATE as usize / 5) {
                             let wav = encode_wav_16k(&voice_note_samples);
-                            if let Ok(mut s) = snap_task.lock() {
-                                s.voice_note_wav = Some(wav);
-                            }
+                            with_snap(&snap_task, |s| s.voice_note_wav = Some(wav));
                         }
                         break;
                     }
@@ -1196,13 +1122,7 @@ pub fn start_asr_session(
                                             if let Ok(m) = serde_json::from_str::<Value>(&txt) {
                                                 match m["type"].as_str().unwrap_or("") {
                                                     "final" => {
-                                                        let t = m["text"].as_str().unwrap_or("").trim().to_string();
-                                                        if let Ok(mut s) = snap_task.lock() {
-                                                            s.partial.clear();
-                                                            if !t.is_empty() {
-                                                                s.finalized_chunks.push_back(t);
-                                                            }
-                                                        }
+                                                        push_final(&snap_task, m["text"].as_str().unwrap_or(""));
                                                     }
                                                     "done" => break,
                                                     _ => {}
@@ -1227,18 +1147,18 @@ pub fn start_asr_session(
                     }
                 }
                 _ = meter_tick.tick(), if !stopped => {
-                    if let Ok(mut s) = snap_task.lock() {
+                    with_snap(&snap_task, |s| {
                         s.levels.rotate_left(1);
                         s.levels[MIC_BARS - 1] = cur_lvl;
                         s.elapsed_secs = t0.elapsed().as_secs();
-                    }
+                    });
                     cur_lvl *= 0.7;
                 }
             }
         }
 
         in_stop.store(true, Ordering::SeqCst);
-        if let Ok(mut s) = snap_task.lock() {
+        with_snap(&snap_task, |s| {
             if keep_on_end && !s.partial.trim().is_empty() {
                 let p = std::mem::take(&mut s.partial);
                 s.finalized_chunks.push_back(p);
@@ -1247,13 +1167,27 @@ pub fn start_asr_session(
             }
             s.transcribing = false;
             s.done = true;
-        }
+        });
     });
 
     Ok(())
 }
 
+fn push_final(snap: &Mutex<AsrSnapshot>, text: &str) {
+    let trimmed = text.trim();
+    with_snap(snap, |s| {
+        s.partial.clear();
+        if !trimmed.is_empty() {
+            s.finalized_chunks.push_back(trimmed.to_string());
+        }
+    });
+}
+
 /// Posts a single VAD-cut WAV phrase to POST /api/asr with X-Seimei-Asr and a 6s hedge retry.
+fn spawn_asr_post(client: SeimeiClient, hint: Value, wav: Vec<u8>) -> tokio::task::JoinHandle<Result<String, String>> {
+    tokio::spawn(async move { client.asr_transcribe_with_hint(wav, Some(&hint)).await.map_err(|e| e.to_string()) })
+}
+
 fn spawn_phrase_post(
     client: SeimeiClient,
     hint: Value,
@@ -1263,17 +1197,11 @@ fn spawn_phrase_post(
 ) {
     tokio::spawn(async move {
         let wav = encode_wav_16k(&samples);
-        let c1 = client.clone();
-        let h1 = hint.clone();
-        let w1 = wav.clone();
-        let mut first =
-            tokio::spawn(async move { c1.asr_transcribe_with_hint(w1, Some(&h1)).await.map_err(|e| e.to_string()) });
+        let mut first = spawn_asr_post(client.clone(), hint.clone(), wav.clone());
         let res = tokio::select! {
             r = &mut first => r.unwrap_or_else(|e| Err(e.to_string())),
             _ = tokio::time::sleep(Duration::from_millis(SLOW_ASR_MS)) => {
-                let c2 = client.clone();
-                let h2 = hint.clone();
-                let mut second = tokio::spawn(async move { c2.asr_transcribe_with_hint(wav, Some(&h2)).await.map_err(|e| e.to_string()) });
+                let mut second = spawn_asr_post(client, hint, wav);
                 tokio::select! {
                     r1 = &mut first => r1.unwrap_or_else(|e| Err(e.to_string())),
                     r2 = &mut second => r2.unwrap_or_else(|e| Err(e.to_string())),

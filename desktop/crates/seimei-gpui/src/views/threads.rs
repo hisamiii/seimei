@@ -1,4 +1,4 @@
-//! Side Threads list view (Working / Idle / Archived) matching web/threads.js & web/agents.js.
+//! Side Threads list view (Active / Idle / Archived) matching web/threads.js & web/agents.js.
 
 use gpui::prelude::*;
 use gpui::{Context, Div, ElementId, FontWeight, HighlightStyle, MouseButton, SharedString, StyledText, div, px};
@@ -37,13 +37,9 @@ fn matches_thread_query(th: &ThreadInfo, q_lower: &str) -> bool {
     if q_lower.is_empty() {
         return true;
     }
+    let quote = th.extra.get("quote").and_then(serde_json::Value::as_str);
     th.name.to_ascii_lowercase().contains(q_lower)
-        || th.last.as_deref().is_some_and(|s| s.to_ascii_lowercase().contains(q_lower))
-        || th
-            .extra
-            .get("quote")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q_lower))
+        || [th.last.as_deref(), quote].into_iter().flatten().any(|s| s.to_ascii_lowercase().contains(q_lower))
 }
 
 /// Highlights case-insensitive occurrences of `query` in `text` using GPUI `StyledText`.
@@ -111,6 +107,19 @@ pub(crate) fn render_row_context_menu(
         viewport.width.into(),
         viewport.height.into(),
     );
+    let item = |id: &'static str| {
+        div()
+            .id(id)
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(M3Shape::SM))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+    };
 
     div()
         .id("row-ctx-scrim")
@@ -148,17 +157,7 @@ pub(crate) fn render_row_context_menu(
                 .gap(px(2.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    div()
-                        .id("row-ctx-arch")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
+                    item("row-ctx-arch")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.archive_target(kind_arch.clone(), title_arch.clone(), !archived, true, cx);
                         }))
@@ -180,17 +179,7 @@ pub(crate) fn render_row_context_menu(
                         ),
                 )
                 .child(
-                    div()
-                        .id("row-ctx-open")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
+                    item("row-ctx-open")
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.state.agent_row_menu = None;
                             match &kind_open {
@@ -204,6 +193,12 @@ pub(crate) fn render_row_context_menu(
                         .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child("Open")),
                 ),
         )
+}
+
+fn clear_archive_query(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp>) {
+    app.state.threads_archive_query.clear();
+    app.threads_archive_input.update(cx, |i, cx| i.clear(cx));
+    cx.notify();
 }
 
 pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
@@ -226,6 +221,13 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
     };
     let archived_count =
         app.state.threads_archived_count.max(app.state.threads_all.iter().filter(|x| x.archived).count());
+    let label_text = |text: &str, query: &str| {
+        if query.is_empty() {
+            text.to_string().into_any_element()
+        } else {
+            highlight_query_text(text, query, t).into_any_element()
+        }
+    };
 
     let render_row = |th: &ThreadInfo, i: usize, n: usize, query: &str, cx: &mut Context<SeimeiApp>| {
         let tid = th.id.clone();
@@ -367,11 +369,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                                 .font_weight(if is_ask { FontWeight::BOLD } else { FontWeight::MEDIUM })
                                 .text_color(title_col)
                                 .truncate()
-                                .child(if query.is_empty() {
-                                    th.name.clone().into_any_element()
-                                } else {
-                                    highlight_query_text(&th.name, query, t).into_any_element()
-                                }),
+                                .child(label_text(&th.name, query)),
                         )
                         .child(
                             div()
@@ -384,13 +382,14 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                         .when(th.unread > 0, |el| el.child(count_badge(th.unread, false, t))),
                 )
                 .when(!sub.is_empty(), |el| {
-                    el.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(sub_col).truncate().child(
-                        if query.is_empty() {
-                            sub.into_any_element()
-                        } else {
-                            highlight_query_text(&sub, query, t).into_any_element()
-                        },
-                    ))
+                    el.child(
+                        div()
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .text_color(sub_col)
+                            .truncate()
+                            .child(label_text(&sub, query)),
+                    )
                 }),
         );
         if !reduced {
@@ -415,9 +414,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                     .mb(px(8.0))
                     .child(icon_btn("th-arch-back", Icon::Back, 22.0, t.text).on_click(cx.listener(|app, _, _, cx| {
                         app.state.threads_show_archived = false;
-                        app.state.threads_archive_query.clear();
-                        app.threads_archive_input.update(cx, |i, cx| i.clear(cx));
-                        cx.notify();
+                        clear_archive_query(app, cx);
                     })))
                     .child(M3Type::TITLE_LG.apply(div().flex_1().text_color(t.text)).child("Archived"))
                     .child(M3Type::LABEL_MD.apply(div().font(tabular_font()).text_color(t.text_3)).child(count_lbl)),
@@ -436,13 +433,11 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                     .child(icon(Icon::Search, 18.0, t.text_3))
                     .child(div().flex_1().min_w_0().child(app.threads_archive_input.clone()))
                     .when(!query_raw.is_empty(), |el| {
-                        el.child(icon_btn("th-arch-clear", Icon::Close, 16.0, t.text_3).size(px(32.0)).on_click(
-                            cx.listener(|app, _, _, cx| {
-                                app.state.threads_archive_query.clear();
-                                app.threads_archive_input.update(cx, |i, cx| i.clear(cx));
-                                cx.notify();
-                            }),
-                        ))
+                        el.child(
+                            icon_btn("th-arch-clear", Icon::Close, 16.0, t.text_3)
+                                .size(px(32.0))
+                                .on_click(cx.listener(|app, _, _, cx| clear_archive_query(app, cx))),
+                        )
                     }),
             );
         if list.is_empty() {
@@ -481,22 +476,51 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
             }
         }
 
-        for (label, col, group_items) in [("Working", t.primary, work), ("Idle", t.text_3, idle)] {
+        for (gid, label, col, group_items) in [("active", "Active", t.primary, work), ("idle", "Idle", t.text_3, idle)]
+        {
             if group_items.is_empty() {
                 continue;
             }
-            body = body.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(14.0)).mb(px(8.0)).px(px(16.0)).text_color(col))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(label),
-            );
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = group_items.len();
-            for (i, th) in group_items.iter().enumerate() {
-                grp = grp.child(render_row(th, i, n, "", cx));
+            let closed = app.state.closed_thread_groups.contains(gid);
+            let header = div()
+                .id(ElementId::Name(SharedString::from(format!("threads-group-{gid}"))))
+                .w_full()
+                .mt(px(14.0))
+                .mb(px(8.0))
+                .px(px(16.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if !app.state.closed_thread_groups.remove(gid) {
+                        app.state.closed_thread_groups.insert(gid.to_string());
+                    }
+                    let mut sorted: Vec<String> = app.state.closed_thread_groups.iter().cloned().collect();
+                    sorted.sort();
+                    app.prefs.closed_thread_groups = sorted;
+                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    cx.notify();
+                }))
+                .child(M3Type::TITLE_SM.apply(div().text_color(col)).font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(crate::shapes::animated_chevron(
+                    format!("threads-chev-{gid}"),
+                    !closed,
+                    18.0,
+                    t.text_3,
+                    app.freeze_motion,
+                ));
+            if !closed {
+                let mut grp = div().flex().flex_col().gap(px(2.0));
+                let n = group_items.len();
+                for (i, th) in group_items.iter().enumerate() {
+                    grp = grp.child(render_row(th, i, n, "", cx));
+                }
+                body = body.child(header).child(grp);
+            } else {
+                body = body.child(header);
             }
-            body = body.child(grp);
         }
 
         if archived_count > 0 {
@@ -564,40 +588,17 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
 mod tests {
     use super::*;
 
+    fn thread(id: &str, name: &str, updated: f64) -> ThreadInfo {
+        ThreadInfo { id: id.into(), name: name.into(), updated, ..Default::default() }
+    }
+
     #[test]
     fn select_threads_preserves_live_context_archived_history_and_newest_first_order() {
         let live = vec![
-            ThreadInfo {
-                id: "t1".into(),
-                name: "Older".into(),
-                context_pct: Some(42.0),
-                updated: 100.0,
-                ..Default::default()
-            },
-            ThreadInfo {
-                id: "t3".into(),
-                name: "Newer".into(),
-                context_pct: Some(15.0),
-                updated: 300.0,
-                ..Default::default()
-            },
+            ThreadInfo { context_pct: Some(42.0), ..thread("t1", "Older", 100.0) },
+            ThreadInfo { context_pct: Some(15.0), ..thread("t3", "Newer", 300.0) },
         ];
-        let all = vec![
-            ThreadInfo {
-                id: "t1".into(),
-                name: "Older".into(),
-                context_pct: None,
-                updated: 100.0,
-                ..Default::default()
-            },
-            ThreadInfo {
-                id: "t2".into(),
-                name: "Old Arch".into(),
-                archived: true,
-                updated: 200.0,
-                ..Default::default()
-            },
-        ];
+        let all = vec![thread("t1", "Older", 100.0), ThreadInfo { archived: true, ..thread("t2", "Old Arch", 200.0) }];
         let open = select_threads(&live, &all, false);
         assert_eq!(open.len(), 2);
         assert_eq!(open[0].id, "t3");
@@ -610,12 +611,7 @@ mod tests {
 
     #[test]
     fn matches_thread_query_checks_name_and_last() {
-        let th = ThreadInfo {
-            id: "t1".into(),
-            name: "Shader debug".into(),
-            last: Some("Fixed GLSL".into()),
-            ..Default::default()
-        };
+        let th = ThreadInfo { last: Some("Fixed GLSL".into()), ..thread("t1", "Shader debug", 0.0) };
         assert!(matches_thread_query(&th, "shader"));
         assert!(matches_thread_query(&th, "glsl"));
         assert!(!matches_thread_query(&th, "python"));

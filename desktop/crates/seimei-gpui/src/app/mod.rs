@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle, Subscription, Task, WeakEntity,
+    Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle, Subscription, Task, WeakEntity,
     Window, div, point, px,
 };
 use seimei_client::api::{ApiError, SeimeiClient};
@@ -38,6 +38,14 @@ use crate::runtime::{AppRuntime, MediaMap, await_task};
 use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, ConfirmAction, DetailKind, SnackMessage, Tab, UiState};
 use crate::theme::{SeimeiTheme, ThemeConfig, sans_font};
 use crate::views::{self, DeepLink, TopOverlay};
+
+macro_rules! clear_fields {
+    ($($field:expr),* $(,)?) => { $( $field.clear(); )* };
+}
+
+macro_rules! set_none_fields {
+    ($($field:expr),* $(,)?) => { $( $field = None; )* };
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LaunchConfig {
@@ -79,8 +87,38 @@ struct StartupPrefetch {
 
 static STARTUP_PREFETCH: std::sync::OnceLock<std::sync::Mutex<Option<StartupPrefetch>>> = std::sync::OnceLock::new();
 
+async fn fetch_history(
+    client: &SeimeiClient,
+    cached_last: u64,
+) -> Result<(seimei_client::models::HistoryResponse, bool), String> {
+    let map_err = |e: ApiError| match e {
+        ApiError::Unpaired => "UNPAIRED".to_string(),
+        ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
+        other => other.to_string(),
+    };
+    if cached_last > 0 {
+        let (probe, needs_reload) = client.history_drift_check(cached_last).await.map_err(map_err)?;
+        if needs_reload { Ok((client.history(None, 200).await.map_err(map_err)?, true)) } else { Ok((probe, false)) }
+    } else {
+        Ok((client.history(None, 200).await.map_err(map_err)?, true))
+    }
+}
+
+fn spawn_meta_prefetch(client: SeimeiClient, runtime: &AppRuntime) -> MetaPrefetchRx {
+    runtime.dispatch(async move {
+        let (me, tasks, watches, usage, asr, voice) = tokio::join!(
+            client.me(),
+            client.tasks(),
+            client.watches_or_panels(),
+            client.usage(),
+            client.asr_status(),
+            client.voice_status(),
+        );
+        Ok((me.ok(), tasks.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
+    })
+}
+
 /// Starts device login, `/api/history`, and secondary metadata on a background thread before GPUI init.
-/// Avoids blocking the main thread on Tokio pool creation or TLS cert loading before first paint.
 pub fn prewarm_paired_session(data_dir: &std::path::Path) {
     let dir = data_dir.to_path_buf();
     let _ = std::thread::Builder::new().name("seimei-prewarm".into()).spawn(move || {
@@ -93,37 +131,9 @@ pub fn prewarm_paired_session(data_dir: &std::path::Path) {
         let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
         let client = SeimeiClient::new(server.clone(), AuthMode::device(session.clone()));
         let client_req = client.clone();
-        let client_meta = client.clone();
-        let rx = runtime.dispatch(async move {
-            let map_err = |e: ApiError| match e {
-                ApiError::Unpaired => "UNPAIRED".to_string(),
-                ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
-                other => other.to_string(),
-            };
-            let (hist, replace_events) = if cached_last > 0 {
-                let (probe, needs_reload) = client_req.history_drift_check(cached_last).await.map_err(map_err)?;
-                if needs_reload {
-                    (client_req.history(None, 200).await.map_err(map_err)?, true)
-                } else {
-                    (probe, false)
-                }
-            } else {
-                (client_req.history(None, 200).await.map_err(map_err)?, true)
-            };
-            Ok((hist, replace_events))
-        });
+        let rx = runtime.dispatch(async move { fetch_history(&client_req, cached_last).await });
         // Session::token() serializes the single login handshake, then all secondary calls fly concurrently.
-        let meta_rx = runtime.dispatch(async move {
-            let (me, tasks, watches, usage, asr, voice) = tokio::join!(
-                client_meta.me(),
-                client_meta.tasks(),
-                client_meta.watches_or_panels(),
-                client_meta.usage(),
-                client_meta.asr_status(),
-                client_meta.voice_status(),
-            );
-            Ok((me.ok(), tasks.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
-        });
+        let meta_rx = spawn_meta_prefetch(client.clone(), &runtime);
         if let Ok(mut slot) = STARTUP_PREFETCH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
             *slot = Some(StartupPrefetch { server, brand, session, client, cached_events, rx, meta_rx });
         }
@@ -262,9 +272,7 @@ pub struct SeimeiApp {
     pub thread_seen_task: Option<Task<()>>,
     pub search_debounce_task: Option<Task<()>>,
     last_id_atomic: Arc<AtomicU64>,
-    /// Monotonically increasing generation counter incremented on every
-    /// login/logout/auth-loss. Async completions tag themselves with the
-    /// generation they started in; stale completions are discarded.
+    /// Bumped on every login/logout/auth-loss so stale async completions are discarded.
     pub auth_gen: u64,
     stream_abort: Option<tokio::task::JoinHandle<()>>,
     _stream_pump: Option<Task<()>>,
@@ -492,6 +500,7 @@ impl SeimeiApp {
             search_mode: "messages".into(),
             drawer_open: cfg.open_drawer,
             open_projects: prefs.open_projects.iter().cloned().collect(),
+            closed_thread_groups: prefs.closed_thread_groups.iter().cloned().collect(),
             usage_harness: prefs.usage_harness.clone().unwrap_or_default(),
             ..Default::default()
         };
@@ -882,28 +891,29 @@ impl SeimeiApp {
         });
     }
 
-    pub fn apply_brand(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_brand_fields(&mut self, name: &str, cx: &mut Context<Self>) -> String {
         let clean = device::normalize_brand(Some(name));
         self.state.brand = clean.clone();
-        self.window_title_dirty = false;
-        window.set_window_title(&clean);
         self.host.set_brand(&clean);
         self.composer_input.update(cx, |i, cx| i.set_placeholder(format!("Message {clean}"), cx));
+        clean
+    }
+
+    pub fn apply_brand(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let clean = self.set_brand_fields(name, cx);
+        self.window_title_dirty = false;
+        window.set_window_title(&clean);
     }
 
     pub(crate) fn apply_brand_state(&mut self, name: &str, cx: &mut Context<Self>) {
-        let clean = device::normalize_brand(Some(name));
-        self.state.brand = clean.clone();
+        self.set_brand_fields(name, cx);
         self.window_title_dirty = true;
-        self.host.set_brand(&clean);
-        self.composer_input.update(cx, |i, cx| i.set_placeholder(format!("Message {clean}"), cx));
         cx.notify();
     }
 
     /// Central auth-loss reset invoked on 401/Unpaired, SSE Unauthorized, host unpair, or logout.
     pub(crate) fn handle_auth_loss(&mut self, reason: Option<String>, unpair: bool, cx: &mut Context<Self>) {
-        // bump auth generation so any in-flight async completions from
-        // the previous session/server are discarded when they resolve.
+        // Bump auth generation so in-flight completions from the previous session are discarded.
         self.auth_gen = self.auth_gen.wrapping_add(1);
 
         if let Some(h) = self.stream_abort.take() {
@@ -928,6 +938,9 @@ impl SeimeiApp {
             self.login_server_input.update(cx, |i, cx| i.set_value(server, cx));
         }
 
+        if let Some(c) = &self.client {
+            c.clear_etag_cache();
+        }
         self.client = None;
         self.device_session = None;
         cache::clear_saved_session(&self.data_dir);
@@ -943,67 +956,60 @@ impl SeimeiApp {
         self.state.auth_error = reason;
         self.state.online = false;
         self.state.connecting = false;
-        self.state.away_since_ms = None;
-        self.state.stream_error = None;
+        set_none_fields!(self.state.away_since_ms, self.state.stream_error);
         self.state.unread = 0;
 
         self.state.events.clear();
         self.state.events_rev = self.state.events_rev.wrapping_add(1);
         self.state.last_id = 0;
-        self.state.live_main.clear();
-        self.state.live_streams.clear();
-        self.state.pending_messages.clear();
-        self.state.approval_outcomes.clear();
-        self.state.approval_inflight.clear();
-        self.state.approval_errors.clear();
-        self.state.secret_revealed.clear();
-        self.approval_notes.clear();
-        self.secret_inputs.clear();
-        self.state.expanded_cards.clear();
-        self.state.expanded_traces.clear();
-        self.state.expanded_activities.clear();
-        self.state.expanded_timestamps.clear();
-        self.state.timestamp_visible.clear();
+        clear_fields!(self.state.live_main, self.state.live_streams, self.state.pending_messages);
+        clear_fields!(self.state.approval_outcomes, self.state.approval_inflight, self.state.approval_errors);
+        clear_fields!(self.state.secret_revealed, self.approval_notes, self.secret_inputs);
+        clear_fields!(self.state.expanded_cards, self.state.expanded_traces, self.state.expanded_activities);
+        clear_fields!(self.state.expanded_timestamps, self.state.timestamp_visible);
         views::config_editor::clear_form_input_cache();
         self.state.config_form_draft = Value::Null;
         self.state.quote = None;
         self.state.attachments.clear();
-        self.state.audio_playing = None;
-        self.state.voice_call = None;
-        self.state.asr_recording = None;
+        set_none_fields!(self.state.audio_playing, self.state.voice_call, self.state.asr_recording);
 
-        self.state.workers.clear();
-        self.state.workers_all.clear();
-        self.state.sessions.clear();
-        self.state.threads.clear();
-        self.state.threads_all.clear();
+        clear_fields!(self.state.workers, self.state.workers_all, self.state.sessions);
+        clear_fields!(self.state.threads, self.state.threads_all, self.state.watches);
+        clear_fields!(self.state.gallery, self.state.search_hits, self.state.audit_entries);
+        clear_fields!(self.state.audit_calls, self.state.devices, self.state.secrets);
         self.state.threads_archived_count = 0;
         self.state.tasks = None;
-        self.state.watches.clear();
-        self.state.gallery.clear();
-        self.state.search_hits.clear();
         self.state.search_more = false;
         self.state.search_loading = false;
 
-        self.state.usage = None;
-        self.state.usage_today = None;
-        self.state.cost = None;
-        self.state.server_config = None;
-        self.state.config_resp = None;
-        self.state.audit_entries.clear();
-        self.state.audit_calls.clear();
-        self.state.devices.clear();
-        self.state.pair_code = None;
-        self.state.secrets.clear();
-        self.state.local_file_data = None;
-        self.state.local_file_resp = None;
-        self.state.artifact_source = None;
-
-        self.state.detail = None;
-        self.state.sheet = None;
-        self.state.lightbox = None;
-        self.state.confirm = None;
+        set_none_fields!(self.state.usage, self.state.usage_today, self.state.cost);
+        set_none_fields!(self.state.server_config, self.state.config_resp, self.state.pair_code);
+        set_none_fields!(self.state.local_file_data, self.state.local_file_resp, self.state.artifact_source);
+        set_none_fields!(self.state.detail, self.state.sheet, self.state.lightbox, self.state.confirm);
         cx.notify();
+    }
+
+    fn reset_stream_tasks(&mut self) {
+        if let Some(h) = self.stream_abort.take() {
+            h.abort();
+        }
+        self._bootstrap_retry_task = None;
+        if let Some(old) = &self.client {
+            old.clear_etag_cache();
+        }
+    }
+
+    fn load_cached_chat(&mut self, cached: Option<Vec<EventRecord>>, cx: &mut Context<Self>) -> bool {
+        let Some(cached) = cached.filter(|c| !c.is_empty()) else { return false };
+        self.record_approval_outcomes(&cached);
+        let cached_imgs = collect_event_images(&cached);
+        self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
+        self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
+        self.state.events = cached;
+        self.state.events_rev = self.state.events_rev.wrapping_add(1);
+        self.prefetch_media(cached_imgs, cx);
+        self.scroll_chat_to_bottom_soon(cx);
+        self.state.last_id > 0
     }
 
     pub fn attach_client(
@@ -1013,12 +1019,8 @@ impl SeimeiApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(h) = self.stream_abort.take() {
-            h.abort();
-        }
-        self._bootstrap_retry_task = None;
-        // bump auth generation on login so completions from any prior
-        // session are discarded.
+        self.reset_stream_tasks();
+        // Bump auth generation on login so completions from any prior session are discarded.
         self.auth_gen = self.auth_gen.wrapping_add(1);
         self.client = Some(client.clone());
         if let Some(sess) = &device_session {
@@ -1030,22 +1032,7 @@ impl SeimeiApp {
         self.state.auth_error = None;
         self.state.connecting = true;
 
-        let mut has_cache = false;
-        if let Some(cached) = cache::read_cached_chat(&self.data_dir)
-            && !cached.is_empty()
-        {
-            self.record_approval_outcomes(&cached);
-            let cached_imgs = collect_event_images(&cached);
-            self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
-            self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
-            self.state.events = cached;
-            self.state.events_rev = self.state.events_rev.wrapping_add(1);
-            self.prefetch_media(cached_imgs, cx);
-            self.scroll_chat_to_bottom_soon(cx);
-            has_cache = self.state.last_id > 0;
-        }
-
-        if has_cache {
+        if self.load_cached_chat(cache::read_cached_chat(&self.data_dir), cx) {
             // Start SSE immediately so deltas replay while the lightweight drift check runs.
             self.start_sse_pump(cx);
         }
@@ -1054,10 +1041,7 @@ impl SeimeiApp {
     }
 
     fn attach_prefetched_client(&mut self, mut pre: StartupPrefetch, cx: &mut Context<Self>) {
-        if let Some(h) = self.stream_abort.take() {
-            h.abort();
-        }
-        self._bootstrap_retry_task = None;
+        self.reset_stream_tasks();
         let client = pre.client;
         self.client = Some(client.clone());
         self.host.start(&self.runtime, pre.session.clone());
@@ -1067,21 +1051,7 @@ impl SeimeiApp {
         self.state.auth_error = None;
         self.state.connecting = true;
 
-        let mut has_cache = false;
-        if let Some(cached) = pre.cached_events
-            && !cached.is_empty()
-        {
-            self.record_approval_outcomes(&cached);
-            let cached_imgs = collect_event_images(&cached);
-            self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
-            self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
-            self.state.events = cached;
-            self.state.events_rev = self.state.events_rev.wrapping_add(1);
-            self.prefetch_media(cached_imgs, cx);
-            self.scroll_chat_to_bottom_soon(cx);
-            has_cache = self.state.last_id > 0;
-        }
-        if has_cache {
+        if self.load_cached_chat(pre.cached_events, cx) {
             self.start_sse_pump(cx);
         }
 
@@ -1113,20 +1083,7 @@ impl SeimeiApp {
         let cached_last = self.state.last_id;
         let client_done = client.clone();
         // Critical path: fetch history first so the chat renders in one round-trip without waiting on secondary tabs.
-        let rx = self.runtime.dispatch(async move {
-            let map_err = |e: ApiError| match e {
-                ApiError::Unpaired => "UNPAIRED".to_string(),
-                ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
-                other => other.to_string(),
-            };
-            let (hist, replace_events) = if cached_last > 0 {
-                let (probe, needs_reload) = client.history_drift_check(cached_last).await.map_err(map_err)?;
-                if needs_reload { (client.history(None, 200).await.map_err(map_err)?, true) } else { (probe, false) }
-            } else {
-                (client.history(None, 200).await.map_err(map_err)?, true)
-            };
-            Ok((hist, replace_events))
-        });
+        let rx = self.runtime.dispatch(async move { fetch_history(&client, cached_last).await });
 
         self.spawn_bg(rx, cx, move |app, res, cx| {
             if app.auth_gen != auth_gen_at_start {
@@ -1170,6 +1127,18 @@ impl SeimeiApp {
         if let Some(v) = voice {
             self.state.voice_enabled = v.enabled;
         }
+    }
+
+    fn spawn_meta_result(&mut self, rx: MetaPrefetchRx, auth_gen_at_start: u64, cx: &mut Context<Self>) {
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.auth_gen != auth_gen_at_start {
+                return;
+            }
+            if let Ok(meta) = res {
+                app.apply_bootstrap_metadata(meta, cx);
+                cx.notify();
+            }
+        });
     }
 
     fn finish_bootstrap_history(
@@ -1250,39 +1219,13 @@ impl SeimeiApp {
                     match rx.try_recv() {
                         Ok(Ok(meta)) => self.apply_bootstrap_metadata(meta, cx),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
-                                if app.auth_gen != auth_gen_at_start {
-                                    return;
-                                }
-                                if let Ok(meta) = res {
-                                    app.apply_bootstrap_metadata(meta, cx);
-                                    cx.notify();
-                                }
-                            });
+                            self.spawn_meta_result(rx, auth_gen_at_start, cx)
                         }
                         _ => {}
                     }
                 } else {
-                    let meta_rx = self.runtime.dispatch(async move {
-                        let (me, tasks, watches, usage, asr, voice) = tokio::join!(
-                            client_meta.me(),
-                            client_meta.tasks(),
-                            client_meta.watches_or_panels(),
-                            client_meta.usage(),
-                            client_meta.asr_status(),
-                            client_meta.voice_status(),
-                        );
-                        Ok((me.ok(), tasks.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
-                    });
-                    self.spawn_bg(meta_rx, cx, move |app, res, cx| {
-                        if app.auth_gen != auth_gen_at_start {
-                            return;
-                        }
-                        if let Ok(meta) = res {
-                            app.apply_bootstrap_metadata(meta, cx);
-                            cx.notify();
-                        }
-                    });
+                    let meta_rx = spawn_meta_prefetch(client_meta, &self.runtime);
+                    self.spawn_meta_result(meta_rx, auth_gen_at_start, cx);
                 }
             }
             Err(e) if e == "UNPAIRED" => {
@@ -1364,11 +1307,26 @@ impl SeimeiApp {
         }
     }
 
+    fn apply_detail_patch(&mut self, patch: Option<(Value, bool)>) {
+        if let Some((patch, clear_live)) = patch
+            && let Some(detail) = &mut self.state.detail
+        {
+            merge_json_object(&mut detail.meta, patch);
+            if clear_live {
+                detail.live.clear();
+            }
+        }
+    }
+
     fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) {
         match ev {
             StreamEvent::Stored(rec) => {
                 if rec.id <= self.state.last_id {
                     return;
+                }
+                if self.state.events.is_empty() && rec.id > 1 {
+                    // A reset replay starts at the newest cap window; keep earlier history reachable.
+                    self.state.chat_has_more = true;
                 }
                 self.state.last_id = rec.id;
                 self.record_approval_outcomes(std::slice::from_ref(&rec));
@@ -1379,17 +1337,15 @@ impl SeimeiApp {
                 if rec.kind == "assistant" {
                     self.clear_matching_live_stream(&rec);
                 }
-                let mut replaced_in_place = false;
-                if let Some(rep) = rec.replaces {
-                    if let Some(slot) = self.state.events.iter_mut().find(|e| e.id == rep) {
-                        *slot = rec.clone();
-                        replaced_in_place = true;
-                    } else {
-                        self.state.events.push(rec.clone());
-                    }
+                let replaced_in_place = if let Some(rep) = rec.replaces
+                    && let Some(slot) = self.state.events.iter_mut().find(|e| e.id == rep)
+                {
+                    *slot = rec.clone();
+                    true
                 } else {
                     self.state.events.push(rec.clone());
-                }
+                    false
+                };
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
                 self.on_chat_event_added(&rec, replaced_in_place, cx);
                 if (self.state.tab != Tab::Chat || self.state.detail.is_some())
@@ -1413,46 +1369,37 @@ impl SeimeiApp {
                 self.push_active_live_delta(text, lane, stream, re);
             }
             StreamEvent::Workers { list, .. } => {
-                if let Some(detail) = &mut self.state.detail
-                    && let DetailKind::Worker(id) = &detail.kind
-                    && let Some(w) = list.iter().find(|w| &w.id == id)
-                {
-                    if let Ok(patch) = serde_json::to_value(w) {
-                        merge_json_object(&mut detail.meta, patch);
-                    }
-                    if !matches!(w.state.as_str(), "starting" | "running" | "asking") {
-                        detail.live.clear();
-                    }
-                }
+                let patch = self.state.detail.as_ref().and_then(|d| {
+                    let DetailKind::Worker(id) = &d.kind else { return None };
+                    let w = list.iter().find(|w| &w.id == id)?;
+                    let clear = !matches!(w.state.as_str(), "starting" | "running" | "asking");
+                    Some((serde_json::to_value(w).ok()?, clear))
+                });
+                self.apply_detail_patch(patch);
                 self.state.workers = list;
             }
             StreamEvent::Sessions(list) => {
                 if self.prefs.seed_sessions_seen(&list) {
                     self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
                 }
-                if let Some(detail) = &mut self.state.detail
-                    && let DetailKind::Session(pid) = &detail.kind
-                    && let Some(s) = list.iter().find(|s| s.pid == *pid)
-                    && let Ok(patch) = serde_json::to_value(s)
-                {
-                    merge_json_object(&mut detail.meta, patch);
-                }
+                let patch = self.state.detail.as_ref().and_then(|d| {
+                    let DetailKind::Session(pid) = &d.kind else { return None };
+                    let s = list.iter().find(|s| s.pid == *pid)?;
+                    Some((serde_json::to_value(s).ok()?, false))
+                });
+                self.apply_detail_patch(patch);
                 self.state.sessions = list;
             }
             StreamEvent::Threads(v) => {
                 self.apply_threads_value(&v);
                 self.on_threads_sse_updated(cx);
-                if let Some(detail) = &mut self.state.detail
-                    && let DetailKind::Thread(id) = &detail.kind
-                    && let Some(th) = self.state.threads.iter().find(|t| &t.id == id)
-                {
-                    if let Ok(patch) = serde_json::to_value(th) {
-                        merge_json_object(&mut detail.meta, patch);
-                    }
-                    if !matches!(th.state.as_str(), "starting" | "running" | "asking") {
-                        detail.live.clear();
-                    }
-                }
+                let patch = self.state.detail.as_ref().and_then(|d| {
+                    let DetailKind::Thread(id) = &d.kind else { return None };
+                    let th = self.state.threads.iter().find(|t| &t.id == id)?;
+                    let clear = !matches!(th.state.as_str(), "starting" | "running" | "asking");
+                    Some((serde_json::to_value(th).ok()?, clear))
+                });
+                self.apply_detail_patch(patch);
             }
             StreamEvent::Tasks(v) => {
                 self.apply_tasks_snapshot(v, cx);
@@ -1529,12 +1476,11 @@ impl SeimeiApp {
                 self.state.last_id = 0;
                 self.state.events.clear();
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
-                self.state.live_main.clear();
-                self.state.live_streams.clear();
                 self.state.unread = 0;
-                self.state.chat_has_more = true;
+                // Replayed events after reset restore has_more from their earliest id.
+                self.state.chat_has_more = false;
                 self.state.chat_missed = 0;
-                self.state.approval_outcomes.clear();
+                clear_fields!(self.state.live_main, self.state.live_streams, self.state.approval_outcomes);
                 self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
                 self.on_stream_reconnected(cx);
                 cx.notify();
@@ -1737,8 +1683,7 @@ impl SeimeiApp {
                                 map.insert(k, path);
                                 changed = true;
                             } else {
-                                // remove failed prefetch from LOCAL_IMG_PREFETCHED
-                                // so the image can be retried on next render.
+                                // Remove failed prefetch so the image is retried on next render.
                                 crate::components::markdown::remove_from_prefetched(&k);
                             }
                         }
@@ -1798,6 +1743,9 @@ impl SeimeiApp {
         match action {
             ConfirmAction::Logout => {
                 // Remove the saved cookie before the network call so quitting mid-logout still clears it.
+                if let Some(old) = &self.client {
+                    old.clear_etag_cache();
+                }
                 cache::clear_saved_session(&self.data_dir);
                 let paired = self.device_session.is_some();
                 if paired {
@@ -1974,9 +1922,7 @@ impl SeimeiApp {
                 window.focus(&fh, cx);
                 match action {
                     AutofocusAction::InsertText(ch) => {
-                        window.defer(cx, move |window, cx| {
-                            target.update(cx, |i, cx| i.insert_text(&ch, window, cx));
-                        });
+                        window.defer(cx, move |window, cx| target.update(cx, |i, cx| i.insert_text(&ch, window, cx)));
                     }
                     AutofocusAction::Paste => {
                         let snapshot = chat_actions::read_clipboard_for_paste(cx);
@@ -1992,7 +1938,7 @@ impl SeimeiApp {
                             chat_actions::clipboard_paste::PasteDecision::PasteText => {
                                 if let Some(text) = snapshot.text {
                                     window.defer(cx, move |window, cx| {
-                                        target.update(cx, |i, cx| i.insert_text(&text, window, cx));
+                                        target.update(cx, |i, cx| i.insert_text(&text, window, cx))
                                     });
                                 }
                             }
@@ -2017,6 +1963,10 @@ impl SeimeiApp {
         let page_scroll_top_px: f32 = (-self.page_scroll.offset().y).into();
         self.state.scrolled =
             header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
+    }
+    fn voice_callbar(&self, absolute: bool, wide_margins: bool, cx: &mut Context<Self>) -> Div {
+        let el = if absolute { div().absolute().left_0().right_0().bottom_0().pt(px(28.0)) } else { div().flex_none() };
+        el.mx(px(if wide_margins { 24.0 } else { 0.0 })).child(views::chat::render_voice_callbar(self, cx))
     }
     pub(crate) fn clear_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(h) = self.stream_abort.take() {
@@ -2116,30 +2066,15 @@ impl Render for SeimeiApp {
             .bg(theme.surface)
             // Omit occluded header and active screen while the full-screen detail overlay covers the pane.
             .when(self.state.detail.is_none(), |el| {
-                el.child(header::render_header_responsive(self, viewport, cx)).child(self.screen_view.clone()).when(
-                    voice_call_active && !chat_shows_callbar,
-                    |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .mx(px(if wide_margins { 24.0 } else { 0.0 }))
-                                .child(views::chat::render_voice_callbar(self, cx)),
-                        )
-                    },
-                )
+                el.child(header::render_header_responsive(self, viewport, cx))
+                    .child(self.screen_view.clone())
+                    .when(voice_call_active && !chat_shows_callbar, |el| {
+                        el.child(self.voice_callbar(false, wide_margins, cx))
+                    })
             })
             .when(self.state.detail.is_some(), |el| el.child(self.detail_overlay_view.clone()))
             .when(voice_call_active && self.state.detail.is_some(), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .mx(px(if wide_margins { 24.0 } else { 0.0 }))
-                        .pt(px(28.0))
-                        .child(views::chat::render_voice_callbar(self, cx)),
-                )
+                el.child(self.voice_callbar(true, wide_margins, cx))
             });
 
         let shell = div()
@@ -2389,89 +2324,244 @@ mod tests {
 
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    #[test]
-    fn random_keyboard_inputs_and_scrolling_across_screens_never_panic() {
-        let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-keytest-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
+    struct TempDir(PathBuf);
 
-        let mut win = cx.open_window(|window, cx| {
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("seimei-gpui-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+        fn as_path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_app(
+        cx: &mut TestApp,
+        dir: &std::path::Path,
+        freeze_motion: bool,
+        init: impl FnOnce(&mut SeimeiApp, &mut gpui::Window, &mut gpui::Context<SeimeiApp>),
+    ) -> gpui::TestAppWindow<SeimeiApp> {
+        let data_dir = dir.to_path_buf();
+        cx.open_window(move |window, cx| {
             let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(tmp.clone()), freeze_motion: true, ..Default::default() },
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion, ..Default::default() },
                 window,
                 cx,
             );
+            init(&mut app, window, cx);
+            app
+        })
+    }
+
+    fn ready_chat(app: &mut SeimeiApp) {
+        app.state.authenticated = true;
+        app.state.online = true;
+        app.state.connecting = false;
+        app.state.tab = Tab::Chat;
+        app.state.lane = ChatLane::Chat;
+    }
+
+    fn detail_page(kind: DetailKind, meta: serde_json::Value) -> DetailPageState {
+        DetailPageState::new(kind, false, meta)
+    }
+
+    fn event(id: u64, t: f64, kind: &str, text: impl Into<String>) -> EventRecord {
+        EventRecord::from_value(serde_json::json!({ "id": id, "t": t, "type": kind, "text": text.into() }))
+            .expect("valid event")
+    }
+
+    fn msg(id: u64, kind: &str, text: impl Into<String>) -> EventRecord {
+        event(id, 1700000000.0 + id as f64, kind, text)
+    }
+
+    fn event_extra(id: u64, t: f64, kind: &str, extra: serde_json::Value) -> EventRecord {
+        let mut v = serde_json::json!({ "id": id, "t": t, "type": kind });
+        if let (Some(obj), serde_json::Value::Object(extra)) = (v.as_object_mut(), extra) {
+            obj.extend(extra);
+        }
+        EventRecord::from_value(v).expect("valid event")
+    }
+
+    fn push_live_event(app: &mut SeimeiApp, ev: EventRecord, cx: &mut gpui::Context<SeimeiApp>) {
+        app.state.events.push(ev.clone());
+        app.state.last_id = ev.id;
+        app.state.events_rev = app.state.events_rev.wrapping_add(1);
+        app.on_chat_event_added(&ev, false, cx);
+        cx.notify();
+    }
+
+    fn wheel(x: f32, y: f32, dy: f32) -> ScrollWheelEvent {
+        wheel_delta(x, y, ScrollDelta::Lines(point(0.0, dy)))
+    }
+
+    fn wheel_delta(x: f32, y: f32, delta: ScrollDelta) -> ScrollWheelEvent {
+        ScrollWheelEvent {
+            position: point(px(x), px(y)),
+            delta,
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        }
+    }
+
+    fn type_keys<'a>(win: &mut gpui::TestAppWindow<SeimeiApp>, keys: impl IntoIterator<Item = &'a str>) {
+        for k in keys {
+            win.simulate_keystroke(k);
+        }
+    }
+
+    fn focus_input(input: &Entity<TextInput>, window: &mut gpui::Window, cx: &mut gpui::Context<SeimeiApp>) {
+        let fh = input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    }
+
+    fn tick(win: &mut gpui::TestAppWindow<SeimeiApp>, cx: &mut TestApp, ms: u64) {
+        cx.background_executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        win.draw();
+    }
+
+    fn frames(win: &mut gpui::TestAppWindow<SeimeiApp>, cx: &mut TestApp, count: usize, ms: u64) {
+        for _ in 0..count {
+            tick(win, cx, ms);
+        }
+    }
+
+    fn scroll_tick(
+        win: &mut gpui::TestAppWindow<SeimeiApp>,
+        cx: &mut TestApp,
+        clock: &crate::smooth_scroll::TestClockGuard,
+    ) {
+        clock.advance(Duration::from_millis(16));
+        cx.run_until_parked();
+        win.draw();
+    }
+
+    fn settle_scroll(
+        win: &mut gpui::TestAppWindow<SeimeiApp>,
+        cx: &mut TestApp,
+        clock: &crate::smooth_scroll::TestClockGuard,
+        frames: usize,
+    ) {
+        for _ in 0..frames {
+            scroll_tick(win, cx, clock);
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+    }
+
+    fn running_worker(id: &str, name: &str) -> seimei_client::models::WorkerInfo {
+        seimei_client::models::WorkerInfo {
+            id: id.into(),
+            name: name.into(),
+            state: "running".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tool_event(id: u64, t: f64, tool: &str, summary: &str) -> EventRecord {
+        EventRecord::from_value(serde_json::json!({
+            "id": id, "t": t, "type": "tool", "tool": tool, "summary": summary
+        }))
+        .expect("valid tool event")
+    }
+
+    fn drag(win: &mut gpui::TestAppWindow<SeimeiApp>, cx: &mut TestApp, x: f32, y: f32) {
+        let pos = point(px(x), px(y));
+        let end = point(px(x + 40.0), px(y + 10.0));
+        win.simulate_event(gpui::MouseMoveEvent { position: pos, pressed_button: None, modifiers: Default::default() });
+        tick(win, cx, 35);
+        win.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: pos,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        win.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        win.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: end,
+            modifiers: Default::default(),
+            click_count: 1,
+        });
+        tick(win, cx, 35);
+    }
+
+    fn drag_between(
+        win: &mut gpui::TestAppWindow<SeimeiApp>,
+        start: gpui::Point<gpui::Pixels>,
+        end: gpui::Point<gpui::Pixels>,
+    ) {
+        win.simulate_event(gpui::MouseMoveEvent {
+            position: start,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        win.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: start,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        win.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        win.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: end,
+            modifiers: Default::default(),
+            click_count: 1,
+        });
+    }
+
+    #[test]
+    fn random_keyboard_inputs_and_scrolling_across_screens_never_panic() {
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("keytest");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, _| {
             assert!(app.client.is_none(), "offline test must not connect to a paired server");
             assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
+            ready_chat(app);
             app.state.commands = vec![
                 SlashCommand { name: "help".into(), summary: "Show help".into(), args: String::new() },
                 SlashCommand { name: "clear".into(), summary: "Clear".into(), args: String::new() },
             ];
             for i in 1..=25u64 {
-                if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                    "id": i,
-                    "t": 1700000000.0 + i as f64,
-                    "type": if i % 2 == 0 { "assistant" } else { "user" },
-                    "text": format!("Message {i} with enough content to fill the viewport nicely.")
-                })) {
-                    app.state.events.push(ev);
-                }
+                let kind = if i % 2 == 0 { "assistant" } else { "user" };
+                app.state.events.push(msg(
+                    i,
+                    kind,
+                    format!("Message {i} with enough content to fill the viewport nicely."),
+                ));
             }
             app.state.events_rev = 1;
-            app
         });
-
-        let keys = [
-            "a",
-            "b",
-            "shift-z",
-            "1",
-            "space",
-            "/",
-            "h",
-            "e",
-            "l",
-            "p",
-            "down",
-            "up",
-            "tab",
-            "escape",
-            "backspace",
-            "delete",
-            "left",
-            "right",
-            "home",
-            "end",
-            "shift-enter",
-            "enter",
-            "ctrl-a",
-            "ctrl-c",
-            "ctrl-x",
-            "ctrl-v",
-            "ctrl-z",
-            "ctrl-y",
-            "ctrl-shift-z",
-            "alt-x",
-            "f1",
-            "f12",
-            "ctrl-alt-shift-escape",
-        ];
-
-        // 1. Chat: unfocused type-to-focus + focused typing + Unicode + slash commands + Enter.
+        let keys = concat!(
+            "a b shift-z 1 space / h e l p down up tab escape backspace delete left right home end ",
+            "shift-enter enter ctrl-a ctrl-c ctrl-x ctrl-v ctrl-z ctrl-y ctrl-shift-z alt-x f1 f12 ctrl-alt-shift-escape"
+        );
         win.draw();
-        for k in keys {
-            win.simulate_keystroke(k);
-        }
-        win.simulate_input("こんにちは 🚀");
+        type_keys(&mut win, keys.split_whitespace());
+        win.simulate_input("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f} \u{1F680}");
         win.simulate_keystroke("backspace");
         win.simulate_keystroke("enter");
-
-        // 2. Smooth scroll wheel events at bottom and top (lines + pixels).
         win.update(|app, _, _| app.chat_scroll.scroll_to_bottom());
         win.draw();
         for delta in [
@@ -2480,53 +2570,32 @@ mod tests {
             ScrollDelta::Lines(point(0.0, 3.0)),
             ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
         ] {
-            win.simulate_event(ScrollWheelEvent {
-                position: point(px(300.0), px(300.0)),
-                delta,
-                modifiers: Default::default(),
-                touch_phase: TouchPhase::Moved,
-            });
+            win.simulate_event(wheel_delta(300.0, 300.0, delta));
             win.draw();
         }
-
-        // 3. Detail view (#spage): unfocused + focused composer + slash + Enter.
         win.update(|app, window, cx| {
-            app.state.detail =
-                Some(DetailPageState::new(DetailKind::Thread("t1".into()), false, serde_json::json!({ "name": "T" })));
-            let fh = app.detail_composer_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            app.state.detail = Some(detail_page(DetailKind::Thread("t1".into()), serde_json::json!({ "name": "T" })));
+            focus_input(&app.detail_composer_input, window, cx);
             cx.notify();
         });
         win.draw();
-        for k in keys {
-            win.simulate_keystroke(k);
-        }
-
-        // 4. Login screen (Password & Pair modes): focus each field, type, Tab, Enter.
+        type_keys(&mut win, keys.split_whitespace());
         win.update(|app, window, cx| {
             app.state.detail = None;
             app.state.authenticated = false;
             app.state.auth_mode = AuthScreenMode::Password;
-            let fh = app.login_password_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.login_password_input, window, cx);
             cx.notify();
         });
         win.draw();
-        for k in ["p", "w", "tab", "a", "enter", "escape", "backspace"] {
-            win.simulate_keystroke(k);
-        }
+        type_keys(&mut win, "p w tab a enter escape backspace".split_whitespace());
         win.update(|app, window, cx| {
             app.state.auth_mode = AuthScreenMode::Pair;
-            let fh = app.login_code_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.login_code_input, window, cx);
             cx.notify();
         });
         win.draw();
-        for k in ["1", "2", "tab", "x", "enter", "escape"] {
-            win.simulate_keystroke(k);
-        }
-
-        // 5. All tabs + archive inputs + overlays (Search, Agents, Threads, Tasks, Usage, Watches, Files, Settings).
+        type_keys(&mut win, "1 2 tab x enter escape".split_whitespace());
         for tab in
             [Tab::Chat, Tab::Agents, Tab::Threads, Tab::Usage, Tab::Search, Tab::Watches, Tab::Files, Tab::Settings]
         {
@@ -2536,23 +2605,15 @@ mod tests {
                 cx.notify();
             });
             win.draw();
-            for k in ["a", "tab", "down", "enter", "escape"] {
-                win.simulate_keystroke(k);
-            }
+            type_keys(&mut win, "a tab down enter escape".split_whitespace());
         }
-
-        // 6. Modal sheets & dialogs (ThemePicker, ServerConfig, AuditLog, ConfirmDialog).
         win.update(|app, window, cx| {
             app.state.sheet = Some(ActiveSheet::ThemePicker);
-            let fh = app.seed_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.seed_input, window, cx);
             cx.notify();
         });
         win.draw();
-        for k in ["#", "1", "2", "3", "4", "5", "6", "enter", "escape"] {
-            win.simulate_keystroke(k);
-        }
-
+        type_keys(&mut win, "# 1 2 3 4 5 6 enter escape".split_whitespace());
         win.update(|app, window, cx| {
             app.state.config_resp = Some(ConfigResponse {
                 config: serde_json::json!({}),
@@ -2562,15 +2623,11 @@ mod tests {
             });
             app.state.config_mode_raw = true;
             app.state.sheet = Some(ActiveSheet::ServerConfig);
-            let fh = app.config_toml_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.config_toml_input, window, cx);
             cx.notify();
         });
         win.draw();
-        for k in ["a", "shift-enter", "b", "backspace", "ctrl-z", "escape"] {
-            win.simulate_keystroke(k);
-        }
-
+        type_keys(&mut win, "a shift-enter b backspace ctrl-z escape".split_whitespace());
         win.update(|app, _, cx| {
             app.state.sheet = None;
             app.state.confirm = Some(ConfirmDialog {
@@ -2583,11 +2640,7 @@ mod tests {
             cx.notify();
         });
         win.draw();
-        for k in ["a", "tab", "escape"] {
-            win.simulate_keystroke(k);
-        }
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        type_keys(&mut win, "a tab escape".split_whitespace());
     }
 
     #[test]
@@ -2595,161 +2648,63 @@ mod tests {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _motion = crate::motion::TestReducedMotionGuard::new(false);
         let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-crashtest-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
-
-        let mut win = cx.open_window(|window, cx| {
-            let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(tmp.clone()), freeze_motion: false, ..Default::default() },
-                window,
-                cx,
-            );
+        let tmp = TempDir::new("crashtest");
+        let mut win = open_app(&mut cx, tmp.as_path(), false, |app, _, _| {
             assert!(app.client.is_none(), "offline test must not connect to a paired server");
             assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
+            ready_chat(app);
             app.state.session.busy = true;
-            app.state.workers.push(seimei_client::models::WorkerInfo {
-                id: "w1".into(),
-                name: "worker-a".into(),
-                state: "running".into(),
-                ..Default::default()
-            });
-            app.state.workers.push(seimei_client::models::WorkerInfo {
-                id: "w2".into(),
-                name: "worker-b".into(),
-                state: "running".into(),
-                ..Default::default()
-            });
+            app.state.workers.push(running_worker("w1", "worker-a"));
+            app.state.workers.push(running_worker("w2", "worker-b"));
             for i in 1..=30u64 {
-                if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                    "id": i,
-                    "t": 1700000000.0 + i as f64,
-                    "type": if i % 2 == 0 { "assistant" } else { "user" },
-                    "text": format!("Prompt {i}: hello world with `code` and **bold** text.")
-                })) {
-                    app.state.events.push(ev);
-                }
+                let kind = if i % 2 == 0 { "assistant" } else { "user" };
+                app.state.events.push(msg(i, kind, format!("Prompt {i}: hello world with `code` and **bold** text.")));
             }
             app.state.events_rev = 1;
-            app
         });
-
-        // Draw several frames while busy (morph_loader + chat-stop-in + spinning drawer badges).
-        for _ in 0..5 {
-            cx.background_executor().advance_clock(Duration::from_millis(40));
-            cx.run_until_parked();
-            win.draw();
-        }
-
-        // Simulate clicking Stop (stop_pending = true -> morph_loader(22.0) inside chat-stop).
+        frames(&mut win, &mut cx, 5, 40);
         win.update(|app, _, cx| {
             app.state.stop_pending = true;
             cx.notify();
         });
-        for _ in 0..5 {
-            cx.background_executor().advance_clock(Duration::from_millis(40));
-            cx.run_until_parked();
-            win.draw();
-        }
-
-        // Simulate turn stopping (busy = false, stop_pending = false -> loaders unmount).
+        frames(&mut win, &mut cx, 5, 40);
         win.update(|app, _, cx| {
             app.state.session.busy = false;
             app.state.stop_pending = false;
             app.on_chat_state_updated(true, cx);
             cx.notify();
         });
-        for _ in 0..5 {
-            cx.background_executor().advance_clock(Duration::from_millis(40));
-            cx.run_until_parked();
-            win.draw();
-        }
-
-        // Simulate busy again + pasting a prompt while busy (switches chat-stop to chat-send).
+        frames(&mut win, &mut cx, 5, 40);
         win.update(|app, window, cx| {
             app.state.session.busy = true;
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                 "pasted prompt caf\u{00E9} \u{2014} \u{1F680}\nsecond line\nthird line".into(),
             ));
-            let fh = app.composer_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.composer_input, window, cx);
             cx.notify();
         });
         win.draw();
-        cx.background_executor().advance_clock(Duration::from_millis(40));
-        cx.run_until_parked();
-        win.simulate_keystroke("ctrl-v");
-        win.simulate_keystroke("up");
-        win.simulate_keystroke("down");
-        win.simulate_keystroke("home");
-        win.simulate_keystroke("end");
+        tick(&mut win, &mut cx, 40);
+        type_keys(&mut win, "ctrl-v up down home end".split_whitespace());
         win.draw();
-        cx.background_executor().advance_clock(Duration::from_millis(40));
-        cx.run_until_parked();
-        win.simulate_keystroke("ctrl-a");
-        win.simulate_keystroke("ctrl-c");
-        win.simulate_keystroke("ctrl-v");
+        tick(&mut win, &mut cx, 40);
+        type_keys(&mut win, "ctrl-a ctrl-c ctrl-v".split_whitespace());
         win.draw();
-
-        // Simulate scrolling with smooth_scroll active.
-        win.simulate_event(ScrollWheelEvent {
-            position: point(px(400.0), px(300.0)),
-            delta: ScrollDelta::Lines(point(0.0, 3.0)),
-            modifiers: Default::default(),
-            touch_phase: TouchPhase::Moved,
-        });
-        for _ in 0..10 {
-            cx.background_executor().advance_clock(Duration::from_millis(20));
-            cx.run_until_parked();
-            win.draw();
-        }
-
-        // Simulate Detail view (Worker + Thread + Session) with busy + stop_pending + copy/paste.
+        win.simulate_event(wheel(400.0, 300.0, 3.0));
+        frames(&mut win, &mut cx, 10, 20);
         for kind in [DetailKind::Worker("w1".into()), DetailKind::Thread("t1".into()), DetailKind::Session(1234)] {
             win.update(|app, window, cx| {
-                let mut d = DetailPageState::new(
-                    kind,
-                    false,
-                    serde_json::json!({ "name": "agent", "state": "running", "status": "busy" }),
-                );
-                d.events.push(
-                    EventRecord::from_value(serde_json::json!({
-                        "id": 1,
-                        "t": 1700000001.0,
-                        "type": "user",
-                        "text": "do the thing caf\u{00E9} \u{2014} \u{1F680}"
-                    }))
-                    .unwrap(),
-                );
-                d.events.push(
-                    EventRecord::from_value(serde_json::json!({
-                        "id": 2,
-                        "t": 1700000002.0,
-                        "type": "tool",
-                        "tool": "Bash",
-                        "summary": "running tests"
-                    }))
-                    .unwrap(),
-                );
+                let mut d =
+                    detail_page(kind, serde_json::json!({ "name": "agent", "state": "running", "status": "busy" }));
+                d.events.push(event(1, 1700000001.0, "user", "do the thing caf\u{00E9} \u{2014} \u{1F680}"));
+                d.events.push(tool_event(2, 1700000002.0, "Bash", "running tests"));
                 d.stop_pending = true;
                 app.state.detail = Some(d);
-                let fh = app.detail_composer_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
+                focus_input(&app.detail_composer_input, window, cx);
                 cx.notify();
             });
-            for _ in 0..4 {
-                cx.background_executor().advance_clock(Duration::from_millis(40));
-                cx.run_until_parked();
-                win.draw();
-            }
-            win.simulate_keystroke("ctrl-v");
-            win.simulate_keystroke("ctrl-a");
-            win.simulate_keystroke("ctrl-c");
-            win.simulate_keystroke("ctrl-v");
+            frames(&mut win, &mut cx, 4, 40);
+            type_keys(&mut win, "ctrl-v ctrl-a ctrl-c ctrl-v".split_whitespace());
             win.update(|app, _, cx| {
                 if let Some(d) = &mut app.state.detail {
                     d.stop_pending = false;
@@ -2757,14 +2712,8 @@ mod tests {
                 }
                 cx.notify();
             });
-            for _ in 0..3 {
-                cx.background_executor().advance_clock(Duration::from_millis(40));
-                cx.run_until_parked();
-                win.draw();
-            }
+            frames(&mut win, &mut cx, 3, 40);
         }
-
-        // Simulate unfocused Ctrl+V (type-to-focus paste) + right-click context menu.
         win.update(|app, window, cx| {
             app.state.detail = None;
             app.state.session.busy = true;
@@ -2788,11 +2737,7 @@ mod tests {
         });
         win.draw();
         win.simulate_keystroke("ctrl-v");
-        cx.background_executor().advance_clock(Duration::from_millis(40));
-        cx.run_until_parked();
-        win.draw();
-
-        // Simulate running activity group + morph_loader(18) + morph_loader(40) + morph_loader(22) simultaneously.
+        tick(&mut win, &mut cx, 40);
         win.update(|app, _, cx| {
             app.state.session.busy = true;
             app.state.stop_pending = true;
@@ -2810,48 +2755,12 @@ mod tests {
             app.state.events_rev += 1;
             cx.notify();
         });
-        for _ in 0..6 {
-            cx.background_executor().advance_clock(Duration::from_millis(40));
-            cx.run_until_parked();
-            win.draw();
-        }
-
-        // Simulate real mouse move / click / drag / right-click across retained RailView + ActiveScreenView + PacedAnimView.
+        frames(&mut win, &mut cx, 6, 40);
         for step in 0..10 {
             let x = 100.0 + (step as f32) * 80.0;
             let y = 100.0 + (step as f32) * 50.0;
-            win.simulate_event(gpui::MouseMoveEvent {
-                position: point(px(x), px(y)),
-                pressed_button: None,
-                modifiers: Default::default(),
-            });
-            cx.background_executor().advance_clock(Duration::from_millis(35));
-            cx.run_until_parked();
-            win.draw();
-            win.simulate_event(gpui::MouseDownEvent {
-                button: gpui::MouseButton::Left,
-                position: point(px(x), px(y)),
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            });
-            win.simulate_event(gpui::MouseMoveEvent {
-                position: point(px(x + 40.0), px(y + 10.0)),
-                pressed_button: Some(gpui::MouseButton::Left),
-                modifiers: Default::default(),
-            });
-            win.simulate_event(gpui::MouseUpEvent {
-                button: gpui::MouseButton::Left,
-                position: point(px(x + 40.0), px(y + 10.0)),
-                modifiers: Default::default(),
-                click_count: 1,
-            });
-            cx.background_executor().advance_clock(Duration::from_millis(35));
-            cx.run_until_parked();
-            win.draw();
+            drag(&mut win, &mut cx, x, y);
         }
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -2862,22 +2771,9 @@ mod tests {
         crate::views::chat::clear_caches();
         let clock = crate::smooth_scroll::TestClockGuard::new();
         let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-scroll-reg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::create_dir_all(&tmp);
-        let data_dir = tmp.clone();
-
-        let mut win = cx.open_window(move |window, cx| {
-            let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
-                window,
-                cx,
-            );
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
+        let tmp = TempDir::new("scroll-reg");
+        let mut win = open_app(&mut cx, tmp.as_path(), false, |app, _, _| {
+            ready_chat(app);
             for i in 1..=70u64 {
                 let body = if i % 2 == 0 {
                     format!(
@@ -2888,153 +2784,68 @@ mod tests {
                 } else {
                     format!("User message {i}")
                 };
-                if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                    "id": i,
-                    "t": 1700000000.0 + i as f64,
-                    "type": if i % 2 == 0 { "assistant" } else { "user" },
-                    "text": body
-                })) {
-                    app.state.events.push(ev);
-                }
+                let kind = if i % 2 == 0 { "assistant" } else { "user" };
+                app.state.events.push(msg(i, kind, body));
             }
             app.state.events_rev = 1;
             app.chat_scroll.scroll_to_bottom();
-            app
         });
-
         win.draw();
         win.draw();
         let initial_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
         assert!(initial_off_y < -500.0, "expected chat to start scrolled to bottom, got {initial_off_y}");
-
-        // First wheel notch advances one smooth ~1/60s step on the wheel frame without double-stepping.
-        win.simulate_event(ScrollWheelEvent {
-            position: point(px(600.0), px(400.0)),
-            delta: ScrollDelta::Lines(point(0.0, 3.0)),
-            modifiers: Default::default(),
-            touch_phase: TouchPhase::Moved,
-        });
+        win.simulate_event(wheel(600.0, 400.0, 3.0));
         let off_after_ev1: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
         let step1 = off_after_ev1 - initial_off_y;
-        assert!(
-            step1 > 20.0 && step1 < 55.0,
-            "first wheel frame should advance one smooth step without double-stepping: step1={step1}"
-        );
-        // Immediate second wheel notch must not take an extra 1/60s jump before real frame time elapses.
-        win.simulate_event(ScrollWheelEvent {
-            position: point(px(600.0), px(400.0)),
-            delta: ScrollDelta::Lines(point(0.0, 3.0)),
-            modifiers: Default::default(),
-            touch_phase: TouchPhase::Moved,
-        });
+        assert!(step1 > 20.0 && step1 < 55.0, "first wheel step={step1}");
+        win.simulate_event(wheel(600.0, 400.0, 3.0));
         let off_after_ev2: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
         let step2 = off_after_ev2 - off_after_ev1;
-        assert!(
-            (0.0..120.0).contains(&step2),
-            "rapid second wheel event should advance one smooth step without teleporting: step2={step2}"
-        );
-
-        // Incoming streaming delta during an upward glide must unpin instead of yanking back to bottom.
+        assert!((0.0..120.0).contains(&step2), "rapid second wheel step={step2}");
         win.update(|app, _, _| {
             app.on_chat_delta_received(false);
             assert!(!app.state.chat_pinned, "streaming delta must not re-pin during upward scroll");
         });
-
-        // Draw frames until the upward glide settles and verify distance from bottom increased cleanly.
-        for _ in 0..40 {
-            clock.advance(Duration::from_millis(16));
-            cx.run_until_parked();
-            win.draw();
-            if !crate::smooth_scroll::has_active() {
-                break;
-            }
-        }
+        settle_scroll(&mut win, &mut cx, &clock, 40);
         assert!(!crate::smooth_scroll::has_active(), "expected upward glide to settle within 40 frames");
         let (max_after, off_after) =
             win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
-        assert!(
-            max_after + off_after > 200.0,
-            "expected chat to remain scrolled well above bottom after upward glide, max={max_after} off={off_after}"
-        );
-
-        // Programmatic animate_to_bottom must wake the pump and reach the bottom from idle.
+        assert!(max_after + off_after > 200.0, "upward glide max={max_after} off={off_after}");
         win.draw();
         win.update(|app, _, _| {
             crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
         });
         assert!(crate::smooth_scroll::has_active());
-        for _ in 0..40 {
-            clock.advance(Duration::from_millis(16));
-            cx.run_until_parked();
-            win.draw();
-            if !crate::smooth_scroll::has_active() {
-                break;
-            }
-        }
+        settle_scroll(&mut win, &mut cx, &clock, 40);
         let (max_end, off_end) =
             win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
-        assert!(
-            (max_end + off_end).abs() <= 2.0,
-            "expected animate_to_bottom to settle at bottom, max={max_end} off={off_end}"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!((max_end + off_end).abs() <= 2.0, "settle max={max_end} off={off_end}");
     }
 
     #[test]
     fn drag_select_and_ctrl_c_copy_works_in_chat_and_detail_views() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-copytest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::create_dir_all(&tmp);
-        let data_dir = tmp.clone();
-
-        let mut win = cx.open_window(move |window, cx| {
-            let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
-                window,
-                cx,
-            );
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
-            app.state.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 1,
-                    "t": 1700000001.0,
-                    "type": "user",
-                    "text": "User selectable message alpha beta"
-                }))
-                .unwrap(),
-            );
-            app.state.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 2,
-                    "t": 1700000002.0,
-                    "type": "assistant",
-                    "text": "Assistant paragraph hello world\n\n```rust\nlet answer = 42;\n```"
-                }))
-                .unwrap(),
-            );
-            app.state.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 3,
-                    "t": 1700000003.0,
-                    "type": "approval",
-                    "aid": "a-copy-1",
-                    "action": "command",
-                    "title": "Run check",
-                    "detail": "cargo test --workspace"
-                }))
-                .unwrap(),
-            );
+        let tmp = TempDir::new("copytest");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, _| {
+            ready_chat(app);
+            app.state.events.push(event(1, 1700000001.0, "user", "User selectable message alpha beta"));
+            app.state.events.push(event(
+                2,
+                1700000002.0,
+                "assistant",
+                "Assistant paragraph hello world\n\n```rust\nlet answer = 42;\n```",
+            ));
+            app.state.events.push(event_extra(
+                3,
+                1700000003.0,
+                "approval",
+                serde_json::json!({
+                    "aid": "a-copy-1", "action": "command", "title": "Run check", "detail": "cargo test --workspace"
+                }),
+            ));
             app.state.events_rev = 1;
-            app
         });
-
         let drag_and_copy = |win: &mut gpui::TestAppWindow<SeimeiApp>,
                              key: &str,
                              focus_composer: bool,
@@ -3046,60 +2857,27 @@ mod tests {
             assert!(bounds.size.width > px(10.0) && bounds.size.height > px(10.0));
             let start = point(bounds.origin.x + px(4.0), bounds.origin.y + px(8.0));
             let end = point(bounds.origin.x + bounds.size.width.min(px(160.0)), bounds.origin.y + px(8.0));
-
             win.update(|app, window, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-                if focus_composer {
-                    let fh = app.composer_input.read(cx).focus_handle(cx);
-                    window.focus(&fh, cx);
-                } else {
-                    window.focus(&app.root_focus, cx);
-                }
+                let fh =
+                    if focus_composer { app.composer_input.read(cx).focus_handle(cx) } else { app.root_focus.clone() };
+                window.focus(&fh, cx);
             });
             win.draw();
-
-            win.simulate_event(gpui::MouseMoveEvent {
-                position: start,
-                pressed_button: None,
-                modifiers: Default::default(),
-            });
-            win.simulate_event(gpui::MouseDownEvent {
-                button: gpui::MouseButton::Left,
-                position: start,
-                modifiers: Default::default(),
-                click_count: 1,
-                first_mouse: false,
-            });
-            win.simulate_event(gpui::MouseMoveEvent {
-                position: end,
-                pressed_button: Some(gpui::MouseButton::Left),
-                modifiers: Default::default(),
-            });
-            win.simulate_event(gpui::MouseUpEvent {
-                button: gpui::MouseButton::Left,
-                position: end,
-                modifiers: Default::default(),
-                click_count: 1,
-            });
+            drag_between(win, start, end);
             win.draw();
-
             let (owner, selected) = crate::components::markdown::test_active_selection()
                 .unwrap_or_else(|| panic!("expected non-empty selection for key '{key}'"));
             assert_eq!(owner, key);
             assert!(!selected.is_empty(), "selection text must be non-empty for '{key}'");
-
-            // Mouse-down in selectable text must move focus out of the composer to root_focus.
             let root_focused = win.update(|app, window, _| app.root_focus.is_focused(window));
-            assert!(root_focused, "drag selection should blur composer to root_focus for '{key}'");
-
+            assert!(root_focused, "drag selection should focus root for '{key}'");
             if focus_composer {
                 win.update(|app, window, cx| {
-                    let fh = app.composer_input.read(cx).focus_handle(cx);
-                    window.focus(&fh, cx);
+                    focus_input(&app.composer_input, window, cx);
                 });
                 win.draw();
             }
-
             win.simulate_keystroke(shortcut);
             let clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
             assert_eq!(
@@ -3108,8 +2886,6 @@ mod tests {
             );
             clip
         };
-
-        // Assistant paragraph (unfocused + focused composer + ctrl-shift-c).
         let a_unfocused = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-c");
         assert!(a_unfocused.contains("Assistant"), "unexpected assistant slice: {a_unfocused:?}");
         assert!(!win.read(|app, _| app.is_timestamp_expanded(2)), "drag selection must not toggle message timestamp");
@@ -3117,76 +2893,40 @@ mod tests {
         assert_eq!(a_focused, a_unfocused);
         let a_shift = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-shift-c");
         assert_eq!(a_shift, a_unfocused);
-
-        // Code block (unfocused + focused composer).
         let c_unfocused = drag_and_copy(&mut win, "code-txt-ev-2-b1", false, "ctrl-c");
-        assert!(
-            c_unfocused.contains("answer") || c_unfocused.contains("let"),
-            "unexpected code slice: {c_unfocused:?}"
-        );
+        assert!(c_unfocused.contains("answer") || c_unfocused.contains("let"), "bad code slice: {c_unfocused:?}");
         let c_focused = drag_and_copy(&mut win, "code-txt-ev-2-b1", true, "ctrl-c");
         assert_eq!(c_focused, c_unfocused);
-
-        // User bubble text (unfocused + focused composer).
         let u_unfocused = drag_and_copy(&mut win, "u-msg-txt-1", false, "ctrl-c");
         assert!(u_unfocused.contains("User"), "unexpected user slice: {u_unfocused:?}");
-        assert!(
-            !win.read(|app, _| app.is_timestamp_expanded(1)),
-            "drag selection must not toggle user bubble timestamp"
-        );
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(1)), "drag must not toggle user timestamp");
         let u_focused = drag_and_copy(&mut win, "u-msg-txt-1", true, "ctrl-c");
         assert_eq!(u_focused, u_unfocused);
-
-        // Approval card detail body (scroll to bottom first so it clears the composer dock).
         win.update(|app, _, _| app.chat_scroll.scroll_to_bottom());
         win.draw();
         let appr_copy = drag_and_copy(&mut win, "chat-appr-det-3", false, "ctrl-c");
         assert!(appr_copy.contains("cargo"), "unexpected approval slice: {appr_copy:?}");
-
-        // Escape clears the active selection.
         win.simulate_keystroke("escape");
         win.draw();
         assert!(crate::components::markdown::test_active_selection().is_none());
-
-        // Composer with its own selection still copies its own selection on Ctrl+C.
         win.update(|app, window, cx| {
             app.composer_input.update(cx, |inp, cx| {
                 inp.set_value("composer text", cx);
                 inp.select_all(cx);
             });
-            let fh = app.composer_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            focus_input(&app.composer_input, window, cx);
         });
         win.draw();
         win.simulate_keystroke("ctrl-c");
         let comp_clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
         assert_eq!(comp_clip, "composer text");
-
-        // Detail view user bubble + assistant message.
         win.update(|app, window, cx| {
-            let mut d = DetailPageState::new(
+            let mut d = detail_page(
                 DetailKind::Worker("w-copy".into()),
-                false,
                 serde_json::json!({ "name": "CopyWorker", "state": "idle" }),
             );
-            d.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 10,
-                    "t": 1700000010.0,
-                    "type": "user",
-                    "text": "Detail user prompt text"
-                }))
-                .unwrap(),
-            );
-            d.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 11,
-                    "t": 1700000011.0,
-                    "type": "assistant",
-                    "text": "Detail assistant reply text"
-                }))
-                .unwrap(),
-            );
+            d.events.push(event(10, 1700000010.0, "user", "Detail user prompt text"));
+            d.events.push(event(11, 1700000011.0, "assistant", "Detail assistant reply text"));
             app.state.detail = Some(d);
             window.focus(&app.root_focus, cx);
             cx.notify();
@@ -3195,44 +2935,19 @@ mod tests {
         assert!(du.contains("Detail"), "unexpected detail user slice: {du:?}");
         let da = drag_and_copy(&mut win, "det-11-b0", false, "ctrl-c");
         assert!(da.contains("Detail"), "unexpected detail assistant slice: {da:?}");
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn table_and_chart_tool_buttons_use_m3e_connected_group_layout() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-toolsize-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::create_dir_all(&tmp);
-        let data_dir = tmp.clone();
-
-        let mut win = cx.open_window(move |window, cx| {
-            let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
-                window,
-                cx,
-            );
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
-            app.state.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 203,
-                    "t": 1700000002.0,
-                    "type": "assistant",
-                    "text": "| Col | Val |\n|---|---|\n| a | 1 |"
-                }))
-                .unwrap(),
-            );
+        let tmp = TempDir::new("toolsize");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, _| {
+            ready_chat(app);
+            app.state.events.push(event(203, 1700000002.0, "assistant", "| Col | Val |\n|---|---|\n| a | 1 |"));
             app.state.events_rev = 9003;
-            app
         });
         win.draw();
-
         let check_group = |copy_id: &str, expand_id: &str| {
             let copy = crate::components::charts::test_tool_btn_bounds(copy_id)
                 .unwrap_or_else(|| panic!("expected tool button bounds for '{copy_id}'"));
@@ -3247,8 +2962,6 @@ mod tests {
             assert!((gap - 2.0).abs() < 0.01, "expected 2px connected gap, got {gap}");
         };
         check_group("tbl-cp-ev-203-b0", "tbl-exp-ev-203-b0");
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -3259,130 +2972,73 @@ mod tests {
         crate::views::chat::clear_caches();
         let clock = crate::smooth_scroll::TestClockGuard::new();
         let mut cx = TestApp::new();
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-think-scroll-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::create_dir_all(&tmp);
-        let data_dir = tmp.clone();
-
-        let mut win = cx.open_window(move |window, cx| {
-            let mut app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
-                window,
-                cx,
-            );
-            app.state.authenticated = true;
-            app.state.online = true;
-            app.state.connecting = false;
-            app.state.tab = Tab::Chat;
-            app.state.lane = ChatLane::Chat;
+        let tmp = TempDir::new("think-scroll");
+        let mut win = open_app(&mut cx, tmp.as_path(), false, |app, _, _| {
+            ready_chat(app);
             app.state.session.busy = true;
             for i in 1..=60u64 {
-                if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                    "id": i,
-                    "t": 1700000000.0 + i as f64,
-                    "type": if i % 2 == 0 { "assistant" } else { "user" },
-                    "text": format!("History message {i}: {}", "filler text ".repeat(14)),
-                })) {
-                    app.state.events.push(ev);
-                }
+                let kind = if i % 2 == 0 { "assistant" } else { "user" };
+                app.state.events.push(msg(i, kind, format!("History message {i}: {}", "filler text ".repeat(14))));
             }
-            // Live working activity group with many reasoning thoughts + running tool call.
             for idx in 0..20u64 {
                 let id = 61 + idx;
-                if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                    "id": id,
-                    "t": 1700000100.0 + id as f64,
-                    "type": "reasoning",
-                    "turn_id": 99,
-                    "text": format!("Investigating root cause step {idx} in scroll pipeline."),
-                })) {
-                    app.state.events.push(ev);
-                }
+                app.state.events.push(event_extra(
+                    id,
+                    1700000100.0 + id as f64,
+                    "reasoning",
+                    serde_json::json!({ "turn_id": 99, "text": format!("Investigating root cause step {idx} in scroll pipeline.") }),
+                ));
             }
-            if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                "id": 81u64,
-                "t": 1700000181.0,
-                "type": "tool",
-                "turn_id": 99,
-                "tool_id": "t1",
-                "name": "Bash",
-                "summary": "run tests",
-                "cmd": "cargo test",
-            })) {
-                app.state.events.push(ev);
-            }
+            app.state.events.push(event_extra(
+                81,
+                1700000181.0,
+                "tool",
+                serde_json::json!({ "turn_id": 99, "tool_id": "t1", "name": "Bash", "summary": "run tests", "cmd": "cargo test" }),
+            ));
             app.state.last_id = 81;
             app.state.events_rev = 1;
             app.chat_scroll.scroll_to_bottom();
-            app
         });
-
         win.draw();
         win.draw();
         let (max_before, off_before) =
             win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
         assert!((max_before + off_before).abs() <= 2.0, "expected chat at bottom before expand");
-
-        // Expand the live thinking/activity block (id = 61).
         win.update(|app, _, cx| {
             app.state.expanded_activities.insert(61);
             cx.notify();
         });
         win.draw();
         let max_after_expand: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
-        assert!(
-            max_after_expand > max_before + 300.0,
-            "expanding thinking should grow scroll height: before={max_before}, after={max_after_expand}"
-        );
-
-        // Scroll all the way down via mouse wheel while streaming deltas and new thoughts arrive.
+        assert!(max_after_expand > max_before + 300.0, "thinking height before={max_before} after={max_after_expand}");
         let mut prev_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
         let mut prev_max_y: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
         let mut next_ev_id = 82u64;
         for step in 0..24 {
-            win.simulate_event(ScrollWheelEvent {
-                position: point(px(600.0), px(400.0)),
-                delta: ScrollDelta::Lines(point(0.0, -3.0)),
-                modifiers: Default::default(),
-                touch_phase: TouchPhase::Moved,
-            });
+            win.simulate_event(wheel(600.0, 400.0, -3.0));
             if step == 6 {
-                // Completing the running tool removes its live tail box while the expanded group straddles the viewport.
                 let ev_id = next_ev_id;
                 next_ev_id += 1;
                 win.update(|app, _, cx| {
-                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                        "id": ev_id,
-                        "t": 1700000250.0,
-                        "type": "tool_result",
-                        "turn_id": 99,
-                        "tool_id": "t1",
-                        "output": "ok",
-                    })) {
-                        app.state.events.push(ev.clone());
-                        app.state.last_id = ev_id;
-                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                        app.on_chat_event_added(&ev, false, cx);
-                        cx.notify();
-                    }
+                    let ev = event_extra(
+                        ev_id,
+                        1700000250.0,
+                        "tool_result",
+                        serde_json::json!({ "turn_id": 99, "tool_id": "t1", "output": "ok" }),
+                    );
+                    push_live_event(app, ev, cx);
                 });
             } else if step % 3 == 0 {
                 let ev_id = next_ev_id;
                 next_ev_id += 1;
                 win.update(|app, _, cx| {
-                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
-                        "id": ev_id,
-                        "t": 1700000200.0 + ev_id as f64,
-                        "type": "reasoning",
-                        "turn_id": 99,
-                        "text": format!("Additional live thought {ev_id}.\n").repeat(6),
-                    })) {
-                        app.state.events.push(ev.clone());
-                        app.state.last_id = ev_id;
-                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                        app.on_chat_event_added(&ev, false, cx);
-                        cx.notify();
-                    }
+                    let ev = event_extra(
+                        ev_id,
+                        1700000200.0 + ev_id as f64,
+                        "reasoning",
+                        serde_json::json!({ "turn_id": 99, "text": format!("Additional live thought {ev_id}.\n").repeat(6) }),
+                    );
+                    push_live_event(app, ev, cx);
                 });
             }
             if step % 2 == 1 {
@@ -3397,34 +3053,21 @@ mod tests {
                 });
             }
             for _ in 0..3 {
-                clock.advance(Duration::from_millis(16));
-                cx.run_until_parked();
-                win.draw();
+                scroll_tick(&mut win, &mut cx, &clock);
                 let (cur_max_y, cur_off_y) = win.update(|app, _, _| {
                     (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y))
                 });
-                // Offset may move up only when content above shrank and clamped the viewport, never into a bounce.
                 let at_bottom = (cur_max_y + cur_off_y).abs() <= 2.0;
                 let shrink = (prev_max_y - cur_max_y).max(0.0);
-                assert!(
-                    cur_off_y <= prev_off_y + shrink + 2.0 || at_bottom,
-                    "downward scroll bounced back up away from bottom at step={step}: prev={prev_off_y}, cur={cur_off_y}, prev_max={prev_max_y}, max={cur_max_y}"
-                );
+                assert!(cur_off_y <= prev_off_y + shrink + 2.0 || at_bottom, "bounce at step={step}");
                 prev_off_y = cur_off_y;
                 prev_max_y = cur_max_y;
             }
         }
-
-        // Let the final downward glide settle and confirm we stay pinned at the very bottom.
         for _ in 0..40 {
-            clock.advance(Duration::from_millis(16));
-            cx.run_until_parked();
-            win.draw();
+            scroll_tick(&mut win, &mut cx, &clock);
             let cur_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
-            assert!(
-                cur_off_y <= prev_off_y + 2.0,
-                "settling downward scroll bounced back up: prev={prev_off_y}, cur={cur_off_y}"
-            );
+            assert!(cur_off_y <= prev_off_y + 2.0, "settle bounce at {cur_off_y}");
             prev_off_y = cur_off_y;
             if !crate::smooth_scroll::has_active() {
                 break;
@@ -3437,40 +3080,20 @@ mod tests {
             (max_end + off_end).abs() <= 4.0 && pinned_end,
             "expected expanded thinking live-scroll to reach and stay at bottom: max={max_end}, off={off_end}, pinned={pinned_end}"
         );
-
-        // Also verify Worker Detail (#spage) expanded thinking + live delta scroll-to-bottom without bouncing.
         win.update(|app, _, cx| {
-            let mut d = DetailPageState::new(
+            let mut d = detail_page(
                 DetailKind::Worker("w-think".into()),
-                false,
                 serde_json::json!({ "name": "worker-think", "state": "running" }),
             );
             d.loading = false;
-            d.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 1,
-                    "t": 1700000001.0,
-                    "type": "task",
-                    "text": "Investigate scroll bounce"
-                }))
-                .unwrap(),
-            );
-            d.events.push(
-                EventRecord::from_value(serde_json::json!({
-                    "id": 2,
-                    "t": 1700000002.0,
-                    "type": "reasoning",
-                    "text": "Deep worker thinking line.\n".repeat(60)
-                }))
-                .unwrap(),
-            );
+            d.events.push(event(1, 1700000001.0, "task", "Investigate scroll bounce"));
+            d.events.push(event(2, 1700000002.0, "reasoning", "Deep worker thinking line.\n".repeat(60)));
             app.state.detail = Some(d);
             app.detail_scroll.scroll_to_bottom();
             cx.notify();
         });
         win.draw();
         win.draw();
-        // Expand the worker detail activity group ("act-2").
         win.update(|app, _, cx| {
             let mut h = DefaultHasher::new();
             "act-2".hash(&mut h);
@@ -3480,47 +3103,34 @@ mod tests {
         win.draw();
         let mut prev_det_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
         for step in 0..20 {
-            win.simulate_event(ScrollWheelEvent {
-                position: point(px(600.0), px(400.0)),
-                delta: ScrollDelta::Lines(point(0.0, -3.0)),
-                modifiers: Default::default(),
-                touch_phase: TouchPhase::Moved,
-            });
+            win.simulate_event(wheel(600.0, 400.0, -3.0));
             win.update(|app, _, cx| {
                 app.on_worker_delta("w-think", &format!("Worker stream line {step}.\n"), cx);
                 cx.notify();
             });
             for _ in 0..3 {
-                clock.advance(Duration::from_millis(16));
-                cx.run_until_parked();
-                win.draw();
+                scroll_tick(&mut win, &mut cx, &clock);
                 let cur_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
-                assert!(
-                    cur_y <= prev_det_y + 2.0,
-                    "detail downward scroll bounced up at step={step}: prev={prev_det_y}, cur={cur_y}"
-                );
+                assert!(cur_y <= prev_det_y + 2.0, "detail bounce at step={step}");
                 prev_det_y = cur_y;
             }
         }
-        for _ in 0..40 {
-            clock.advance(Duration::from_millis(16));
-            cx.run_until_parked();
-            win.draw();
-            if !crate::smooth_scroll::has_active() {
-                break;
-            }
-        }
+        settle_scroll(&mut win, &mut cx, &clock, 40);
         let (det_max, det_off) = win
             .update(|app, _, _| (f32::from(app.detail_scroll.max_offset().y), f32::from(app.detail_scroll.offset().y)));
-        assert!(
-            (det_max + det_off).abs() <= 4.0,
-            "expected detail view to settle at bottom: max={det_max}, off={det_off}"
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!((det_max + det_off).abs() <= 4.0, "detail settle max={det_max} off={det_off}");
     }
 
     type RecordedRequest = (String, String, Option<String>);
+
+    fn write_http(stream: &mut std::net::TcpStream, status: &str, content_type: &str, extra_headers: &str, body: &str) {
+        use std::io::Write;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
 
     struct MockAuthServer {
         base: String,
@@ -3534,7 +3144,6 @@ mod tests {
             use std::io::{Read, Write};
             use std::net::TcpListener;
             use std::sync::atomic::AtomicBool;
-
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auth server");
             let addr = listener.local_addr().expect("mock server local addr");
             listener.set_nonblocking(true).expect("set nonblocking");
@@ -3543,7 +3152,6 @@ mod tests {
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_bg = shutdown.clone();
             let logged_out = Arc::new(AtomicBool::new(false));
-
             let handle = std::thread::spawn(move || {
                 let mut workers = Vec::new();
                 while !shutdown_bg.load(Ordering::Relaxed) {
@@ -3588,42 +3196,29 @@ mod tests {
                                     k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_string())
                                 });
                                 reqs.lock().unwrap().push((method.clone(), path.clone(), cookie.clone()));
-
                                 let is_authed =
                                     !lo.load(Ordering::Relaxed) && cookie.as_deref() == Some(expected_cookie);
-
                                 if method == "POST" && path == "/api/auth/password" {
                                     lo.store(false, Ordering::Relaxed);
-                                    let body = r#"{"ok":true}"#;
-                                    let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: {expected_cookie}; HttpOnly; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                        body.len()
-                                    );
-                                    let _ = stream.write_all(resp.as_bytes());
+                                    let headers = format!("Set-Cookie: {expected_cookie}; HttpOnly; Path=/\r\n");
+                                    write_http(&mut stream, "200 OK", "application/json", &headers, r#"{"ok":true}"#);
                                     return;
                                 }
-
                                 if !is_authed {
-                                    let body = r#"{"error":"unauthorized"}"#;
-                                    let resp = format!(
-                                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                        body.len()
+                                    write_http(
+                                        &mut stream,
+                                        "401 Unauthorized",
+                                        "application/json",
+                                        "",
+                                        r#"{"error":"unauthorized"}"#,
                                     );
-                                    let _ = stream.write_all(resp.as_bytes());
                                     return;
                                 }
-
                                 if method == "POST" && path == "/api/auth/logout" {
                                     lo.store(true, Ordering::Relaxed);
-                                    let body = r#"{"ok":true}"#;
-                                    let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                        body.len()
-                                    );
-                                    let _ = stream.write_all(resp.as_bytes());
+                                    write_http(&mut stream, "200 OK", "application/json", "", r#"{"ok":true}"#);
                                     return;
                                 }
-
                                 if path.starts_with("/api/stream") {
                                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\n\n";
                                     let _ = stream.write_all(resp.as_bytes());
@@ -3634,7 +3229,6 @@ mod tests {
                                     }
                                     return;
                                 }
-
                                 let body = if path.starts_with("/api/history") {
                                     r#"{"events":[],"last":0,"name":"TestSeimei","state":{"connected":true,"busy":false}}"#
                                 } else if path == "/api/auth/me" {
@@ -3642,11 +3236,7 @@ mod tests {
                                 } else {
                                     r#"{}"#
                                 };
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                let _ = stream.write_all(resp.as_bytes());
+                                write_http(&mut stream, "200 OK", "application/json", "", body);
                             }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3659,10 +3249,8 @@ mod tests {
                     let _ = w.join();
                 }
             });
-
             MockAuthServer { base: format!("http://{addr}"), requests, shutdown, handle: Some(handle) }
         }
-
         fn requests(&self) -> Vec<(String, String, Option<String>)> {
             self.requests.lock().unwrap().clone()
         }
@@ -3694,35 +3282,23 @@ mod tests {
     fn boot_auto_login_restores_saved_session_and_sends_cookie_header() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let server = MockAuthServer::start("seimei=persisted-tok");
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-autologin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = TempDir::new("autologin");
         let saved = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=persisted-tok".into()) };
-        cache::save_session(&tmp, &saved).unwrap();
-
+        cache::save_session(tmp.as_path(), &saved).unwrap();
         let mut cx = TestApp::new();
-        let data_dir = tmp.clone();
         let expected_base = server.base.clone();
-        let win = cx.open_window(move |window, cx| {
-            let app = SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
-                window,
-                cx,
-            );
+        let win = open_app(&mut cx, tmp.as_path(), true, |app, _, cx| {
             assert_eq!(app.login_server_input.read(cx).value(), expected_base);
             assert!(app.state.authenticated);
             assert!(app.state.connecting);
             assert!(app.client.is_some());
-            app
         });
-
         let settled = pump_until(&mut cx, || {
             win.read(|app, _| app.state.online && !app.state.connecting && app.state.auth_enabled)
         });
         assert!(settled, "expected saved session auto-login to complete bootstrap");
         assert_eq!(win.read(|app, _| app.state.brand.clone()), "TestSeimei");
         assert!(win.read(|app, _| app.state.auth_error.is_none()));
-
         let reqs = server.requests();
         assert!(
             reqs.iter().any(|(m, p, c)| m == "GET"
@@ -3730,41 +3306,22 @@ mod tests {
                 && c.as_deref() == Some("seimei=persisted-tok")),
             "expected GET /api/history with saved Cookie header, got: {reqs:?}"
         );
-        assert!(
-            !reqs.iter().any(|(_, p, _)| p == "/api/auth/password"),
-            "auto-login must not prompt or post password, got: {reqs:?}"
-        );
-        assert_eq!(cache::load_saved_session(&tmp), Some(saved));
-
-        drop(win);
-        drop(server);
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!reqs.iter().any(|(_, p, _)| p == "/api/auth/password"), "auto-login posted password: {reqs:?}");
+        assert_eq!(cache::load_saved_session(tmp.as_path()), Some(saved));
     }
 
     #[test]
     fn boot_with_expired_saved_session_clears_file_and_returns_to_login() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let server = MockAuthServer::start("seimei=fresh-tok");
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-expired-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = TempDir::new("expired");
         let stale = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=expired-tok".into()) };
-        cache::save_session(&tmp, &stale).unwrap();
-
+        cache::save_session(tmp.as_path(), &stale).unwrap();
         let mut cx = TestApp::new();
-        let data_dir = tmp.clone();
-        let mut win = cx.open_window(move |window, cx| {
-            SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
-                window,
-                cx,
-            )
-        });
-
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |_, _, _| {});
         let fell_back = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
         assert!(fell_back, "expected 401 on boot to reset back to login screen");
         win.draw();
-
         let (srv_val, pw_focused, has_client, connecting, has_err) = win.update(|app, window, cx| {
             (
                 app.login_server_input.read(cx).value().to_string(),
@@ -3779,82 +3336,55 @@ mod tests {
         assert!(!has_client);
         assert!(!connecting);
         assert!(has_err);
-        assert_eq!(cache::load_saved_session(&tmp), None, "expired session.json must be removed on 401");
-
-        // Verify no retry loop runs after falling back to login.
+        assert_eq!(cache::load_saved_session(tmp.as_path()), None, "expired session.json must be removed on 401");
         std::thread::sleep(Duration::from_millis(50));
         cx.run_until_parked();
         let history_hits = server.requests().iter().filter(|(_, p, _)| p.starts_with("/api/history")).count();
         assert_eq!(history_hits, 1, "expired session must not retry /api/history in a loop");
-
-        drop(win);
-        drop(server);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn password_login_persists_session_and_logout_or_sse_401_clears_it() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let server = MockAuthServer::start("seimei=login-tok");
-        let tmp = std::env::temp_dir().join(format!("seimei-gpui-logout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
+        let tmp = TempDir::new("logout");
         let mut cx = TestApp::new();
-        let data_dir = tmp.clone();
-        let mut win = cx.open_window(move |window, cx| {
-            SeimeiApp::new(
-                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
-                window,
-                cx,
-            )
-        });
-
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |_, _, _| {});
         assert!(!win.read(|app, _| app.state.authenticated));
         assert!(win.read(|app, _| app.client.is_none()));
-
         let base = server.base.clone();
         win.update(|app, window, cx| {
             app.login_server_input.update(cx, |i, cx| i.set_value(base, cx));
             app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
             app.submit_password_login(window, cx);
         });
-
         let logged_in = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
         assert!(logged_in, "expected password login to authenticate and finish bootstrap");
-
         let expected = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=login-tok".into()) };
-        assert_eq!(cache::load_saved_session(&tmp), Some(expected.clone()));
-        let raw_file = std::fs::read_to_string(cache::session_file_path(&tmp)).unwrap();
+        assert_eq!(cache::load_saved_session(tmp.as_path()), Some(expected.clone()));
+        let raw_file = std::fs::read_to_string(cache::session_file_path(tmp.as_path())).unwrap();
         assert!(!raw_file.contains("super-secret-pw"), "plaintext password must never be written to session.json");
         assert!(win.read(|app, cx| app.login_password_input.read(cx).value().is_empty()));
-
-        // SSE StreamStatus::Unauthorized clears the saved session and returns to login.
         win.update(|app, _, cx| {
             app.handle_stream_event(StreamEvent::Status(StreamStatus::Unauthorized), cx);
         });
         assert!(!win.read(|app, _| app.state.authenticated));
-        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert_eq!(cache::load_saved_session(tmp.as_path()), None);
         assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
-
-        // Log back in and verify explicit logout calls /api/auth/logout and clears session.json.
         win.update(|app, window, cx| {
             app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
             app.submit_password_login(window, cx);
         });
         let relogged = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
         assert!(relogged);
-        assert_eq!(cache::load_saved_session(&tmp), Some(expected));
-
+        assert_eq!(cache::load_saved_session(tmp.as_path()), Some(expected));
         win.update(|app, _, cx| {
             app.run_confirm_action(ConfirmAction::Logout, cx);
         });
-        // Saved session is cleared immediately even before the logout HTTP round-trip completes.
-        assert_eq!(cache::load_saved_session(&tmp), None);
-
+        assert_eq!(cache::load_saved_session(tmp.as_path()), None);
         let logged_out = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
         assert!(logged_out, "expected explicit logout to reset auth state");
-        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert_eq!(cache::load_saved_session(tmp.as_path()), None);
         assert!(win.read(|app, _| app.client.is_none()));
         assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
         assert!(
@@ -3864,10 +3394,6 @@ mod tests {
                 .any(|(m, p, c)| m == "POST" && p == "/api/auth/logout" && c.as_deref() == Some("seimei=login-tok")),
             "expected POST /api/auth/logout with session cookie"
         );
-
-        drop(win);
-        drop(server);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -3880,5 +3406,25 @@ mod tests {
 
     fn ui_state_defaults_projects_title_check() -> String {
         Tab::from_slug("threads").title("seimei")
+    }
+
+    #[test]
+    fn sse_reset_replay_restores_has_more_from_earliest_replayed_id() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("reset-replay");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, cx| {
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.handle_stream_event(StreamEvent::Reset, cx);
+            assert!(!app.state.chat_has_more);
+            for id in [100u64, 101u64, 102u64] {
+                let ev = msg(id, "assistant", format!("replayed {id}"));
+                app.handle_stream_event(StreamEvent::Stored(ev), cx);
+            }
+            assert_eq!(app.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).min(), Some(100));
+            assert!(app.state.chat_has_more, "first replayed id > 1 must keep Load earlier reachable");
+        });
+        win.draw();
     }
 }

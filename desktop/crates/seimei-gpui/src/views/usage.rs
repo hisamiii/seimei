@@ -10,8 +10,9 @@ use seimei_client::format::{
 use serde_json::Value;
 
 use super::{
-    apply_ugrp_btn_radii, apply_ugrp_seg_radii, apply_ugrp_seg_stateful, error_text as u_error_text, icon_tile,
-    icon_tile_round, page_scroll, scope_toggle, status_card, tone_text, ugrp_seg_radii, warn_text as u_warn_text,
+    LayoutExt, apply_ugrp_btn_radii, apply_ugrp_seg_radii, apply_ugrp_seg_stateful, error_text as u_error_text,
+    icon_tile, icon_tile_round, page_scroll, scope_toggle, section_title, status_card, tabular_small, tabular_text,
+    tone_text, ugrp_seg_radii, v_stack, warn_text as u_warn_text,
 };
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
@@ -137,6 +138,103 @@ fn sessions_for<'a>(today: &'a Value, harness: &str, week: bool) -> Vec<&'a Valu
     }
 }
 
+fn ugrp_toggle_shell(
+    id: impl Into<String>,
+    idx: usize,
+    open_flags: &[bool],
+    interactive: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let is_open = open_flags.get(idx).copied().unwrap_or(false);
+    let id = ElementId::Name(SharedString::from(id.into()));
+    let mut btn = apply_ugrp_btn_radii(div().id(id).w_full().bg(t.container), idx, open_flags, is_open);
+    if interactive {
+        let hover = state_layer_hover(t.text, t.container);
+        let press = state_layer_press(t.text, t.container);
+        btn = btn
+            .cursor_pointer()
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press));
+        if !is_reduced_motion() {
+            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+        }
+    }
+    btn
+}
+
+fn ugrp_toggle_row(
+    id: impl Into<String>,
+    idx: usize,
+    open_flags: &[bool],
+    interactive: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    ugrp_toggle_shell(id, idx, open_flags, interactive, t).flex().items_center().gap(px(12.0))
+}
+
+fn ugrp_toggle_bar(id: impl Into<String>, idx: usize, open_flags: &[bool], t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    ugrp_toggle_row(id, idx, open_flags, true, t)
+        .min_h(px(56.0))
+        .pl(px(20.0))
+        .pr(px(16.0))
+        .py(px(12.0))
+        .justify_between()
+}
+
+fn ugrp_seg_shell(id: impl Into<String>, idx: usize, open_flags: &[bool], t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    apply_ugrp_seg_stateful(
+        div().id(ElementId::Name(SharedString::from(id.into()))).w_full().bg(t.container).flex().flex_col(),
+        idx,
+        open_flags,
+        is_reduced_motion(),
+    )
+}
+
+fn section_bar(label: Div, right: Div) -> Div {
+    div().w_full().pl(px(16.0)).pr(px(4.0)).between_gap(12.0).child(label).child(right)
+}
+
+fn stat_col(label: impl Into<String>, value: Div, align_end: bool, t: &SeimeiTheme) -> Div {
+    let col = div()
+        .col()
+        .child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(t.text_3).child(label.into()))
+        .child(value);
+    if align_end { col.items_end() } else { col }
+}
+
+fn hero_foot(left: Div, right: Option<Div>, t: &SeimeiTheme) -> Div {
+    let mut foot = div()
+        .w_full()
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(t.outline.with_alpha(0.22))
+        .baseline_between(12.0)
+        .child(left);
+    if let Some(right) = right {
+        foot = foot.child(right);
+    }
+    foot
+}
+
+fn set_sessions_week(app: &mut SeimeiApp, week: bool, cx: &mut Context<SeimeiApp>) {
+    if app.state.usage_sessions_week == week {
+        return;
+    }
+    app.state.usage_sessions_week = week;
+    app.state.usage_open_session = None;
+    app.state.usage_show_all_sessions = false;
+    cx.notify();
+}
+
+fn set_cache_week(app: &mut SeimeiApp, week: bool, cx: &mut Context<SeimeiApp>) {
+    if app.state.usage_cache_week == week {
+        return;
+    }
+    app.state.usage_cache_week = week;
+    cx.notify();
+}
+
 /// Renders the Usage view with responsive 2-column vs 4-column detail grids at `<= 390px`.
 pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
     let t = &app.theme;
@@ -150,10 +248,9 @@ pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Co
         week_label_for(app.state.usage.as_ref(), app.state.usage_today.as_ref(), app.state.cost.as_ref(), &selected);
 
     if harnesses.len() > 1 {
-        let mut picker = div().w_full().flex().gap(px(2.0));
-        for (i, (h, label)) in harnesses.iter().enumerate() {
-            let h_click = h.clone();
-            picker = picker.child(
+        let picker =
+            div().w_full().flex().gap(px(2.0)).children(harnesses.iter().enumerate().map(|(i, (h, label))| {
+                let h_click = h.clone();
                 segmented_button(
                     ElementId::Name(SharedString::from(format!("uh-{h}"))),
                     label.clone(),
@@ -163,11 +260,8 @@ pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Co
                     t.container,
                     t,
                 )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.set_usage_harness(h_click.clone(), cx);
-                })),
-            );
-        }
+                .on_click(cx.listener(move |app, _, _, cx| app.set_usage_harness(h_click.clone(), cx)))
+            }));
         content = content.child(picker);
     }
 
@@ -194,19 +288,12 @@ pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Co
             None => ("Calculating usage\u{2026}".to_string(), false),
         };
         content = content.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div().px(px(16.0)).child(
-                        M3Type::TITLE_SM
-                            .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2))
-                            .child("API-equivalent"),
-                    ),
-                )
-                .child(status_card(msg, is_err, u_error_text(t), t)),
+            v_stack(8.0).child(div().px(px(16.0)).child(section_title("API-equivalent", t))).child(status_card(
+                msg,
+                is_err,
+                u_error_text(t),
+                t,
+            )),
         );
     }
 
@@ -244,46 +331,44 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
             if let Some(ws) = p["windows"].as_array() {
                 primary_windows = ws.clone();
             }
-            for (i, pool) in pool_list.iter().enumerate() {
-                if i != primary_idx {
-                    extra_pools.push(pool);
-                }
-            }
+            extra_pools =
+                pool_list.iter().enumerate().filter(|(i, _)| *i != primary_idx).map(|(_, pool)| pool).collect();
         } else if let Some(windows) = info["windows"].as_object() {
-            let mut keys: Vec<&str> = Vec::new();
-            for key in ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"] {
-                if windows.contains_key(key) {
-                    keys.push(key);
-                }
-            }
+            let mut keys: Vec<&str> = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
+                .into_iter()
+                .filter(|k| windows.contains_key(*k))
+                .collect();
             for k in windows.keys() {
                 if !keys.contains(&k.as_str()) {
                     keys.push(k.as_str());
                 }
             }
-            for k in keys {
-                let mut w = windows[k].clone();
-                if w["label"].as_str().is_none() {
-                    let lbl = match k {
-                        "five_hour" => "5-hour",
-                        "seven_day" => "Weekly",
-                        "seven_day_opus" => "Weekly (Opus)",
-                        "seven_day_sonnet" => "Weekly (Sonnet)",
-                        other => other,
-                    };
-                    w["label"] = Value::String(lbl.into());
-                }
-                primary_windows.push(w);
-            }
+            primary_windows = keys
+                .into_iter()
+                .map(|k| {
+                    let mut w = windows[k].clone();
+                    if w["label"].as_str().is_none() {
+                        let lbl = match k {
+                            "five_hour" => "5-hour",
+                            "seven_day" => "Weekly",
+                            "seven_day_opus" => "Weekly (Opus)",
+                            "seven_day_sonnet" => "Weekly (Sonnet)",
+                            other => other,
+                        };
+                        w["label"] = Value::String(lbl.into());
+                    }
+                    w
+                })
+                .collect();
         }
     }
 
-    let mut sec = div().w_full().flex().flex_col().gap(px(8.0));
+    let mut sec = v_stack(8.0);
     if let Some(name) = primary_name {
         sec = sec.child(div().px(px(16.0)).child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child(name)));
     }
 
-    let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
+    let mut grp = v_stack(2.0);
     if primary_windows.is_empty() {
         let (msg, is_err) = if app.state.usage.is_some() {
             ("No quota readings for this harness yet".to_string(), false)
@@ -298,13 +383,11 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
         let open_flags: Vec<bool> = (0..total)
             .map(|idx| {
                 if idx < primary_windows.len() {
-                    false
-                } else {
-                    let pool = extra_pools[idx - primary_windows.len()];
-                    let pname = pool["name"].as_str().unwrap_or("");
-                    app.state.usage_open_extra_pools
-                        || app.state.usage_open_sections.contains(&format!("pool:{harness}:{pname}"))
+                    return false;
                 }
+                let pname = extra_pools[idx - primary_windows.len()]["name"].as_str().unwrap_or("");
+                app.state.usage_open_extra_pools
+                    || app.state.usage_open_sections.contains(&format!("pool:{harness}:{pname}"))
             })
             .collect();
 
@@ -321,99 +404,56 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
             let is_open = open_flags[idx];
             let p_windows = pool["windows"].as_array();
 
-            let mut head_tx = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
-                M3Type::TITLE_SM
-                    .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2))
-                    .child(pname.clone()),
-            );
+            let mut head_tx =
+                div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(section_title(pname.clone(), t));
 
             if !is_open
                 && let Some(ws) = p_windows
                 && !ws.is_empty()
             {
-                let mut sums = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_baseline()
-                    .gap(px(14.0))
-                    .font(tabular_font())
-                    .text_size(px(12.0))
-                    .line_height(px(16.0));
-                for w in ws {
-                    let u = w["utilization"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
-                    let lbl = w["label"].as_str().unwrap_or("").to_lowercase();
-                    sums = sums.child(div().text_color(t.text_3).child(format!("{} {lbl}", fmt_pct(u))));
-                }
-                head_tx = head_tx.child(sums);
+                head_tx =
+                    head_tx.child(tabular_small(div().flex().flex_wrap().items_baseline().gap(px(14.0))).children(
+                        ws.iter().map(|w| {
+                            let u = w["utilization"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+                            let lbl = w["label"].as_str().unwrap_or("").to_lowercase();
+                            div().text_color(t.text_3).child(format!("{} {lbl}", fmt_pct(u)))
+                        }),
+                    ));
             }
 
-            let hover = state_layer_hover(t.text, t.container);
-            let press = state_layer_press(t.text, t.container);
-            let mut btn = apply_ugrp_btn_radii(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("upool-{ei}-{pname}"))))
-                    .w_full()
-                    .min_h(px(56.0))
-                    .py(px(12.0))
-                    .pl(px(20.0))
-                    .pr(px(16.0))
-                    .bg(t.container),
-                idx,
-                &open_flags,
-                is_open,
-            )
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.state.usage_open_extra_pools = false;
-                if !app.state.usage_open_sections.remove(&toggle_key) {
-                    app.state.usage_open_sections.insert(toggle_key.clone());
-                }
-                cx.notify();
-            }))
-            .child(head_tx)
-            .child(animated_chevron(
-                format!("uch-pool-{harness}-{pname}"),
-                is_open,
-                20.0,
-                t.text_3,
-                app.freeze_motion,
-            ));
-            if !reduced {
-                btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-            }
+            let btn = ugrp_toggle_bar(format!("upool-{ei}-{pname}"), idx, &open_flags, t)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.state.usage_open_extra_pools = false;
+                    if !app.state.usage_open_sections.remove(&toggle_key) {
+                        app.state.usage_open_sections.insert(toggle_key.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(head_tx)
+                .child(animated_chevron(
+                    format!("uch-pool-{harness}-{pname}"),
+                    is_open,
+                    20.0,
+                    t.text_3,
+                    app.freeze_motion,
+                ));
 
-            let mut seg = apply_ugrp_seg_stateful(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("upool-seg-{ei}-{pname}"))))
-                    .w_full()
-                    .bg(t.container)
-                    .flex()
-                    .flex_col(),
-                idx,
-                &open_flags,
-                reduced,
-            )
-            .child(btn);
+            let mut seg = ugrp_seg_shell(format!("upool-seg-{ei}-{pname}"), idx, &open_flags, t).child(btn);
             if is_open && let Some(ws) = p_windows {
                 let (_, bot) = ugrp_seg_radii(idx, &open_flags);
-                let mut body = div().w_full().border_t_1().border_color(t.outline.with_alpha(0.22)).flex().flex_col();
-                for (wi, w) in ws.iter().enumerate() {
-                    let bar_key = format!("uq-e-{pname}-{wi}");
-                    let mut row = render_quota_row(w, true, now, bar_key, app.freeze_motion, t);
-                    if wi > 0 {
-                        row = row.border_t_1().border_color(t.outline.with_alpha(0.18));
-                    }
-                    if wi + 1 == ws.len() {
-                        row = row.rounded_bl(px(bot)).rounded_br(px(bot));
-                    }
-                    body = body.child(row);
-                }
+                let body = div().w_full().border_t_1().border_color(t.outline.with_alpha(0.22)).col().children(
+                    ws.iter().enumerate().map(|(wi, w)| {
+                        let bar_key = format!("uq-e-{pname}-{wi}");
+                        let mut row = render_quota_row(w, true, now, bar_key, app.freeze_motion, t);
+                        if wi > 0 {
+                            row = row.border_t_1().border_color(t.outline.with_alpha(0.18));
+                        }
+                        if wi + 1 == ws.len() {
+                            row = row.rounded_bl(px(bot)).rounded_br(px(bot));
+                        }
+                        row
+                    }),
+                );
                 seg = seg.child(body);
             }
 
@@ -426,14 +466,12 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
     let updated = h_obj.and_then(|info| info["updated"].as_f64()).unwrap_or(0.0);
     let has_stale_win = primary_windows.iter().any(|w| w["stale"].as_bool() == Some(true));
     let is_stale = updated > 0.0 && (now - updated > STALE_SEC || has_stale_win);
-    let updated_txt = if updated > 0.0 {
-        if is_stale {
-            format!("Updated {} (stale)", clock_local(updated))
-        } else {
-            format!("Updated {}", clock_local(updated))
-        }
-    } else {
+    let updated_txt = if updated <= 0.0 {
         String::new()
+    } else if is_stale {
+        format!("Updated {} (stale)", clock_local(updated))
+    } else {
+        format!("Updated {}", clock_local(updated))
     };
     let show_session_turns = h_obj.is_some_and(|info| {
         updated > 0.0 && info["source"].as_str().map(|s| s.is_empty()).unwrap_or(info["source"].is_null())
@@ -442,8 +480,7 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
     let refreshing = app.state.usage_refreshing;
     let mut refresh_btn = div()
         .id("usage-refresh")
-        .px(px(8.0))
-        .py(px(4.0))
+        .pad_xy(8.0, 4.0)
         .rounded_full()
         .bg(t.primary.with_alpha(0.0))
         .text_color(if refreshing { t.text_3 } else { t.primary })
@@ -463,21 +500,14 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
         }
     }
 
-    let mut foot = div()
-        .w_full()
-        .mt(px(2.0))
-        .px(px(16.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .font(tabular_font())
-        .text_size(px(12.0))
-        .line_height(px(16.0))
-        .text_color(t.text_3)
-        .child(
-            div().when(is_stale, |el| el.text_color(u_warn_text(t)).font_weight(FontWeight::MEDIUM)).child(updated_txt),
-        );
+    let mut foot =
+        tabular_small(div().w_full().mt(px(2.0)).px(px(16.0)).flex().items_center().justify_between().gap(px(12.0)))
+            .text_color(t.text_3)
+            .child(
+                div()
+                    .when(is_stale, |el| el.text_color(u_warn_text(t)).font_weight(FontWeight::MEDIUM))
+                    .child(updated_txt),
+            );
     if show_session_turns {
         foot = foot.child("From session turns");
     }
@@ -487,14 +517,7 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
     if app.state.usage.is_some()
         && let Some(err) = &app.state.usage_error
     {
-        sec = sec.child(
-            div()
-                .px(px(16.0))
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(u_error_text(t))
-                .child(format!("Couldn't refresh quota: {err}")),
-        );
+        sec = sec.child(div().px(px(16.0)).caption(u_error_text(t)).child(format!("Couldn't refresh quota: {err}")));
     }
 
     sec
@@ -561,62 +584,33 @@ fn render_quota_row(
         .pb(px(16.0))
         .px(px(20.0))
         .bg(bg)
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
+        .col_gap(10.0)
         .child(
             div()
-                .flex()
-                .items_baseline()
-                .justify_between()
-                .gap(px(12.0))
+                .baseline_between(12.0)
                 .child(
                     M3Type::TITLE_MD
                         .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(title_fg))
                         .child(label.to_string()),
                 )
                 .when(!proj_text.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .font_weight(if proj_emph { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(proj_color)
-                            .child(proj_text.to_string()),
-                    )
+                    el.child(tabular_text(
+                        proj_text.to_string(),
+                        12.0,
+                        Some(16.0),
+                        proj_color,
+                        if proj_emph { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM },
+                    ))
                 }),
         )
         .child(
             div()
-                .flex()
-                .items_baseline()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .font(tabular_font())
-                        .text_size(px(pct_sz))
-                        .line_height(px(pct_lh))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pct_fg)
-                        .child(fmt_pct(util)),
-                )
+                .baseline_gap(6.0)
+                .child(tabular_text(fmt_pct(util), pct_sz, Some(pct_lh), pct_fg, FontWeight::SEMIBOLD))
                 .child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(sub_fg).child("used")),
         )
         .child(bar)
-        .child(
-            div()
-                .flex()
-                .items_baseline()
-                .justify_between()
-                .gap(px(12.0))
-                .font(tabular_font())
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(sub_fg)
-                .child(reset_left)
-                .child(reset_right),
-        )
+        .child(div().baseline_between(12.0).font(tabular_font()).caption(sub_fg).child(reset_left).child(reset_right))
 }
 
 fn render_session_tile(app: &SeimeiApp, s: &Value) -> gpui::AnyElement {
@@ -661,28 +655,14 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
 
     let cache_row = div()
         .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(M3Shape::MD))
-        .bg(cache_bg)
+        .card_box(14.0, 10.0, M3Shape::MD, cache_bg)
         .text_color(cache_fg)
-        .flex()
-        .items_baseline()
-        .justify_between()
-        .gap(px(12.0))
+        .baseline_between(12.0)
         .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).child("Cache hit"))
         .child(
             div()
-                .flex()
-                .items_baseline()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .font(tabular_font())
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(cache_pct.to_string()),
-                )
+                .baseline_gap(8.0)
+                .child(tabular_text(cache_pct.to_string(), 14.0, None, cache_fg, FontWeight::SEMIBOLD))
                 .when(c_tone != "ok", |el| {
                     el.child(div().text_size(px(12.0)).text_color(cache_fg.with_alpha(0.85)).child("low caching"))
                 }),
@@ -695,30 +675,14 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
         ("Cache write", if cw > 0 { fmt_tokens(cw) } else { "0".into() }),
         ("Output", fmt_tokens(s["output"].as_u64().unwrap_or(0))),
     ];
-    let mut tok_grid = div().w_full().grid().gap(px(8.0));
-    tok_grid = if narrow { tok_grid.grid_cols(2) } else { tok_grid.grid_cols(4) };
-    for (lbl, val) in cells {
-        tok_grid = tok_grid.child(
+    let tok_grid =
+        div().w_full().grid().gap(px(8.0)).grid_cols(if narrow { 2 } else { 4 }).children(cells.map(|(lbl, val)| {
             div()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(M3Shape::SM))
-                .bg(t.container_high)
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .card_box(10.0, 8.0, M3Shape::SM, t.container_high)
+                .col_gap(2.0)
                 .child(div().text_size(px(11.0)).line_height(px(14.0)).text_color(t.text_3).child(lbl))
-                .child(
-                    div()
-                        .font(tabular_font())
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text)
-                        .child(val),
-                ),
-        );
-    }
+                .child(tabular_text(val, 14.0, Some(20.0), t.text, FontWeight::SEMIBOLD))
+        }));
 
     let effort = s["effort"].as_str().filter(|v| !v.is_empty() && *v != "default");
     let ctx = s["context"].as_str().filter(|v| !v.is_empty()).map(|c| format!("{c} ctx"));
@@ -743,24 +707,19 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
         facts.push(("Folder", home_path(v), true));
     }
 
-    let mut kv = div().w_full().flex().flex_col().gap(px(6.0));
-    for (k, v, is_mono) in facts {
+    let kv = v_stack(6.0).children(facts.into_iter().map(|(k, v, is_mono)| {
         let mut val_div = div().flex_1().min_w_0().text_color(t.text).truncate();
         val_div = if is_mono {
             val_div.font(mono_font()).text_size(px(12.0)).line_height(px(20.0))
         } else {
             val_div.font(tabular_font()).text_size(px(13.0)).line_height(px(18.0))
         };
-        kv = kv.child(
-            div()
-                .w_full()
-                .flex()
-                .items_baseline()
-                .gap(px(12.0))
-                .child(div().w(px(76.0)).flex_none().text_size(px(12.0)).text_color(t.text_3).child(k))
-                .child(val_div.child(v)),
-        );
-    }
+        div()
+            .w_full()
+            .baseline_gap(12.0)
+            .child(div().w(px(76.0)).flex_none().text_size(px(12.0)).text_color(t.text_3).child(k))
+            .child(val_div.child(v))
+    }));
 
     let who = s["who"].as_str().unwrap_or("");
     let worker_id = s["worker_id"].as_str().filter(|v| !v.is_empty()).map(String::from);
@@ -781,11 +740,8 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
         .w_full()
         .border_t_1()
         .border_color(t.outline.with_alpha(0.18))
-        .px(px(16.0))
-        .py(px(14.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
+        .pad_xy(16.0, 14.0)
+        .col_gap(12.0)
         .child(cache_row)
         .child(tok_grid)
         .child(kv);
@@ -798,14 +754,11 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
             .id(ElementId::Name(SharedString::from(format!("us-open-{sid}"))))
             .h(px(36.0))
             .px(px(16.0))
-            .rounded(px(18.0))
-            .bg(t.tonal)
+            .rounded_bg(18.0, t.tonal)
             .text_color(t.on_tonal)
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .flex()
-            .items_center()
-            .gap(px(6.0))
+            .row_gap(6.0)
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| {
@@ -844,57 +797,26 @@ fn render_agents_sessions_section(
     let week = app.state.usage_sessions_week;
     let sessions = app.state.usage_today.as_ref().map(|today| sessions_for(today, harness, week)).unwrap_or_default();
 
-    let bar = div()
-        .w_full()
-        .pl(px(16.0))
-        .pr(px(4.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex()
-                .items_baseline()
-                .gap(px(8.0))
-                .child(
-                    M3Type::TITLE_SM
-                        .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2))
-                        .child("Agents & sessions"),
-                )
-                .when(!sessions.is_empty(), |el| {
-                    el.child(
-                        M3Type::BODY_SM
-                            .apply(div().font(tabular_font()).text_color(t.text_3))
-                            .child(sessions.len().to_string()),
-                    )
-                }),
-        )
-        .child(scope_toggle(
+    let mut title_row = div().flex().items_baseline().gap(px(8.0)).child(section_title("Agents & sessions", t));
+    if !sessions.is_empty() {
+        title_row = title_row.child(
+            M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(sessions.len().to_string()),
+        );
+    }
+    let bar = section_bar(
+        title_row,
+        scope_toggle(
             "us",
             week,
             week_label.to_string(),
             t,
-            |app, _, _, cx| {
-                if app.state.usage_sessions_week {
-                    app.state.usage_sessions_week = false;
-                    app.state.usage_open_session = None;
-                    app.state.usage_show_all_sessions = false;
-                    cx.notify();
-                }
-            },
-            |app, _, _, cx| {
-                if !app.state.usage_sessions_week {
-                    app.state.usage_sessions_week = true;
-                    app.state.usage_open_session = None;
-                    app.state.usage_show_all_sessions = false;
-                    cx.notify();
-                }
-            },
+            |app, _, _, cx| set_sessions_week(app, false, cx),
+            |app, _, _, cx| set_sessions_week(app, true, cx),
             cx,
-        ));
+        ),
+    );
 
-    let mut sec = div().w_full().flex().flex_col().gap(px(8.0)).child(bar);
+    let mut sec = v_stack(8.0).child(bar);
 
     let Some(today) = &app.state.usage_today else {
         let (msg, is_err) = match &app.state.usage_today_error {
@@ -920,56 +842,31 @@ fn render_agents_sessions_section(
     {
         (y, a)
     } else {
-        let mut y = 0.0_f64;
-        let mut total_u = 0.0_f64;
-        for s in &sessions {
-            let u = s["usd"].as_f64().unwrap_or(0.0);
-            total_u += u;
-            if s["who"].as_str() == Some("yours") {
-                y += u;
-            }
-        }
+        let total_u: f64 = sessions.iter().map(|s| s["usd"].as_f64().unwrap_or(0.0)).sum();
+        let y: f64 = sessions
+            .iter()
+            .filter(|s| s["who"].as_str() == Some("yours"))
+            .map(|s| s["usd"].as_f64().unwrap_or(0.0))
+            .sum();
         (y, (total_u - y).max(0.0))
     };
 
+    let split_side = |label: &'static str, amount: f64| {
+        div()
+            .baseline_gap(4.0)
+            .child(
+                div().font(tabular_font()).font_weight(FontWeight::MEDIUM).text_color(t.text_2).child(fmt_usd(amount)),
+            )
+            .child(label)
+    };
     sec = sec.child(
         div()
             .w_full()
             .px(px(16.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .text_color(t.text_3)
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_2)
-                            .child(fmt_usd(yours_usd)),
-                    )
-                    .child("yours"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_2)
-                            .child(fmt_usd(agents_usd)),
-                    )
-                    .child("agents"),
-            ),
+            .between()
+            .caption(t.text_3)
+            .child(split_side("yours", yours_usd))
+            .child(split_side("agents", agents_usd)),
     );
 
     // Only collapse behind "Show all" when more than 1 row would be hidden (> 6 sessions).
@@ -978,19 +875,15 @@ fn render_agents_sessions_section(
     let total_segs = shown + usize::from(should_collapse);
     let open_flags: Vec<bool> = (0..total_segs)
         .map(|i| {
-            if i < shown {
-                let sid = sessions[i]["id"].as_str().unwrap_or("");
-                !sid.is_empty() && app.state.usage_open_session.as_deref() == Some(sid)
-            } else {
-                false
-            }
+            i < shown
+                && sessions[i]["id"]
+                    .as_str()
+                    .is_some_and(|sid| !sid.is_empty() && app.state.usage_open_session.as_deref() == Some(sid))
         })
         .collect();
 
-    let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
+    let mut grp = v_stack(2.0);
     let reduced = is_reduced_motion();
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
 
     for (i, s) in sessions.iter().take(shown).enumerate() {
         let sid = s["id"].as_str().unwrap_or("").to_string();
@@ -1039,95 +932,51 @@ fn render_agents_sessions_section(
             sub_row = sub_row.child(div().font_weight(role_weight).text_color(role_color).child(role.to_string()));
         }
         if cache_tone != "ok" && !is_open && !cache_pct.is_empty() {
-            sub_row = sub_row.child(
-                div()
-                    .font(tabular_font())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tone_text(cache_tone, t.text_3, t))
-                    .child(format!("{cache_pct} cache")),
-            );
+            sub_row = sub_row.child(tabular_text(
+                format!("{cache_pct} cache"),
+                12.0,
+                Some(16.0),
+                tone_text(cache_tone, t.text_3, t),
+                FontWeight::SEMIBOLD,
+            ));
         }
 
-        let mut btn = apply_ugrp_btn_radii(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("us-row-{i}-{sid}"))))
-                .w_full()
-                .min_h(px(68.0))
-                .px(px(14.0))
-                .py(px(12.0))
-                .bg(t.container),
-            i,
-            &open_flags,
-            is_open,
-        )
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
-        .on_click(cx.listener(move |app, _, _, cx| {
-            if !sid_click.is_empty() {
-                if app.state.usage_open_session.as_deref() == Some(sid_click.as_str()) {
-                    app.state.usage_open_session = None;
-                } else {
-                    app.state.usage_open_session = Some(sid_click.clone());
+        let btn = ugrp_toggle_row(format!("us-row-{i}-{sid}"), i, &open_flags, true, t)
+            .row_box(68.0, 14.0, 12.0)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if !sid_click.is_empty() {
+                    if app.state.usage_open_session.as_deref() == Some(sid_click.as_str()) {
+                        app.state.usage_open_session = None;
+                    } else {
+                        app.state.usage_open_session = Some(sid_click.clone());
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        }))
-        .child(render_session_tile(app, s))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
-                .child(sub_row),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_end()
-                .child(
-                    M3Type::TITLE_MD
-                        .apply(div().font(tabular_font()).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
-                        .child(trail_amt),
-                )
-                .child(
-                    M3Type::BODY_SM
-                        .apply(div().font(tabular_font()).text_color(t.text_3))
-                        .child(format!("{} tok", fmt_tokens(tok))),
-                ),
-        )
-        .child(animated_chevron(
-            format!("uch-sess-{harness}-{sid}"),
-            is_open,
-            20.0,
-            t.text_3,
-            app.freeze_motion,
-        ));
-        if !reduced {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
+            }))
+            .child(render_session_tile(app, s))
+            .child(
+                div()
+                    .fill()
+                    .col_gap(2.0)
+                    .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
+                    .child(sub_row),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .col_items_end()
+                    .child(tabular_text(trail_amt, 16.0, Some(24.0), t.text, FontWeight::SEMIBOLD))
+                    .child(tabular_text(
+                        format!("{} tok", fmt_tokens(tok)),
+                        12.0,
+                        Some(16.0),
+                        t.text_3,
+                        FontWeight::NORMAL,
+                    )),
+            )
+            .child(animated_chevron(format!("uch-sess-{harness}-{sid}"), is_open, 20.0, t.text_3, app.freeze_motion));
 
-        let mut seg = apply_ugrp_seg_stateful(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("us-seg-{i}-{sid}"))))
-                .w_full()
-                .bg(t.container)
-                .flex()
-                .flex_col(),
-            i,
-            &open_flags,
-            reduced,
-        )
-        .child(btn);
+        let mut seg = ugrp_seg_shell(format!("us-seg-{i}-{sid}"), i, &open_flags, t).child(btn);
         if is_open {
             seg = seg.child(render_session_detail(app, s, narrow, cx));
         }
@@ -1143,15 +992,9 @@ fn render_agents_sessions_section(
             &open_flags,
             false,
         )
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(14.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.primary)
-        .cursor_pointer()
-        .hover(move |s| s.bg(more_hover))
-        .active(move |s| s.bg(more_press))
+        .center_row()
+        .type_style(14.0, FontWeight::MEDIUM, t.primary)
+        .pointer_hover_press(more_hover, more_press)
         .on_click(cx.listener(|app, _, _, cx| {
             app.state.usage_show_all_sessions = true;
             cx.notify();
@@ -1251,18 +1094,9 @@ fn render_model_breakdown(p: &Value, t: &SeimeiTheme) -> Div {
         .pt(px(10.0))
         .border_t_1()
         .border_color(t.outline.with_alpha(0.22))
-        .flex()
-        .flex_col();
-
+        .col();
     for (i, m) in rows.iter().enumerate() {
-        let mut sub = div()
-            .flex()
-            .flex_wrap()
-            .items_baseline()
-            .gap(px(10.0))
-            .font(tabular_font())
-            .text_size(px(12.0))
-            .line_height(px(16.0))
+        let mut sub = tabular_small(div().flex().flex_wrap().items_baseline().gap(px(10.0)))
             .text_color(t.text_3)
             .child(format!("{} tok", fmt_tokens(m.total_tokens)))
             .child(format!("{} out", fmt_tokens(m.output)))
@@ -1278,44 +1112,18 @@ fn render_model_breakdown(p: &Value, t: &SeimeiTheme) -> Div {
             .w_full()
             .py(px(8.0))
             .when(i > 0, |el| el.border_t_1().border_color(t.outline.with_alpha(0.14)))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
+            .col_gap(2.0)
             .child(
                 div()
                     .w_full()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .gap(px(12.0))
+                    .baseline_between(12.0)
                     .child(
                         div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(m.display_model.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(12.0))
-                                    .text_color(t.text_3)
-                                    .child(format!("{}%", m.share_pct)),
-                            ),
+                            .baseline_gap(6.0)
+                            .child(div().type_style(14.0, FontWeight::SEMIBOLD, t.text).child(m.display_model.clone()))
+                            .child(tabular_text(format!("{}%", m.share_pct), 12.0, None, t.text_3, FontWeight::NORMAL)),
                     )
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(fmt_usd(m.usd)),
-                    ),
+                    .child(tabular_text(fmt_usd(m.usd), 14.0, None, t.text, FontWeight::SEMIBOLD)),
             )
             .child(sub);
 
@@ -1327,14 +1135,8 @@ fn render_model_breakdown(p: &Value, t: &SeimeiTheme) -> Div {
     {
         let names = unpriced.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
         if !names.is_empty() {
-            mlist = mlist.child(
-                div()
-                    .pt(px(8.0))
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(t.text_3)
-                    .child(format!("Unpriced models counted as $0: {names}")),
-            );
+            mlist = mlist
+                .child(div().pt(px(8.0)).caption(t.text_3).child(format!("Unpriced models counted as $0: {names}")));
         }
     }
 
@@ -1397,132 +1199,58 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
     };
 
     let model_split = week["model_split"].as_str().unwrap_or("");
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
-    let reduced = is_reduced_motion();
-
-    let mut hero_btn = apply_ugrp_btn_radii(
-        div().id("api-week-toggle").w_full().px(px(20.0)).py(px(18.0)).bg(t.container),
-        0,
-        &open_flags,
-        open_flags[0],
-    )
-    .flex()
-    .flex_col()
-    .gap(px(12.0))
-    .child(
-        div()
-            .w_full()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .text_color(t.text_3)
-                            .child(week_label.to_string()),
-                    )
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(36.0))
-                            .line_height(px(44.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(fmt_usd(week["usd"].as_f64().unwrap_or(0.0))),
+    let mut hero_btn = ugrp_toggle_shell("api-week-toggle", 0, &open_flags, week_expandable, t)
+        .pad_xy(20.0, 18.0)
+        .col_gap(12.0)
+        .child(
+            div()
+                .w_full()
+                .end_between_gap(12.0)
+                .child(stat_col(
+                    week_label.to_string(),
+                    tabular_text(
+                        fmt_usd(week["usd"].as_f64().unwrap_or(0.0)),
+                        36.0,
+                        Some(44.0),
+                        t.text,
+                        FontWeight::SEMIBOLD,
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(t.text_3).child(proj_lbl))
-                            .child(if proj_primary {
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(22.0))
-                                    .line_height(px(28.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.primary)
-                                    .child(proj_val)
-                            } else {
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(14.0))
-                                    .line_height(px(20.0))
-                                    .text_color(t.text_3)
-                                    .child(proj_val)
-                            }),
-                    )
-                    .when(week_expandable, |el| {
-                        el.child(animated_chevron("uch-api-week", open_flags[0], 20.0, t.text_3, app.freeze_motion))
-                    }),
-            ),
-    )
-    .child(
-        div()
-            .w_full()
-            .pt(px(10.0))
-            .border_t_1()
-            .border_color(t.outline.with_alpha(0.22))
-            .flex()
-            .items_baseline()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .font(tabular_font())
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(t.text_2)
-                    .child(foot_left),
-            )
-            .when(!open_flags[0] && !model_split.is_empty(), |el| {
-                el.child(
+                    false,
+                    t,
+                ))
+                .child(
                     div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(t.text_3)
-                        .truncate()
-                        .child(model_split.to_string()),
-                )
-            }),
-    );
+                        .row_gap(10.0)
+                        .child(stat_col(
+                            proj_lbl,
+                            if proj_primary {
+                                tabular_text(proj_val, 22.0, Some(28.0), t.primary, FontWeight::SEMIBOLD)
+                            } else {
+                                tabular_text(proj_val, 14.0, Some(20.0), t.text_3, FontWeight::NORMAL)
+                            },
+                            true,
+                            t,
+                        ))
+                        .when(week_expandable, |el| {
+                            el.child(animated_chevron("uch-api-week", open_flags[0], 20.0, t.text_3, app.freeze_motion))
+                        }),
+                ),
+        )
+        .child(hero_foot(
+            tabular_text(foot_left, 14.0, Some(20.0), t.text_2, FontWeight::NORMAL),
+            (!open_flags[0] && !model_split.is_empty())
+                .then(|| div().caption(t.text_3).truncate().child(model_split.to_string())),
+            t,
+        ));
 
     if week_expandable {
-        hero_btn = hero_btn
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.state.usage_open_week_models = !app.state.usage_open_week_models;
-                cx.notify();
-            }));
-        if !reduced {
-            hero_btn = hero_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
+        hero_btn = hero_btn.on_click(cx.listener(|app, _, _, cx| {
+            app.state.usage_open_week_models = !app.state.usage_open_week_models;
+            cx.notify();
+        }));
     }
 
-    let mut hero_seg = apply_ugrp_seg_stateful(
-        div().id("api-week-seg").w_full().bg(t.container).flex().flex_col(),
-        0,
-        &open_flags,
-        reduced,
-    )
-    .child(hero_btn);
+    let mut hero_seg = ugrp_seg_shell("api-week-seg", 0, &open_flags, t).child(hero_btn);
     if open_flags[0] {
         hero_seg = hero_seg.child(render_model_breakdown(week, t));
     }
@@ -1570,39 +1298,23 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
 
     div()
         .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
+        .col_gap(8.0)
         .child(
-            div()
-                .w_full()
-                .px(px(16.0))
-                .flex()
-                .items_baseline()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    M3Type::TITLE_SM
-                        .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2))
-                        .child("API-equivalent"),
-                )
-                .when(!header_since.is_empty(), |el| {
+            div().w_full().px(px(16.0)).baseline_between(12.0).child(section_title("API-equivalent", t)).when(
+                !header_since.is_empty(),
+                |el| {
                     el.child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(header_since))
-                }),
+                },
+            ),
         )
-        .child(div().w_full().flex().flex_col().gap(px(2.0)).child(hero_seg).child(day_seg).child(all_seg))
+        .child(v_stack(2.0).child(hero_seg).child(day_seg).child(all_seg))
         .child(
             div()
                 .w_full()
                 .mt(px(2.0))
                 .px(px(16.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(t.text_3)
+                .between_gap(12.0)
+                .caption(t.text_3)
                 .child(foot_provenance)
                 .child("This server only"),
         )
@@ -1623,77 +1335,51 @@ fn render_period_seg(
     toggle: impl Fn(&mut SeimeiApp) + 'static,
 ) -> gpui::Stateful<Div> {
     let is_open = open_flags[idx];
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
-    let reduced = is_reduced_motion();
-
-    let mut btn = apply_ugrp_btn_radii(
-        div().id(id).w_full().min_h(px(64.0)).px(px(20.0)).py(px(12.0)).bg(t.container),
-        idx,
-        open_flags,
-        is_open,
-    )
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(12.0))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child(title))
-            .when(!since.is_empty(), |el| {
-                el.child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(since))
-            }),
-    )
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .child(
-                        M3Type::TITLE_MD
-                            .apply(div().font(tabular_font()).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
-                            .child(fmt_usd(obj["usd"].as_f64().unwrap_or(0.0))),
-                    )
-                    .child(
-                        M3Type::BODY_SM
-                            .apply(div().font(tabular_font()).text_color(t.text_3))
-                            .child(format!("{} tok", fmt_tokens(period_tokens(obj)))),
-                    ),
-            )
-            .when(expandable, |el| {
-                el.child(animated_chevron(format!("uch-{id}"), is_open, 20.0, t.text_3, freeze_motion))
-            }),
-    );
+    let mut btn = ugrp_toggle_row(id, idx, open_flags, expandable, t)
+        .row_box(64.0, 20.0, 12.0)
+        .justify_between()
+        .child(
+            div()
+                .col()
+                .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child(title))
+                .when(!since.is_empty(), |el| {
+                    el.child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(since))
+                }),
+        )
+        .child(
+            div()
+                .row_gap(10.0)
+                .child(
+                    div()
+                        .col_items_end()
+                        .child(tabular_text(
+                            fmt_usd(obj["usd"].as_f64().unwrap_or(0.0)),
+                            16.0,
+                            Some(24.0),
+                            t.text,
+                            FontWeight::SEMIBOLD,
+                        ))
+                        .child(tabular_text(
+                            format!("{} tok", fmt_tokens(period_tokens(obj))),
+                            12.0,
+                            Some(16.0),
+                            t.text_3,
+                            FontWeight::NORMAL,
+                        )),
+                )
+                .when(expandable, |el| {
+                    el.child(animated_chevron(format!("uch-{id}"), is_open, 20.0, t.text_3, freeze_motion))
+                }),
+        );
 
     if expandable {
-        btn = btn
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                toggle(app);
-                cx.notify();
-            }));
-        if !reduced {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
+        btn = btn.on_click(cx.listener(move |app, _, _, cx| {
+            toggle(app);
+            cx.notify();
+        }));
     }
 
-    let mut seg = apply_ugrp_seg_stateful(
-        div().id(ElementId::Name(SharedString::from(format!("{id}-seg")))).w_full().bg(t.container).flex().flex_col(),
-        idx,
-        open_flags,
-        reduced,
-    )
-    .child(btn);
+    let mut seg = ugrp_seg_shell(format!("{id}-seg"), idx, open_flags, t).child(btn);
     if is_open {
         seg = seg.child(render_model_breakdown(obj, t));
     }
@@ -1746,176 +1432,94 @@ fn render_cache_section(
     .child(
         div()
             .w_full()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(t.text_3).child("Hit rate"))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(36.0))
-                            .line_height(px(44.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tone_text(cache_tone, t.text, t))
-                            .child(hit_txt),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(t.text_3).child("Saved"))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(22.0))
-                            .line_height(px(28.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(fmt_saved_usd(saved)),
-                    ),
-            ),
+            .end_between_gap(12.0)
+            .child(stat_col(
+                "Hit rate",
+                tabular_text(hit_txt, 36.0, Some(44.0), tone_text(cache_tone, t.text, t), FontWeight::SEMIBOLD),
+                false,
+                t,
+            ))
+            .child(stat_col(
+                "Saved",
+                tabular_text(fmt_saved_usd(saved), 22.0, Some(28.0), t.text, FontWeight::SEMIBOLD),
+                true,
+                t,
+            )),
     )
-    .child(
+    .child(hero_foot(
         div()
-            .w_full()
-            .pt(px(10.0))
-            .border_t_1()
-            .border_color(t.outline.with_alpha(0.22))
-            .flex()
-            .items_baseline()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(6.0))
-                    .child(div().text_size(px(13.0)).text_color(t.text_3).child(ttl_label.to_string()))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(ttl_val.to_string()),
-                    ),
-            )
-            .when(!ttl_note.is_empty(), |el| {
-                el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(ttl_note.to_string()))
-            }),
-    );
+            .baseline_gap(6.0)
+            .child(div().text_size(px(13.0)).text_color(t.text_3).child(ttl_label.to_string()))
+            .child(tabular_text(ttl_val.to_string(), 14.0, None, t.text, FontWeight::SEMIBOLD)),
+        (!ttl_note.is_empty())
+            .then(|| div().text_size(px(12.0)).text_color(t.text_3).truncate().child(ttl_note.to_string())),
+        t,
+    ));
 
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
     let reduced = is_reduced_motion();
     let inv_open = open_flags[1];
-    let mut inv_btn = apply_ugrp_btn_radii(
-        div().id("cache-inv-toggle").w_full().min_h(px(56.0)).pl(px(20.0)).pr(px(16.0)).py(px(12.0)).bg(t.container),
-        1,
-        open_flags,
-        inv_open,
-    )
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(12.0))
-    .cursor_pointer()
-    .focus_visible(|s| focus_ring_style(s, t))
-    .hover(move |s| s.bg(hover))
-    .active(move |s| s.bg(press))
-    .on_click(cx.listener(|app, _, _, cx| {
-        app.state.usage_open_invalidations = !app.state.usage_open_invalidations;
-        cx.notify();
-    }))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Invalidations"),
-            )
-            .child(
-                div()
-                    .font(tabular_font())
-                    .text_size(px(12.0))
-                    .text_color(tone_text(inv_tone, t.text_3, t))
-                    .child(format!("{inv_pct} of turns")),
-            ),
-    )
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .when(!inv_open, |el| {
-                el.child(
-                    div()
-                        .font(tabular_font())
-                        .text_size(px(13.0))
-                        .font_weight(if inv_sum_hot { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                        .text_color(if inv_sum_hot { tone_text(inv_tone, t.text_2, t) } else { t.text_3 })
-                        .child(inv_sum_text.to_string()),
-                )
-            })
-            .child(animated_chevron("uch-cache-inv", inv_open, 20.0, t.text_3, app.freeze_motion)),
-    );
-    if !reduced {
-        inv_btn = inv_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-    }
-    let mut inv_seg = apply_ugrp_seg_stateful(
-        div().id("cache-inv-seg").w_full().bg(t.container).flex().flex_col(),
-        1,
-        open_flags,
-        reduced,
-    )
-    .child(inv_btn);
+    let inv_btn = ugrp_toggle_bar("cache-inv-toggle", 1, open_flags, t)
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.state.usage_open_invalidations = !app.state.usage_open_invalidations;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .col_gap(2.0)
+                .child(div().type_style(14.0, FontWeight::SEMIBOLD, t.text).child("Invalidations"))
+                .child(tabular_text(
+                    format!("{inv_pct} of turns"),
+                    12.0,
+                    None,
+                    tone_text(inv_tone, t.text_3, t),
+                    FontWeight::NORMAL,
+                )),
+        )
+        .child(
+            div()
+                .row_gap(10.0)
+                .when(!inv_open, |el| {
+                    el.child(tabular_text(
+                        inv_sum_text.to_string(),
+                        13.0,
+                        None,
+                        if inv_sum_hot { tone_text(inv_tone, t.text_2, t) } else { t.text_3 },
+                        if inv_sum_hot { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+                    ))
+                })
+                .child(animated_chevron("uch-cache-inv", inv_open, 20.0, t.text_3, app.freeze_motion)),
+        );
+    let mut inv_seg = ugrp_seg_shell("cache-inv-seg", 1, open_flags, t).child(inv_btn);
 
     if inv_open {
-        let mut grid = div()
+        let grid = div()
             .w_full()
             .border_t_1()
             .border_color(t.outline.with_alpha(0.18))
-            .px(px(20.0))
-            .py(px(14.0))
+            .pad_xy(20.0, 14.0)
             .grid()
-            .gap(px(8.0));
-        grid = if narrow { grid.grid_cols(2) } else { grid.grid_cols(4) };
-        for item in cause_list {
-            let count = item["count"].as_u64().unwrap_or(0);
-            let lbl = item["label"].as_str().unwrap_or("");
-            let ctone = item["tone"].as_str().unwrap_or("");
-            grid = grid.child(
+            .gap(px(8.0))
+            .grid_cols(if narrow { 2 } else { 4 })
+            .children(cause_list.iter().map(|item| {
+                let count = item["count"].as_u64().unwrap_or(0);
+                let lbl = item["label"].as_str().unwrap_or("");
+                let ctone = item["tone"].as_str().unwrap_or("");
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(M3Shape::SM))
-                    .bg(t.container_high)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if ctone.is_empty() { t.text } else { tone_text(ctone, t.text, t) })
-                            .child(count.to_string()),
-                    )
-                    .child(div().text_size(px(12.0)).text_color(t.text_3).child(lbl.to_string())),
-            );
-        }
+                    .card_box(10.0, 8.0, M3Shape::SM, t.container_high)
+                    .col_gap(2.0)
+                    .child(tabular_text(
+                        count.to_string(),
+                        16.0,
+                        None,
+                        if ctone.is_empty() { t.text } else { tone_text(ctone, t.text, t) },
+                        FontWeight::SEMIBOLD,
+                    ))
+                    .child(div().text_size(px(12.0)).text_color(t.text_3).child(lbl.to_string()))
+            }));
         inv_seg = inv_seg.child(grid);
     }
 
-    let mut grp = div().w_full().flex().flex_col().gap(px(2.0)).child(hero).child(inv_seg);
+    let mut grp = v_stack(2.0).child(hero).child(inv_seg);
 
     if has_flagged {
         let flag_open = open_flags[2];
@@ -1924,198 +1528,112 @@ fn render_cache_section(
         let first_pct = flagged[0]["cache_pct"].as_str().unwrap_or("");
         let title = format!("{} low-cache {}", flagged.len(), if flagged.len() == 1 { "session" } else { "sessions" });
 
-        let mut flag_btn = apply_ugrp_btn_radii(
-            div()
-                .id("cache-flag-toggle")
-                .w_full()
-                .min_h(px(56.0))
-                .pl(px(20.0))
-                .pr(px(16.0))
-                .py(px(12.0))
-                .bg(t.container),
-            2,
-            open_flags,
-            flag_open,
-        )
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
-        .on_click(cx.listener(|app, _, _, cx| {
-            app.state.usage_open_flagged = !app.state.usage_open_flagged;
-            cx.notify();
-        }))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tone_text(first_tone, t.text, t))
-                .child(title),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(!flag_open, |el| {
-                    el.child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(12.0))
-                            .text_color(t.text_3)
-                            .child(format!("{first_name} {first_pct}")),
-                    )
-                })
-                .child(animated_chevron("uch-cache-flag", flag_open, 20.0, t.text_3, app.freeze_motion)),
-        );
-        if !reduced {
-            flag_btn = flag_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
-        let mut flag_seg = apply_ugrp_seg_stateful(
-            div().id("cache-flag-seg").w_full().bg(t.container).flex().flex_col(),
-            2,
-            open_flags,
-            reduced,
-        )
-        .child(flag_btn);
+        let flag_btn = ugrp_toggle_bar("cache-flag-toggle", 2, open_flags, t)
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.state.usage_open_flagged = !app.state.usage_open_flagged;
+                cx.notify();
+            }))
+            .child(div().type_style(14.0, FontWeight::SEMIBOLD, tone_text(first_tone, t.text, t)).child(title))
+            .child(
+                div()
+                    .row_gap(10.0)
+                    .when(!flag_open, |el| {
+                        el.child(tabular_text(
+                            format!("{first_name} {first_pct}"),
+                            12.0,
+                            None,
+                            t.text_3,
+                            FontWeight::NORMAL,
+                        ))
+                    })
+                    .child(animated_chevron("uch-cache-flag", flag_open, 20.0, t.text_3, app.freeze_motion)),
+            );
+        let mut flag_seg = ugrp_seg_shell("cache-flag-seg", 2, open_flags, t).child(flag_btn);
 
         if flag_open {
-            let mut body = div()
+            let fhover = state_layer_hover(t.text, t.container_high);
+            let fpress = state_layer_press(t.text, t.container_high);
+            let body = div()
                 .w_full()
                 .border_t_1()
                 .border_color(t.outline.with_alpha(0.18))
-                .px(px(16.0))
-                .py(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0));
-            let fhover = state_layer_hover(t.text, t.container_high);
-            let fpress = state_layer_press(t.text, t.container_high);
-            for (fi, f) in flagged.iter().enumerate() {
-                let fid = f["id"].as_str().unwrap_or("").to_string();
-                let fname = f["name"].as_str().unwrap_or("session").to_string();
-                let fmodel = f["display_model"].as_str().unwrap_or("").to_string();
-                let fpct = f["cache_pct"].as_str().unwrap_or("").to_string();
-                let ftone = f["cache_tone"].as_str().unwrap_or("warn");
-                let h_owned = harness.to_string();
-
-                let mut frow = div()
-                    .id(ElementId::Name(SharedString::from(format!("ucflag-{fi}-{fid}"))))
-                    .w_full()
-                    .min_h(px(48.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.container_high)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(fhover))
-                    .active(move |s| s.bg(fpress))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if fid.is_empty() {
-                            return;
-                        }
-                        let cache_week = app.state.usage_cache_week;
-                        let in_same = app.state.usage_today.as_ref().is_some_and(|td| {
-                            sessions_for(td, &h_owned, cache_week)
-                                .iter()
-                                .any(|s| s["id"].as_str() == Some(fid.as_str()))
-                        });
-                        app.state.usage_sessions_week = if in_same { cache_week } else { !cache_week };
-                        app.state.usage_show_all_sessions = true;
-                        app.state.usage_open_session = Some(fid.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .truncate()
-                                    .child(fname),
-                            )
-                            .when(!fmodel.is_empty(), |el| {
-                                el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(fmodel))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tone_text(ftone, t.text, t))
-                                    .child(fpct),
-                            )
-                            .child(icon(Icon::ChevronRight, 18.0, t.text_3)),
-                    );
-                if !reduced {
-                    frow = frow.transitions(|tr| tr.bg(effects_fast()));
-                }
-                body = body.child(frow);
-            }
+                .pad_xy(16.0, 12.0)
+                .col_gap(6.0)
+                .children(flagged.iter().enumerate().map(|(fi, f)| {
+                    let fid = f["id"].as_str().unwrap_or("").to_string();
+                    let fname = f["name"].as_str().unwrap_or("session").to_string();
+                    let fmodel = f["display_model"].as_str().unwrap_or("").to_string();
+                    let fpct = f["cache_pct"].as_str().unwrap_or("").to_string();
+                    let ftone = f["cache_tone"].as_str().unwrap_or("warn");
+                    let h_owned = harness.to_string();
+                    let mut frow = div()
+                        .id(ElementId::Name(SharedString::from(format!("ucflag-{fi}-{fid}"))))
+                        .w_full()
+                        .row_box(48.0, 14.0, 8.0)
+                        .rounded_bg(M3Shape::MD, t.container_high)
+                        .between_gap(12.0)
+                        .pointer_hover_press(fhover, fpress)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if fid.is_empty() {
+                                return;
+                            }
+                            let cache_week = app.state.usage_cache_week;
+                            let in_same = app.state.usage_today.as_ref().is_some_and(|td| {
+                                sessions_for(td, &h_owned, cache_week)
+                                    .iter()
+                                    .any(|s| s["id"].as_str() == Some(fid.as_str()))
+                            });
+                            app.state.usage_sessions_week = if in_same { cache_week } else { !cache_week };
+                            app.state.usage_show_all_sessions = true;
+                            app.state.usage_open_session = Some(fid.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .fill()
+                                .col()
+                                .child(div().type_style(14.0, FontWeight::SEMIBOLD, t.text).truncate().child(fname))
+                                .when(!fmodel.is_empty(), |el| {
+                                    el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(fmodel))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .row_gap(6.0)
+                                .child(tabular_text(
+                                    fpct,
+                                    13.0,
+                                    None,
+                                    tone_text(ftone, t.text, t),
+                                    FontWeight::SEMIBOLD,
+                                ))
+                                .child(icon(Icon::ChevronRight, 18.0, t.text_3)),
+                        );
+                    if !reduced {
+                        frow = frow.transitions(|tr| tr.bg(effects_fast()));
+                    }
+                    frow
+                }));
             flag_seg = flag_seg.child(body);
         }
 
         grp = grp.child(flag_seg);
     }
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .w_full()
-                .pl(px(16.0))
-                .pr(px(4.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2)).child("Cache"),
-                )
-                .child(scope_toggle(
-                    "uc",
-                    week,
-                    week_label.to_string(),
-                    t,
-                    |app, _, _, cx| {
-                        if app.state.usage_cache_week {
-                            app.state.usage_cache_week = false;
-                            cx.notify();
-                        }
-                    },
-                    |app, _, _, cx| {
-                        if !app.state.usage_cache_week {
-                            app.state.usage_cache_week = true;
-                            cx.notify();
-                        }
-                    },
-                    cx,
-                )),
-        )
-        .child(grp)
+    let header = section_bar(
+        section_title("Cache", t),
+        scope_toggle(
+            "uc",
+            week,
+            week_label.to_string(),
+            t,
+            |app, _, _, cx| set_cache_week(app, false, cx),
+            |app, _, _, cx| set_cache_week(app, true, cx),
+            cx,
+        ),
+    );
+    v_stack(8.0).child(header).child(grp)
 }
 
 #[cfg(test)]
@@ -2125,26 +1643,12 @@ mod tests {
 
     #[test]
     fn harness_order_preserves_server_order_and_selects_primary() {
-        let usage: Value = serde_json::from_str(
-            r#"{
-                "type": "usage",
-                "harness": "claude",
-                "by_harness": {
-                    "claude": { "title": "Claude", "windows": {} },
-                    "agy": { "title": "Antigravity", "windows": {} }
-                }
-            }"#,
-        )
-        .unwrap();
-        let cost: Value = serde_json::from_str(
-            r#"{
-                "harness": "claude",
-                "by_harness": {
-                    "codex": { "title": "Codex", "all": { "messages": 3 } }
-                }
-            }"#,
-        )
-        .unwrap();
+        let usage = json!({
+            "type": "usage", "harness": "claude",
+            "by_harness": { "claude": { "title": "Claude", "windows": {} }, "agy": { "title": "Antigravity", "windows": {} } }
+        });
+        let cost =
+            json!({ "harness": "claude", "by_harness": { "codex": { "title": "Codex", "all": { "messages": 3 } } } });
 
         let harnesses = collect_harnesses(Some(&usage), None, Some(&cost));
         assert_eq!(
@@ -2165,27 +1669,20 @@ mod tests {
     #[test]
     fn quota_and_cost_info_never_leak_primary_harness_and_week_label_resolves() {
         let usage = json!({
-            "type": "usage",
-            "harness": "claude",
+            "type": "usage", "harness": "claude",
             "windows": { "five_hour": { "utilization": 0.42 } },
             "by_harness": {
                 "claude": { "title": "Claude", "week_label": "Quota week", "windows": { "five_hour": { "utilization": 0.42 } } }
             }
         });
         let cost_root = json!({
-            "harness": "claude",
-            "all": { "messages": 10, "usd": 12.34 },
+            "harness": "claude", "all": { "messages": 10, "usd": 12.34 },
             "cache": { "day": { "hit_pct": "95%" } },
             "by_harness": {
                 "claude": {
-                    "week_label": "Quota week",
-                    "all": { "messages": 10, "usd": 12.34 },
-                    "cache": { "day": { "hit_pct": "95%" } }
+                    "week_label": "Quota week", "all": { "messages": 10, "usd": 12.34 }, "cache": { "day": { "hit_pct": "95%" } }
                 },
-                "agy": {
-                    "week_label": "7 days",
-                    "all": { "messages": 2, "usd": 1.20 }
-                }
+                "agy": { "week_label": "7 days", "all": { "messages": 2, "usd": 1.20 } }
             }
         });
 
@@ -2211,12 +1708,10 @@ mod tests {
         assert_eq!(rows[0].display_model, "Opus 4.7");
         assert_eq!(rows[0].share_pct, 72);
 
-        let fallback = json!({
-            "models": {
-                "sonnet": { "usd": 3.0, "input": 100, "output": 50, "cache_read": 0, "cache_write": 0 },
-                "opus": { "usd": 9.0, "input": 200, "output": 100, "cache_read": 0, "cache_write": 0 }
-            }
-        });
+        let fallback = json!({ "models": {
+            "sonnet": { "usd": 3.0, "input": 100, "output": 50, "cache_read": 0, "cache_write": 0 },
+            "opus": { "usd": 9.0, "input": 200, "output": 100, "cache_read": 0, "cache_write": 0 }
+        } });
         let frows = extract_model_list(&fallback);
         assert_eq!(frows.len(), 2);
         assert_eq!(frows[0].display_model, "Opus");

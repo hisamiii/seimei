@@ -34,6 +34,18 @@ struct ActiveTextSelection {
     text: SharedString,
 }
 
+impl ActiveTextSelection {
+    fn new(owner: &str, anchor: usize, focus: usize, dragging: bool, drag_moved: bool, text: SharedString) -> Self {
+        Self { owner: owner.to_string(), anchor, focus, dragging, drag_moved, text }
+    }
+
+    fn slice(&self) -> Option<String> {
+        let a = floor_char_boundary(&self.text, self.anchor.min(self.focus));
+        let b = floor_char_boundary(&self.text, self.anchor.max(self.focus));
+        (a < b).then(|| self.text[a..b].to_string())
+    }
+}
+
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
 /// Fast lock-free guard so frames with no selection skip the selection mutex per text block.
 static SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -50,13 +62,11 @@ pub(crate) fn test_text_bounds(key: &str) -> Option<Bounds<Pixels>> {
 pub(crate) fn test_active_selection() -> Option<(String, String)> {
     let g = ACTIVE_SELECTION.get()?.lock().ok()?;
     let sel = g.as_ref()?;
-    let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-    let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-    (a < b).then(|| (sel.owner.clone(), sel.text[a..b].to_string()))
+    let text = sel.slice()?;
+    Some((sel.owner.clone(), text))
 }
 
 /// Removes a path from the prefetch cache so a failed prefetch can be retried.
-/// called when a media prefetch fails.
 pub(crate) fn remove_from_prefetched(path: &str) {
     if let Some(set) = LOCAL_IMG_PREFETCHED.get()
         && let Ok(mut s) = set.lock()
@@ -86,14 +96,10 @@ pub(crate) fn is_copy_shortcut(ev: &KeyDownEvent) -> bool {
     !m.alt && (m.control || m.platform) && ev.keystroke.key.eq_ignore_ascii_case("c")
 }
 
-/// Copies the active non-input selection to the OS clipboard and returns true if text was copied.
 pub(crate) fn copy_active_selection(cx: &App) -> bool {
     let copied = ACTIVE_SELECTION.get().and_then(|slot| {
         let g = slot.lock().ok()?;
-        let sel = g.as_ref()?;
-        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-        (a < b).then(|| sel.text[a..b].to_string())
+        g.as_ref().and_then(ActiveTextSelection::slice)
     });
     if let Some(txt) = copied {
         crate::app::chat_actions::write_clipboard_text(txt, cx);
@@ -103,7 +109,6 @@ pub(crate) fn copy_active_selection(cx: &App) -> bool {
     }
 }
 
-/// Clears any active non-input selection and returns true if one was cleared.
 pub(crate) fn clear_active_selection() -> bool {
     if !SELECTION_ACTIVE.load(Ordering::Relaxed) {
         return false;
@@ -149,14 +154,8 @@ pub(crate) fn render_selectable_styled(
 pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
     MD_PARSE_CACHE.with(|c| c.borrow_mut().clear());
     INLINE_RUNS_CACHE.with(|c| c.borrow_mut().clear());
-    let mut images = Vec::new();
-    MATH_IMG_CACHE.with(|c| {
-        for (_, entry) in c.borrow_mut().drain() {
-            if let Some((img, _, _)) = entry {
-                images.push(img);
-            }
-        }
-    });
+    let images =
+        MATH_IMG_CACHE.with(|c| c.borrow_mut().drain().filter_map(|(_, e)| e.map(|(img, _, _)| img)).collect());
     if let Some(set) = LOCAL_IMG_PREFETCHED.get()
         && let Ok(mut s) = set.lock()
     {
@@ -312,15 +311,14 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         img
     });
     if let Some((render_img, w, h)) = cached {
-        return div()
+        let base = div()
             .id(ElementId::Name(SharedString::from(format!("math-scroll-{key}"))))
             .w_full()
             .py(px(6.0))
-            .overflow_x_scroll()
-            .child(div().min_w_full().flex().justify_center().child(gpui::img(render_img).w(px(w)).h(px(h))));
+            .overflow_x_scroll();
+        return base.child(div().min_w_full().flex().justify_center().child(gpui::img(render_img).w(px(w)).h(px(h))));
     }
 
-    // Fallback: keep raw source selectable in monospace when LaTeX cannot typeset.
     let shared_tex = SharedString::from(tex.to_string());
     div()
         .id(ElementId::Name(SharedString::from(format!("math-scroll-{key}"))))
@@ -394,21 +392,9 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
             .right(px(8.0))
             .when(!flashing, |d| d.opacity(0.0).group_hover(grp.clone(), |s| s.opacity(1.0)))
             .child(copy_btn);
-        div()
-            .group(grp)
-            .relative()
-            .w_full()
-            .rounded(px(M3Shape::LG))
-            .bg(t.surface_lowest)
-            .overflow_hidden()
-            .child(code_scroll)
-            .child(float_wrap)
+        code_card(t).group(grp).relative().child(code_scroll).child(float_wrap)
     } else {
-        div()
-            .w_full()
-            .rounded(px(M3Shape::LG))
-            .bg(t.surface_lowest)
-            .overflow_hidden()
+        code_card(t)
             .flex()
             .flex_col()
             .child(
@@ -425,6 +411,10 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
             )
             .child(code_scroll)
     }
+}
+
+fn code_card(t: &SeimeiTheme) -> Div {
+    div().w_full().rounded(px(M3Shape::LG)).bg(t.surface_lowest).overflow_hidden()
 }
 
 fn render_table(
@@ -455,6 +445,17 @@ fn render_table(
 
     let plain_headers_exp = plain_headers.clone();
     let plain_rows_exp = plain_rows.clone();
+    let table_cell = |inlines: &[Inline],
+                      cell_key: String,
+                      width: f32,
+                      weight: FontWeight,
+                      color: Hsla,
+                      nowrap: bool,
+                      cx: &mut Context<SeimeiApp>| {
+        let el = div().flex_1().min_w(px(width)).px(px(12.0)).py(px(8.0));
+        let el = if nowrap { el.whitespace_nowrap() } else { el };
+        el.child(render_inlines(inlines, &cell_key, 14.0, 20.0, weight, color, t, media, cx))
+    };
 
     // `.table-head` sits outside and above `.table`, ordered `[Copy, Expand]`
     let table_head = div()
@@ -474,7 +475,6 @@ fn render_table(
                 t,
             )
             .on_click(cx.listener(move |_app, _, _, cx| {
-                // Build wrapped 2x PNG SVG lazily on click
                 let svg = charts::build_rich_table_svg(&rich_headers_copy, &rich_rows_copy, &theme_copy);
                 let (label, ok) = charts::copy_svg_as_png_2x_outcome(&svg, Some("table"));
                 charts::trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
@@ -505,20 +505,15 @@ fn render_table(
 
     let mut hdr_row = div().w_full().flex();
     for (ci, cell) in headers.iter().enumerate() {
-        hdr_row =
-            hdr_row.child(div().flex_1().min_w(px(col_widths[ci])).px(px(12.0)).py(px(8.0)).whitespace_nowrap().child(
-                render_inlines(
-                    cell,
-                    &format!("{key}-th{ci}"),
-                    14.0,
-                    20.0,
-                    FontWeight::SEMIBOLD,
-                    t.text_2,
-                    t,
-                    media,
-                    cx,
-                ),
-            ));
+        hdr_row = hdr_row.child(table_cell(
+            cell,
+            format!("{key}-th{ci}"),
+            col_widths[ci],
+            FontWeight::SEMIBOLD,
+            t.text_2,
+            true,
+            cx,
+        ));
     }
     grid = grid.child(hdr_row);
 
@@ -527,17 +522,8 @@ fn render_table(
         for (ci, cw) in col_widths.iter().enumerate().take(cols) {
             let empty = Vec::new();
             let cell = row.get(ci).unwrap_or(&empty);
-            r_el = r_el.child(div().flex_1().min_w(px(*cw)).px(px(12.0)).py(px(8.0)).child(render_inlines(
-                cell,
-                &format!("{key}-r{ri}c{ci}"),
-                14.0,
-                20.0,
-                FontWeight::NORMAL,
-                t.text,
-                t,
-                media,
-                cx,
-            )));
+            r_el =
+                r_el.child(table_cell(cell, format!("{key}-r{ri}c{ci}"), *cw, FontWeight::NORMAL, t.text, false, cx));
         }
         grid = grid.child(r_el);
     }
@@ -557,6 +543,25 @@ fn render_table(
 enum LinkAction {
     Web(String),
     File { path: String, start: usize, end: usize },
+}
+
+fn open_link_action(action: &LinkAction, app_up: &Option<Entity<SeimeiApp>>, cx: &mut App) {
+    match action {
+        LinkAction::Web(url) => {
+            if let Some(link) = crate::views::parse_seimei_deep_link(url) {
+                if let Some(app) = app_up {
+                    app.update(cx, |app, cx| app.open_deep_link(link, cx));
+                }
+            } else {
+                let _ = seimei_client::run::open(url);
+            }
+        }
+        LinkAction::File { path, start, end } => {
+            if let Some(app) = app_up {
+                app.update(cx, |app, cx| app.open_local_file(path.clone(), *start, *end, cx));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -604,6 +609,29 @@ struct BuiltInlinesMut {
     code_ranges: Vec<Range<usize>>,
 }
 
+impl BuiltInlinesMut {
+    fn push_plain(&mut self, s: &str, frame: StyleFrame, base_color: Hsla, primary: Hsla) {
+        if s.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(s);
+        if !frame.is_plain() {
+            self.highlights.push((start..self.text.len(), frame.to_highlight(base_color, primary)));
+        }
+    }
+
+    fn push_mono(&mut self, s: &str, hl: HighlightStyle) -> Range<usize> {
+        let start = self.text.len();
+        self.text.push_str(s);
+        let end = self.text.len();
+        self.highlights.push((start..end, hl));
+        self.font_overrides.push((start..end, SharedString::from(FONT_MONO)));
+        self.code_ranges.push(start..end);
+        start..end
+    }
+}
+
 fn cached_build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiTheme) -> Arc<BuiltInlines> {
     let mut h = DefaultHasher::new();
     inlines.hash(&mut h);
@@ -649,17 +677,7 @@ fn push_inline_runs(
 ) {
     for item in inlines {
         match item {
-            Inline::Text(s) => {
-                if s.is_empty() {
-                    continue;
-                }
-                let start = out.text.len();
-                out.text.push_str(s);
-                let end = out.text.len();
-                if !frame.is_plain() {
-                    out.highlights.push((start..end, frame.to_highlight(base_color, t.primary)));
-                }
-            }
+            Inline::Text(s) => out.push_plain(s, frame, base_color, t.primary),
             Inline::Strong(inner) => {
                 push_inline_runs(inner, StyleFrame { bold: true, ..frame }, base_color, t, out);
             }
@@ -673,29 +691,15 @@ fn push_inline_runs(
                 if code.is_empty() {
                     continue;
                 }
-                let start = out.text.len();
-                out.text.push_str(code);
-                let end = out.text.len();
                 let mut hl = frame.to_highlight(t.text, t.primary);
                 if !frame.in_link {
                     hl.color = Some(t.text);
                 }
                 // Background is painted as a rounded 6px pill in SelectableStyledText::paint.
-                out.highlights.push((start..end, hl));
-                out.font_overrides.push((start..end, SharedString::from(FONT_MONO)));
-                out.code_ranges.push(start..end);
+                out.push_mono(code, hl);
             }
             Inline::Math(tex) => {
-                let formatted = format_latex(tex);
-                if formatted.is_empty() {
-                    continue;
-                }
-                let start = out.text.len();
-                out.text.push_str(&formatted);
-                let end = out.text.len();
-                if !frame.is_plain() {
-                    out.highlights.push((start..end, frame.to_highlight(base_color, t.primary)));
-                }
+                out.push_plain(&format_latex(tex), frame, base_color, t.primary);
             }
             Inline::Link { label, url } => {
                 let start = out.text.len();
@@ -709,28 +713,15 @@ fn push_inline_runs(
                 if label.is_empty() {
                     continue;
                 }
-                let start = out.text.len();
-                out.text.push_str(label);
-                let end = out.text.len();
                 let mut hl = frame.to_highlight(t.primary, t.primary);
                 hl.color = Some(t.primary);
                 hl.underline = None;
-                out.highlights.push((start..end, hl));
-                out.font_overrides.push((start..end, SharedString::from(FONT_MONO)));
-                out.code_ranges.push(start..end);
-                out.links.push((start..end, LinkAction::File { path: path.clone(), start: *lstart, end: *lend }));
+                let range = out.push_mono(label, hl);
+                out.links.push((range, LinkAction::File { path: path.clone(), start: *lstart, end: *lend }));
             }
             Inline::LocalImage { alt, path } => {
                 let fallback = if alt.is_empty() { path } else { alt };
-                if fallback.is_empty() {
-                    continue;
-                }
-                let start = out.text.len();
-                out.text.push_str(fallback);
-                let end = out.text.len();
-                if !frame.is_plain() {
-                    out.highlights.push((start..end, frame.to_highlight(base_color, t.primary)));
-                }
+                out.push_plain(fallback, frame, base_color, t.primary);
             }
         }
     }
@@ -750,13 +741,8 @@ fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
     }
     let a = floor_char_boundary(text, sel.anchor);
     let b = floor_char_boundary(text, sel.focus);
-    if a == b {
-        None
-    } else if a < b {
-        Some(a..b)
-    } else {
-        Some(b..a)
-    }
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    (start < end).then_some(start..end)
 }
 
 struct SelectableStyledText {
@@ -848,11 +834,11 @@ impl Element for SelectableStyledText {
         if text_layout.paint_background(window, cx).is_err() {
             return;
         }
+        let line_h = text_layout.line_height();
+        let bounds = text_layout.bounds();
 
         // Paint rounded 6px pills behind inline code and file-link spans (matching web/style.css:1551).
         if !self.code_ranges.is_empty() {
-            let line_h = text_layout.line_height();
-            let bounds = text_layout.bounds();
             let pad_x = px(2.5);
             let inset_y = px(2.0);
             for layout in text_layout.line_layouts() {
@@ -875,8 +861,6 @@ impl Element for SelectableStyledText {
 
         let sel_range = selection_range_for(&self.key, &self.raw_text);
         if let Some(ref range) = sel_range {
-            let line_h = text_layout.line_height();
-            let bounds = text_layout.bounds();
             for layout in text_layout.line_layouts() {
                 for rect in layout.selection_bounds(range.clone(), line_h) {
                     let w = if rect.size.width <= px(0.0) { px(4.0) } else { rect.size.width };
@@ -893,8 +877,7 @@ impl Element for SelectableStyledText {
 
         let _ = text_layout.paint_foreground(window, cx);
 
-        // Set pointer over links, I-beam everywhere else on selectable Markdown text.
-        // Only query pointer position when links exist so static paragraphs do not bust GPUI's view cache on mouse move.
+        // Only query pointer position when links exist so static paragraphs do not bust GPUI's view cache.
         let over_link = !self.links.is_empty() && {
             let mouse_pos = window.mouse_position();
             text_layout
@@ -904,7 +887,6 @@ impl Element for SelectableStyledText {
         };
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
-        // Clear our selection when the user clicks outside this element (Capture phase runs before target Bubble).
         // Copy (Ctrl/Cmd+C) and Escape are handled at the root view because non-focusable elements are not on dispatch_path.
         if sel_range.is_some() {
             let key_clear = self.key.clone();
@@ -922,7 +904,6 @@ impl Element for SelectableStyledText {
             });
         }
 
-        // Start selection (or prepare click on link) on mouse down.
         let key_down = self.key.clone();
         let raw_down = self.raw_text.clone();
         let layout_down = text_layout.clone();
@@ -939,24 +920,10 @@ impl Element for SelectableStyledText {
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = slot.lock() {
                 if event.click_count >= 3 {
-                    *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: 0,
-                        focus: raw_down.len(),
-                        dragging: false,
-                        drag_moved: true,
-                        text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::new(&key_down, 0, raw_down.len(), false, true, raw_down.clone()));
                 } else if event.click_count == 2 {
                     let wr = word_range_at(&raw_down, idx);
-                    *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: wr.start,
-                        focus: wr.end,
-                        dragging: false,
-                        drag_moved: true,
-                        text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::new(&key_down, wr.start, wr.end, false, true, raw_down.clone()));
                 } else if event.modifiers.shift
                     && let Some(existing) = g.as_mut()
                     && existing.owner == key_down
@@ -965,21 +932,13 @@ impl Element for SelectableStyledText {
                     existing.dragging = true;
                     existing.drag_moved = true;
                 } else {
-                    *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: idx,
-                        focus: idx,
-                        dragging: true,
-                        drag_moved: false,
-                        text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::new(&key_down, idx, idx, true, false, raw_down.clone()));
                 }
                 SELECTION_ACTIVE.store(true, Ordering::Relaxed);
             }
             cx.notify(current_view);
         });
 
-        // Extend drag selection while pointer moves.
         let key_move = self.key.clone();
         let raw_move = self.raw_text.clone();
         let layout_move = text_layout.clone();
@@ -1014,7 +973,6 @@ impl Element for SelectableStyledText {
             }
         });
 
-        // Finish selection; if no drag occurred inside a link range, open the link.
         let key_up = self.key.clone();
         let layout_up = text_layout;
         let hitbox_up = hitbox.clone();
@@ -1053,28 +1011,7 @@ impl Element for SelectableStyledText {
                 for (range, action) in &links_up {
                     if range.contains(&down_ix) && range.contains(&up_ix) {
                         suppress_parent_click = true;
-                        match action {
-                            LinkAction::Web(url) => {
-                                if let Some(link) = crate::views::parse_seimei_deep_link(url) {
-                                    if let Some(ref app_entity) = app_up {
-                                        app_entity.update(cx, |app, cx| {
-                                            app.open_deep_link(link, cx);
-                                        });
-                                    }
-                                } else {
-                                    let _ = seimei_client::run::open(url);
-                                }
-                            }
-                            LinkAction::File { path, start, end } => {
-                                if let Some(ref app_entity) = app_up {
-                                    let p = path.clone();
-                                    let (s, e) = (*start, *end);
-                                    app_entity.update(cx, |app, cx| {
-                                        app.open_local_file(p, s, e, cx);
-                                    });
-                                }
-                            }
-                        }
+                        open_link_action(action, &app_up, cx);
                         break;
                     }
                 }
@@ -1146,31 +1083,9 @@ fn render_local_image(
 ) -> AnyElement {
     let full_path = local_image_api_path(path);
     let thumb_path = local_image_thumb_api_path(path);
-    if let Some(disk_path) = media.get(&thumb_path).or_else(|| media.get(&full_path)) {
-        let open_path = full_path;
-        div()
-            .id(ElementId::Name(SharedString::from(format!("limg-{img_key}"))))
-            .max_w(px(340.0))
-            .max_h(px(280.0))
-            .my(px(4.0))
-            .rounded(px(M3Shape::MD))
-            .bg(t.surface_lowest)
-            .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.open_lightbox(open_path.clone(), Some(thumb_path.clone()), cx);
-            }))
-            .child(
-                gpui::img(disk_path)
-                    .max_w(px(340.0))
-                    .max_h(px(280.0))
-                    .rounded(px(M3Shape::MD))
-                    .object_fit(gpui::ObjectFit::Contain),
-            )
-            .into_any_element()
-    } else {
-        // Trigger a one-shot prefetch if this inline image was not prefetched during history load.
+    let disk_path = media.get(&thumb_path).or_else(|| media.get(&full_path));
+    let thumb = disk_path.as_ref().map(|_| thumb_path.clone());
+    if disk_path.is_none() {
         let should_fetch =
             LOCAL_IMG_PREFETCHED.get_or_init(|| Mutex::new(HashSet::new())).lock().is_ok_and(|mut set| {
                 if set.len() >= 512 {
@@ -1179,34 +1094,46 @@ fn render_local_image(
                 set.insert(thumb_path.clone())
             });
         if should_fetch {
-            let prefetch_path = thumb_path;
             cx.spawn(async move |weak, cx| {
-                let _ = weak.update(cx, |app, cx| app.prefetch_media(vec![prefetch_path], cx));
+                let _ = weak.update(cx, |app, cx| app.prefetch_media(vec![thumb_path], cx));
             })
             .detach();
         }
-        let open_path = full_path;
-        let label = if alt.is_empty() { path.rsplit('/').next().unwrap_or(path).to_string() } else { alt.to_string() };
-        div()
-            .id(ElementId::Name(SharedString::from(format!("limg-{img_key}"))))
-            .max_w(px(340.0))
-            .my(px(4.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(M3Shape::MD))
-            .bg(t.surface_lowest)
-            .border_1()
-            .border_color(t.container_highest)
-            .text_size(px(13.0))
-            .text_color(t.text_2)
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.open_lightbox(open_path.clone(), None, cx);
-            }))
-            .child(label)
-            .into_any_element()
     }
+    let open_path = full_path;
+    let el = div()
+        .id(ElementId::Name(SharedString::from(format!("limg-{img_key}"))))
+        .max_w(px(340.0))
+        .my(px(4.0))
+        .rounded(px(M3Shape::MD))
+        .bg(t.surface_lowest)
+        .cursor_pointer()
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.open_lightbox(open_path.clone(), thumb.clone(), cx);
+        }));
+    if let Some(disk_path) = disk_path {
+        return el
+            .max_h(px(280.0))
+            .overflow_hidden()
+            .child(
+                gpui::img(disk_path)
+                    .max_w(px(340.0))
+                    .max_h(px(280.0))
+                    .rounded(px(M3Shape::MD))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
+    let label = if alt.is_empty() { path.rsplit('/').next().unwrap_or(path).to_string() } else { alt.to_string() };
+    el.px(px(12.0))
+        .py(px(8.0))
+        .border_1()
+        .border_color(t.container_highest)
+        .text_size(px(13.0))
+        .text_color(t.text_2)
+        .child(label)
+        .into_any_element()
 }
 
 /// Renders inline runs in true wrapping flow with drag selection and clickable inline links.
@@ -1233,16 +1160,7 @@ fn render_inlines(
     for (idx, item) in inlines.iter().enumerate() {
         if let Inline::LocalImage { alt, path } = item {
             if seg_start < idx {
-                col = col.child(render_styled_segment(
-                    &inlines[seg_start..idx],
-                    &format!("{key}-s{seg_idx}"),
-                    size,
-                    lh,
-                    weight,
-                    color,
-                    t,
-                    cx,
-                ));
+                col = render_segment(col, &inlines[seg_start..idx], key, seg_idx, size, lh, weight, color, t, cx);
                 seg_idx += 1;
             }
             col = col.child(render_local_image(alt, path, &format!("{key}-{idx}"), t, media, cx));
@@ -1250,18 +1168,25 @@ fn render_inlines(
         }
     }
     if seg_start < inlines.len() {
-        col = col.child(render_styled_segment(
-            &inlines[seg_start..],
-            &format!("{key}-s{seg_idx}"),
-            size,
-            lh,
-            weight,
-            color,
-            t,
-            cx,
-        ));
+        col = render_segment(col, &inlines[seg_start..], key, seg_idx, size, lh, weight, color, t, cx);
     }
     col
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_segment(
+    col: Div,
+    segment: &[Inline],
+    key: &str,
+    idx: usize,
+    size: f32,
+    lh: f32,
+    weight: FontWeight,
+    color: Hsla,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    col.child(render_styled_segment(segment, &format!("{key}-s{idx}"), size, lh, weight, color, t, cx))
 }
 
 #[cfg(test)]
@@ -1271,29 +1196,26 @@ mod tests {
     use super::*;
 
     fn assert_valid_ranges(built: &BuiltInlines) {
-        let mut prev_end = 0;
+        let mut prev = 0;
         for (range, _) in &built.highlights {
-            assert!(range.start < range.end, "empty highlight range: {range:?}");
-            assert!(range.start >= prev_end, "overlapping/unsorted highlight: {range:?} after {prev_end}");
-            assert!(range.end <= built.text.len(), "highlight out of bounds: {range:?}");
+            assert!(
+                range.start < range.end && range.start >= prev && range.end <= built.text.len(),
+                "bad highlight range: {range:?}"
+            );
             assert!(built.text.is_char_boundary(range.start) && built.text.is_char_boundary(range.end));
-            prev_end = range.end;
+            prev = range.end;
         }
-
-        let mut prev_f_end = 0;
+        prev = 0;
         for (range, _) in &built.font_overrides {
-            assert!(range.start < range.end);
-            assert!(range.start >= prev_f_end);
+            assert!(range.start < range.end && range.start >= prev);
             assert!(built.highlights.iter().any(|(hr, _)| hr == range), "font override must align with highlight");
-            prev_f_end = range.end;
+            prev = range.end;
         }
-
-        let mut prev_l_end = 0;
+        prev = 0;
         for (range, _) in &built.links {
-            assert!(range.start < range.end);
-            assert!(range.start >= prev_l_end);
+            assert!(range.start < range.end && range.start >= prev);
             assert!(built.text.is_char_boundary(range.start) && built.text.is_char_boundary(range.end));
-            prev_l_end = range.end;
+            prev = range.end;
         }
     }
 
@@ -1304,28 +1226,22 @@ mod tests {
         let built = build_inline_runs(&inlines, t.text, &t);
         assert_valid_ranges(&built);
         assert_eq!(built.text, "Plain bold italic both strike struck bold.");
-
         let hl_for = |needle: &str| -> HighlightStyle {
             let start = built.text.find(needle).unwrap();
             let end = start + needle.len();
             built.highlights.iter().find(|(r, _)| *r == (start..end)).map(|(_, h)| *h).expect(needle)
         };
-
         let b = hl_for("bold");
         assert_eq!(b.font_weight, Some(FontWeight::SEMIBOLD));
         assert_eq!(b.font_style, None);
-
         let em = hl_for("italic");
         assert_eq!(em.font_style, Some(FontStyle::Italic));
         assert_eq!(em.font_weight, None);
-
         let both = hl_for("both");
         assert_eq!(both.font_weight, Some(FontWeight::SEMIBOLD));
         assert_eq!(both.font_style, Some(FontStyle::Italic));
-
         let st = hl_for("strike");
         assert!(st.strikethrough.is_some());
-
         let sb = hl_for("struck bold");
         assert_eq!(sb.font_weight, Some(FontWeight::SEMIBOLD));
         assert!(sb.strikethrough.is_some());
@@ -1340,28 +1256,21 @@ mod tests {
         let built = build_inline_runs(&inlines, t.text, &t);
         assert_valid_ranges(&built);
         assert_eq!(built.text, "Check bold link, raw_code, bold mono, see fn here, and app.rs:10-20.");
-
         assert_eq!(built.links.len(), 3);
         assert_eq!(&built.text[built.links[0].0.clone()], "bold link");
         assert_eq!(built.links[0].1, LinkAction::Web("https://example.com".into()));
-
         assert_eq!(&built.text[built.links[1].0.clone()], "see fn here");
         assert_eq!(built.links[1].1, LinkAction::Web("https://rust-lang.org".into()));
-
         assert_eq!(&built.text[built.links[2].0.clone()], "app.rs:10-20");
         assert_eq!(built.links[2].1, LinkAction::File { path: "/tmp/app.rs".into(), start: 10, end: 20 });
-
         let link_hl = built.highlights.iter().find(|(r, _)| *r == built.links[0].0).unwrap().1;
         assert_eq!(link_hl.font_weight, Some(FontWeight::SEMIBOLD));
         assert_eq!(link_hl.color, Some(t.primary));
         assert!(link_hl.underline.is_some());
-
         let file_hl = built.highlights.iter().find(|(r, _)| *r == built.links[2].0).unwrap().1;
         assert_eq!(file_hl.font_style, Some(FontStyle::Italic));
         assert_eq!(file_hl.color, Some(t.primary));
         assert!(built.code_ranges.contains(&built.links[2].0));
-
-        // Nested inline code inside link label keeps mono override + link primary color + underline.
         let mono_slices: Vec<&str> = built.font_overrides.iter().map(|(r, _)| &built.text[r.clone()]).collect();
         assert_eq!(mono_slices, vec!["raw_code", "mono", "fn", "app.rs:10-20"]);
         let link_code_range = built.font_overrides[2].0.clone();
@@ -1384,9 +1293,10 @@ mod tests {
     #[test]
     fn word_range_selection_handles_identifiers_and_punctuation() {
         let s = "hello world_42! next";
-        assert_eq!(&s[word_range_at(s, 1)], "hello");
-        assert_eq!(&s[word_range_at(s, 9)], "world_42");
-        assert_eq!(&s[word_range_at(s, 14)], "!");
+        assert_eq!(
+            (&s[word_range_at(s, 1)], &s[word_range_at(s, 9)], &s[word_range_at(s, 14)]),
+            ("hello", "world_42", "!")
+        );
     }
 
     #[test]

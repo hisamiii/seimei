@@ -4,26 +4,22 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The 11 Material 3 Expressive identity shapes, in the exact order of web/util.js.
+#[rustfmt::skip]
 pub const IDENTITY_SHAPES: [&str; 11] = [
-    "cookie4",
-    "cookie12",
-    "cookie6",
-    "sunny",
-    "cookie9",
-    "flower",
-    "clover8",
-    "clover4",
-    "puffy-diamond",
-    "gem",
-    "pentagon",
+    "cookie4", "cookie12", "cookie6", "sunny", "cookie9", "flower",
+    "clover8", "clover4", "puffy-diamond", "gem", "pentagon",
 ];
 
 pub fn now_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    unix_duration().as_secs_f64()
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    unix_duration().as_millis() as u64
+}
+
+fn unix_duration() -> std::time::Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 /// Deterministic name hash matching `nameHash` in web/util.js.
@@ -68,28 +64,24 @@ pub fn short_elapsed(ts_secs: f64, now: f64) -> String {
     if ts_secs <= 0.0 {
         return String::new();
     }
-    let s = (now - ts_secs).max(0.0) as u64;
-    if s < 60 {
-        "now".into()
-    } else if s < 3600 {
-        format!("{}m", s / 60)
-    } else if s < 86400 {
-        format!("{}h", s / 3600)
-    } else {
-        format!("{}d", s / 86400)
-    }
+    let (n, unit) = elapsed_parts((now - ts_secs).max(0.0) as u64);
+    if unit == 's' { "now".into() } else { format!("{n}{unit}") }
 }
 
 pub fn ago(ts_secs: f64, now: f64) -> String {
-    let s = (now - ts_secs).max(0.0) as u64;
+    let (n, unit) = elapsed_parts((now - ts_secs).max(0.0) as u64);
+    if unit == 's' { "just now".into() } else { format!("{n}{unit} ago") }
+}
+
+fn elapsed_parts(s: u64) -> (u64, char) {
     if s < 60 {
-        "just now".into()
+        (s, 's')
     } else if s < 3600 {
-        format!("{}m ago", s / 60)
+        (s / 60, 'm')
     } else if s < 86400 {
-        format!("{}h ago", s / 3600)
+        (s / 3600, 'h')
     } else {
-        format!("{}d ago", s / 86400)
+        (s / 86400, 'd')
     }
 }
 
@@ -136,10 +128,14 @@ pub fn usage_duration(sec: f64) -> String {
 pub fn fmt_pct(utilization: f64) -> String {
     let pct = (utilization.max(0.0) * 100.0 * 100.0).round() / 100.0;
     let mut s = format!("{pct:.2}");
-    let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
-    s.truncate(trimmed_len);
+    trim_decimal_zeros(&mut s);
     s.push('%');
     s
+}
+
+fn trim_decimal_zeros(s: &mut String) {
+    let len = s.trim_end_matches('0').trim_end_matches('.').len();
+    s.truncate(len);
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -174,8 +170,7 @@ pub fn fmt_tokens(n: u64) -> String {
     let v = n as f64;
     if v >= 1e9 {
         let mut s = if v >= 1e10 { format!("{:.1}", v / 1e9) } else { format!("{:.2}", v / 1e9) };
-        let len = s.trim_end_matches('0').trim_end_matches('.').len();
-        s.truncate(len);
+        trim_decimal_zeros(&mut s);
         s.push('B');
         s
     } else if v >= 1e6 {
@@ -183,9 +178,7 @@ pub fn fmt_tokens(n: u64) -> String {
             format!("{:.0}M", v / 1e6)
         } else {
             let mut s = format!("{:.1}", v / 1e6);
-            if s.ends_with(".0") {
-                s.truncate(s.len() - 2);
-            }
+            trim_decimal_zeros(&mut s);
             s.push('M');
             s
         }
@@ -246,26 +239,15 @@ pub fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         None => String::new(),
-        Some(first) => {
-            let rest = chars.as_str();
-            let mut out = String::with_capacity(s.len());
-            out.extend(first.to_uppercase());
-            out.push_str(rest);
-            out
-        }
+        Some(first) => first.to_uppercase().chain(chars).collect(),
     }
 }
 
 /// Leading elapsed unit matching `elapsed(since).split(' ')[0]` in web/agents.js (`"42s"`, `"4m"`, `"1h"`).
 pub fn elapsed_compact(since_secs: f64, now: f64) -> String {
     let s = (now - since_secs).max(0.0).floor() as u64;
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m", s / 60)
-    } else {
-        format!("{}h", s / 3600)
-    }
+    let (n, unit) = if s < 3600 { elapsed_parts(s) } else { (s / 3600, 'h') };
+    format!("{n}{unit}")
 }
 
 /// Formats a timestamp as `"at <clock>"` today or `"on <D Mon> at <clock>"` another day, matching `at()` in web/util.js.
@@ -278,20 +260,18 @@ pub fn at_local(ts_secs: f64, now: f64) -> String {
 
 /// Formats a shikigami state fallback line matching `stateText()` in web/agents.js.
 pub fn worker_state_text(state: &str, updated_secs: f64, now: f64) -> String {
-    let since_text = || {
-        let at = at_local(updated_secs, now);
-        at.strip_prefix("at ").or_else(|| at.strip_prefix("on ")).unwrap_or(&at).to_string()
-    };
+    let at = at_local(updated_secs, now);
+    let since = at.strip_prefix("at ").or_else(|| at.strip_prefix("on ")).unwrap_or(&at);
     match state {
         "starting" => "Starting".into(),
-        "running" => format!("Working since {}", since_text()),
+        "running" => format!("Working since {since}"),
         "asking" => "Needs you".into(),
-        "done" => format!("Finished {}", at_local(updated_secs, now)),
-        "failed" => format!("Failed {}", at_local(updated_secs, now)),
-        "stopped" => format!("Stopped {}", at_local(updated_secs, now)),
-        "interrupted" => format!("Interrupted {}", at_local(updated_secs, now)),
-        "laptop" => format!("In a terminal on the server since {}", since_text()),
-        "released" => format!("Your session since {}", since_text()),
+        "done" => format!("Finished {at}"),
+        "failed" => format!("Failed {at}"),
+        "stopped" => format!("Stopped {at}"),
+        "interrupted" => format!("Interrupted {at}"),
+        "laptop" => format!("In a terminal on the server since {since}"),
+        "released" => format!("Your session since {since}"),
         other => other.to_string(),
     }
 }
@@ -299,10 +279,10 @@ pub fn worker_state_text(state: &str, updated_secs: f64, now: f64) -> String {
 /// Shortens `/home/<user>/...` to `~/...` matching `home()` in web/util.js.
 pub fn home_path(p: &str) -> String {
     if let Some(rest) = p.strip_prefix("/home/") {
-        if let Some(idx) = rest.find('/') {
-            return format!("~{}", &rest[idx..]);
-        }
-        return "~".into();
+        return match rest.split_once('/') {
+            Some((_, tail)) => format!("~/{tail}"),
+            None => "~".into(),
+        };
     }
     p.to_string()
 }
@@ -503,19 +483,10 @@ fn month_short(m: i32) -> &'static str {
 }
 
 fn month_long(m: i32) -> &'static str {
+    #[rustfmt::skip]
     const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
     ];
     MONTHS.get(m as usize).copied().unwrap_or("January")
 }
@@ -533,13 +504,11 @@ fn weekday_long(w: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn shape_hash_is_deterministic() {
         assert_eq!(shape_of("shader-pass"), shape_of("shader-pass"));
         assert!(IDENTITY_SHAPES.contains(&shape_of("rust-sse-pool")));
     }
-
     #[test]
     fn formatting_matches_web() {
         assert_eq!(fmt_pct(0.68), "68%");
@@ -559,7 +528,6 @@ mod tests {
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
     }
-
     #[test]
     fn usd_saved_and_tokens_match_web_usage_js() {
         assert_eq!(fmt_usd(0.0), "$0.00");
@@ -570,13 +538,11 @@ mod tests {
         assert_eq!(fmt_usd(1234.4), "$1,234");
         assert_eq!(fmt_usd(1234.6), "$1,235");
         assert_eq!(fmt_usd(1_234_567.0), "$1,234,567");
-
         assert_eq!(fmt_saved_usd(0.0), "~$0");
         assert_eq!(fmt_saved_usd(0.45), "~$0.45");
         assert_eq!(fmt_saved_usd(1.0), "~$1");
         assert_eq!(fmt_saved_usd(38.42), "~$38");
         assert_eq!(fmt_saved_usd(1234.6), "~$1,235");
-
         assert_eq!(fmt_tokens(0), "0");
         assert_eq!(fmt_tokens(912), "912");
         assert_eq!(fmt_tokens(1_000), "1k");
@@ -592,7 +558,6 @@ mod tests {
         assert_eq!(fmt_tokens(10_000_000_000), "10B");
         assert_eq!(fmt_tokens(12_300_000_000), "12.3B");
     }
-
     #[test]
     fn name_hash_and_tint_index_match_js_including_non_bmp_emoji() {
         // JS: `for (const c of s) h = (h * 101 + c.charCodeAt(0)) >>> 0`
@@ -600,18 +565,15 @@ mod tests {
         let emoji_a = "\u{1F680}a";
         let want_name = 55357u32.wrapping_mul(101).wrapping_add(97);
         assert_eq!(name_hash(emoji_a), want_name);
-
         // JS: `for (const c of 'seimei') h = (h * 31 + c.charCodeAt(0)) >>> 0` -> h % 10
         let mut h_seimei: u32 = 0;
         for ch in "seimei".chars() {
             h_seimei = h_seimei.wrapping_mul(31).wrapping_add(ch as u32);
         }
         assert_eq!(tint_index("seimei"), (h_seimei as usize) % 10);
-
         let want_tint = (55357u32.wrapping_mul(31).wrapping_add(97) as usize) % 10;
         assert_eq!(tint_index(emoji_a), want_tint);
     }
-
     #[test]
     fn doing_phrases_and_worker_state_text_match_web() {
         assert_eq!(doing_phrase("Bash"), "running a command");
@@ -630,18 +592,15 @@ mod tests {
         assert_eq!(doing_phrase("mcp__shikigami__message_peer"), "messaging a peer");
         assert_eq!(doing_phrase("mcp__shikigami__broadcast_channel"), "broadcasting to a channel");
         assert_eq!(doing_phrase("CustomTool"), "using CustomTool");
-
         assert_eq!(elapsed_compact(100.0, 142.0), "42s");
         assert_eq!(elapsed_compact(100.0, 352.0), "4m");
         assert_eq!(elapsed_compact(100.0, 3800.0), "1h");
-
         let now = 1_700_000_000.0;
         assert_eq!(worker_state_text("starting", now, now), "Starting");
         assert_eq!(worker_state_text("asking", now, now), "Needs you");
         assert!(worker_state_text("done", now, now).starts_with("Finished at "));
         assert!(worker_state_text("running", now, now).starts_with("Working since "));
     }
-
     #[test]
     fn clock_locale_24h_and_12h_formatting() {
         assert!(parse_t_fmt_is_24h("%H:%M:%S"));
@@ -649,7 +608,6 @@ mod tests {
         assert!(parse_t_fmt_is_24h("%R"));
         assert!(!parse_t_fmt_is_24h("%I:%M:%S %p"));
         assert!(!parse_t_fmt_is_24h("%r"));
-
         let ts = 1_700_000_000.0;
         let c24 = clock_local_with_24h(ts, true);
         let c12 = clock_local_with_24h(ts, false);

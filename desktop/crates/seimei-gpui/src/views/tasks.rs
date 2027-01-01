@@ -8,15 +8,17 @@ use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent,
     MouseUpEvent, SharedString, StyledText, div, px,
 };
-use seimei_client::format::{clock_local, day_label, now_secs, phase_ms, shape_of};
+use seimei_client::format::{clock_local, now_secs, phase_ms, shape_of};
 use serde_json::Value;
 
-use super::{icon_tile_round, page_scroll, section_heading_with_count};
+use super::{
+    LayoutExt, error_banner_shell, group_by_day, group_radii, icon_tile_round, page_scroll, section_heading_with_count,
+    section_title, tabular_text, v_stack,
+};
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::widgets::{
-    apply_group_radii, apply_stateful_group_radii, connected_segmented_button, empty_state, focus_ring_style,
-    is_activate_key, tonal_pill,
+    apply_group_radii, connected_segmented_button, empty_state, focus_ring_style, is_activate_key, tonal_pill,
 };
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::shapes::{animated_chevron, shaped_badge, shaped_badge_arrive, wavy_progress};
@@ -339,24 +341,14 @@ fn render_sub_parts(
             text_row =
                 text_row.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(plain_color).child(", "));
         }
-        let span = match part {
-            SubPart::Plain(s) => {
-                div().text_size(px(14.0)).line_height(px(20.0)).text_color(plain_color).child(s.clone())
-            }
-            SubPart::Warn(s) => div()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.warn)
-                .child(s.clone()),
-            SubPart::Accent(s) => div()
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.primary)
-                .child(s.clone()),
+        let (text, color, weight) = match part {
+            SubPart::Plain(s) => (s, plain_color, FontWeight::NORMAL),
+            SubPart::Warn(s) => (s, t.warn, FontWeight::MEDIUM),
+            SubPart::Accent(s) => (s, t.primary, FontWeight::MEDIUM),
         };
-        text_row = text_row.child(span);
+        text_row = text_row.child(
+            div().text_size(px(14.0)).line_height(px(20.0)).font_weight(weight).text_color(color).child(text.clone()),
+        );
     }
 
     let mut row = div().w_full().flex().items_center().gap(px(8.0)).child(text_row);
@@ -366,15 +358,7 @@ fn render_sub_parts(
         && let Some(id) = it["id"].as_str()
         && id.starts_with('#')
     {
-        row = row.child(
-            div()
-                .flex_none()
-                .font(tabular_font())
-                .text_size(px(12.0))
-                .line_height(px(16.0))
-                .text_color(t.text_3)
-                .child(id.to_string()),
-        );
+        row = row.child(tabular_text(id.to_string(), 12.0, Some(16.0), t.text_3, FontWeight::NORMAL).flex_none());
     }
 
     row
@@ -400,9 +384,7 @@ fn render_user_tick_button(
         .size(px(40.0))
         .flex_none()
         .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
+        .center_row()
         .cursor_pointer()
         .focus_visible(|s| focus_ring_style(s, t))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -415,6 +397,140 @@ fn render_user_tick_button(
         .child(visual)
 }
 
+fn tasks_view_seg(
+    id: &'static str,
+    label: &'static str,
+    idx: usize,
+    view: &'static str,
+    active: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    connected_segmented_button(id, label, idx, 3, active, true, t.container, t).on_click(cx.listener(
+        move |app, _, _, cx| {
+            app.state.tasks_view = view.into();
+            app.prefs.tasks_view = view.into();
+            seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+            if view == "watches" {
+                app.refresh_watches(cx);
+            }
+            cx.notify();
+        },
+    ))
+}
+
+fn tasks_page(content: impl gpui::IntoElement, bottom_pad: f32, app: &SeimeiApp) -> gpui::Stateful<Div> {
+    page_scroll(
+        "tasks-scroll",
+        div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(content),
+        12.0,
+        bottom_pad,
+        app,
+    )
+}
+
+fn tasks_placeholder(switcher: Div, title: &str, subtitle: &str, t: &SeimeiTheme) -> AnyElement {
+    div().w_full().col().child(switcher).child(empty_state(title, subtitle, t)).into_any_element()
+}
+
+fn centered_status(msg: &str, py: f32, t: &SeimeiTheme) -> Div {
+    div()
+        .w_full()
+        .py(px(py))
+        .flex()
+        .justify_center()
+        .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg.to_string()))
+}
+
+fn swipe_state(app: &SeimeiApp, eligible: bool, id: &str) -> (f32, bool, bool) {
+    let dx = if eligible && app.state.tasks_swipe_tid.as_deref() == Some(id) { app.state.tasks_swipe_dx } else { 0.0 };
+    (dx, dx > 0.0, dx >= SWIPE_ARM_PX)
+}
+
+fn swipe_overlay(armed: bool, t: &SeimeiTheme) -> Div {
+    div()
+        .absolute()
+        .left(px(20.0))
+        .top_0()
+        .bottom_0()
+        .row()
+        .type_style(14.0, FontWeight::BOLD, t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
+        .child("Done")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swipe_row_shell(
+    id: String,
+    idx: usize,
+    total: usize,
+    bg: Hsla,
+    swiping_this: bool,
+    armed: bool,
+    inner: impl IntoElement,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    group_radii(
+        div().id(ElementId::Name(SharedString::from(id))).relative().w_full().overflow_hidden().bg(if swiping_this {
+            t.ok_container
+        } else {
+            bg
+        }),
+        idx,
+        total,
+    )
+    .focus_visible(|s| focus_ring_style(s, t))
+    .when(swiping_this, |el| el.child(swipe_overlay(armed, t)))
+    .child(inner)
+}
+
+fn group_card(id: impl Into<String>, idx: usize, total: usize, bg: Hsla, t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    let hover = state_layer_hover(t.text, bg);
+    let press = state_layer_press(t.text, bg);
+    let id = ElementId::Name(SharedString::from(id.into()));
+    group_radii(div().id(id).w_full().bg(bg), idx, total).pointer_hover_press(hover, press)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn board_nav_card(
+    id: &'static str,
+    gap: f32,
+    title: Div,
+    subtitle: String,
+    leading: Option<AnyElement>,
+    trailing: impl IntoElement,
+    bottom_radius: f32,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+    on_click: impl Fn(&mut SeimeiApp, &mut Context<SeimeiApp>) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover = state_layer_hover(t.text, t.container);
+    let press = state_layer_press(t.text, t.container);
+    let mut card = div()
+        .id(id)
+        .w_full()
+        .mt(px(16.0))
+        .row_box(64.0, 16.0, 12.0)
+        .rounded_tl(px(M3Shape::LG_INC))
+        .rounded_tr(px(M3Shape::LG_INC))
+        .rounded_bl(px(bottom_radius))
+        .rounded_br(px(bottom_radius))
+        .bg(t.container)
+        .row_gap(gap)
+        .pointer_hover_press(hover, press)
+        .on_click(cx.listener(move |app, _, _, cx| on_click(app, cx)));
+    if let Some(leading) = leading {
+        card = card.child(leading);
+    }
+    card.child(
+        div()
+            .fill()
+            .col_gap(2.0)
+            .child(title)
+            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3).truncate()).child(subtitle)),
+    )
+    .child(trailing)
+}
+
 pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
     let t = &app.theme;
     let view = app.state.tasks_view.as_str();
@@ -424,13 +540,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
 
     if app.state.tasks_show_archived {
         let body = render_tasks_archive(app, cx);
-        return page_scroll(
-            "tasks-scroll",
-            div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(body),
-            12.0,
-            bottom_pad,
-            app,
-        );
+        return tasks_page(body, bottom_pad, app);
     }
 
     let switcher = div()
@@ -438,44 +548,13 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         .flex()
         .gap(px(2.0))
         .mb(px(8.0))
-        .child(connected_segmented_button("tv-now", "Now", 0, 3, view == "now", true, t.container, t).on_click(
-            cx.listener(|app, _, _, cx| {
-                app.state.tasks_view = "now".into();
-                app.prefs.tasks_view = "now".into();
-                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
-                cx.notify();
-            }),
-        ))
-        .child(connected_segmented_button("tv-all", "All", 1, 3, all_view, true, t.container, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.tasks_view = "all".into();
-                app.prefs.tasks_view = "all".into();
-                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
-                cx.notify();
-            },
-        )))
-        .child(connected_segmented_button("tv-watches", "Watches", 2, 3, watches_view, true, t.container, t).on_click(
-            cx.listener(|app, _, _, cx| {
-                app.state.tasks_view = "watches".into();
-                app.prefs.tasks_view = "watches".into();
-                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
-                app.refresh_watches(cx);
-                cx.notify();
-            }),
-        ));
+        .child(tasks_view_seg("tv-now", "Now", 0, "now", view == "now", t, cx))
+        .child(tasks_view_seg("tv-all", "All", 1, "all", all_view, t, cx))
+        .child(tasks_view_seg("tv-watches", "Watches", 2, "watches", watches_view, t, cx));
 
     if watches_view {
-        return page_scroll(
-            "tasks-scroll",
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .mx_auto()
-                .flex()
-                .flex_col()
-                .child(switcher)
-                .child(crate::views::secondary::render_watches_content(app, cx)),
-            12.0,
+        return tasks_page(
+            div().w_full().col().child(switcher).child(crate::views::secondary::render_watches_content(app, cx)),
             bottom_pad,
             app,
         );
@@ -489,10 +568,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                     .w_full()
                     .py(px(48.0))
                     .px(px(24.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.0))
+                    .col_center_gap(12.0)
                     .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
                     .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
                     .child(
@@ -501,65 +577,36 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                     )
                     .into_any_element()
             } else {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(switcher)
-                    .child(empty_state("Tasks", "Loading board...", t))
-                    .into_any_element()
+                tasks_placeholder(switcher, "Tasks", "Loading board...", t)
             }
         }
         Some(data) => {
             let all_items = collect_tasks(data);
             let archived_count = data["archived"].as_u64().unwrap_or(0);
             if all_items.is_empty() && archived_count == 0 {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(switcher)
-                    .child(empty_state(
-                        "No tasks",
-                        if all_view { "No tasks on the board yet." } else { "Tasks agents need from you appear here." },
-                        t,
-                    ))
-                    .into_any_element()
+                tasks_placeholder(
+                    switcher,
+                    "No tasks",
+                    if all_view { "No tasks on the board yet." } else { "Tasks agents need from you appear here." },
+                    t,
+                )
             } else {
                 let mut wrap = div().w_full().flex().flex_col().child(switcher);
                 if let Some(err) = &app.state.tasks_error
                     && !app.state.tasks_loading
                 {
                     wrap = wrap.child(
-                        div()
-                            .w_full()
+                        error_banner_shell(t)
                             .mt(px(8.0))
                             .px(px(16.0))
-                            .py(px(10.0))
-                            .rounded(px(M3Shape::MD))
-                            .bg(t.error_container)
-                            .text_color(t.on_error_container)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.0))
-                                    .truncate()
-                                    .child(format!("Couldn't refresh tasks: {err}")),
-                            )
+                            .between_gap(12.0)
+                            .child(div().flex_1().min_w_0().truncate().child(format!("Couldn't refresh tasks: {err}")))
                             .child(
                                 div()
                                     .id("tasks-inline-retry")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
+                                    .pad_xy(10.0, 4.0)
                                     .rounded_full()
-                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.on_error_container)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx)))
                                     .child("Retry"),
@@ -576,13 +623,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         }
     };
 
-    page_scroll(
-        "tasks-scroll",
-        div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(content),
-        12.0,
-        bottom_pad,
-        app,
-    )
+    tasks_page(content, bottom_pad, app)
 }
 
 fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
@@ -621,20 +662,15 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
             div()
                 .w_full()
                 .mt(px(16.0))
-                .px(px(16.0))
-                .py(px(12.0))
+                .pad_xy(16.0, 12.0)
                 .min_h(px(68.0))
-                .rounded(px(M3Shape::XL))
-                .bg(t.ok_container)
+                .rounded_bg(M3Shape::XL, t.ok_container)
                 .text_color(t.on_ok_container)
-                .flex()
-                .items_center()
-                .gap(px(16.0))
+                .row_gap(16.0)
                 .child(animated_badge)
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .col()
                         .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_ok_container)).child("All clear"))
                         .child(
                             M3Type::BODY_MD
@@ -652,17 +688,13 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
 
         let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let mut idx = 0usize;
-        for item in &asks {
-            let mut parts = meta_parts(item, true);
-            parts.push(SubPart::Plain("question".into()));
-            grp = grp.child(render_needs_row(app, item, TaskKind::Ask, parts, idx, total_rows, cx));
-            idx += 1;
-        }
-        for item in &review {
-            let mut parts = meta_parts(item, true);
-            parts.push(SubPart::Plain("review".into()));
-            grp = grp.child(render_needs_row(app, item, TaskKind::Review, parts, idx, total_rows, cx));
-            idx += 1;
+        for (list, kind, label) in [(&asks, TaskKind::Ask, "question"), (&review, TaskKind::Review, "review")] {
+            for item in list {
+                let mut parts = meta_parts(item, true);
+                parts.push(SubPart::Plain(label.into()));
+                grp = grp.child(render_needs_row(app, item, kind, parts, idx, total_rows, cx));
+                idx += 1;
+            }
         }
         for item in yours.iter().take(shown_yours) {
             grp = grp.child(render_needs_row(
@@ -681,21 +713,14 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
             let hover = state_layer_hover(t.on_warn_container, t.warn_container);
             let press = state_layer_press(t.on_warn_container, t.warn_container);
             grp = grp.child(
-                apply_stateful_group_radii(
+                group_radii(
                     div().id("needs-more").w_full().min_h(px(48.0)).px(px(16.0)).bg(t.warn_container),
                     idx,
                     total_rows,
-                    M3Shape::XL,
-                    M3Shape::SM,
                 )
-                .flex()
-                .items_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.on_warn_container)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press))
+                .row()
+                .type_style(14.0, FontWeight::MEDIUM, t.on_warn_container)
+                .pointer_hover_press(hover, press)
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.state.tasks_needs_expanded = true;
                     app.state.show_all_needs = true;
@@ -710,25 +735,21 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
     // Running section with wavy progress bar.
     if !running.is_empty() {
         col = col.child(section_heading_with_count("Running", running.len(), t.primary));
-        let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let n = running.len();
-        for (i, item) in running.iter().enumerate() {
-            grp = grp.child(render_running_row(app, item, i, n, cx));
-        }
-        col = col.child(grp);
+        col = col.child(
+            v_stack(2.0).children(running.iter().enumerate().map(|(i, item)| render_running_row(app, item, i, n, cx))),
+        );
     }
 
     // Up next section (all shikigami's next open task; no 6-item cap).
     if !up_next.is_empty() {
         col = col.child(section_heading_with_count("Up next", up_next.len(), t.text_2));
-        let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let n = up_next.len();
-        for (i, item) in up_next.iter().enumerate() {
+        col = col.child(v_stack(2.0).children(up_next.iter().enumerate().map(|(i, item)| {
             let owner = item["owner"].as_str().unwrap_or("");
             let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner.to_string())] };
-            grp = grp.child(render_task_row(app, item, TaskKind::Open, parts, "upnext", i, n, false, false, "", cx));
-        }
-        col = col.child(grp);
+            render_task_row(app, item, TaskKind::Open, parts, "upnext", i, n, false, false, "", cx)
+        })));
     }
 
     col
@@ -772,22 +793,14 @@ fn build_project_buckets(data: &Value) -> (Vec<ProjectBucket<'_>>, Vec<ProjectBu
     let mut gone = Vec::new();
 
     for (orig_idx, (name, paused)) in entries.into_iter().enumerate() {
-        let mut live = Vec::new();
-        let mut done = Vec::new();
+        let mut live: Vec<&Value> = Vec::new();
+        let mut done: Vec<&Value> = Vec::new();
         for &item in &all {
             if item["project"].as_str() == Some(name.as_str()) {
-                if item["state"].as_str() == Some("done") {
-                    done.push(item);
-                } else {
-                    live.push(item);
-                }
+                (if item["state"].as_str() == Some("done") { &mut done } else { &mut live }).push(item);
             }
         }
-        done.sort_by(|a, b| {
-            let da = a["done_at"].as_f64().unwrap_or(0.0);
-            let db = b["done_at"].as_f64().unwrap_or(0.0);
-            db.total_cmp(&da)
-        });
+        done.sort_by(|a, b| b["done_at"].as_f64().unwrap_or(0.0).total_cmp(&a["done_at"].as_f64().unwrap_or(0.0)));
 
         if live.is_empty() {
             gone.push(name);
@@ -919,48 +932,26 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
         match row_item {
             BoardRowItem::ProjectHeader { name, live_len, summary_parts, open, idx_tag } => {
                 let name_click = name.clone();
-                let bg = t.container;
-                let hover = state_layer_hover(t.text, bg);
-                let press = state_layer_press(t.text, bg);
-                let mut hdr = apply_stateful_group_radii(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("prow-{idx_tag}"))))
-                        .w_full()
-                        .min_h(px(64.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(bg),
-                    idx,
-                    total,
-                    M3Shape::LG_INC,
-                    M3Shape::XS,
-                )
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, t))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.toggle_task_project_open(name_click.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            M3Type::TITLE_MD
-                                .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate())
-                                .child(name),
-                        )
-                        .when(!open && !summary_parts.is_empty(), |el| {
-                            el.child(render_sub_parts(&summary_parts, None, false, t.text_3, false, t))
-                        }),
-                );
+                let mut hdr = group_card(format!("prow-{idx_tag}"), idx, total, t.container, t)
+                    .row_box(64.0, 16.0, 12.0)
+                    .row_gap(12.0)
+                    .focus_visible(|s| focus_ring_style(s, t))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.toggle_task_project_open(name_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .fill()
+                            .col_gap(2.0)
+                            .child(
+                                M3Type::TITLE_MD
+                                    .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate())
+                                    .child(name),
+                            )
+                            .when(!open && !summary_parts.is_empty(), |el| {
+                                el.child(render_sub_parts(&summary_parts, None, false, t.text_3, false, t))
+                            }),
+                    );
 
                 if open && live_len > 0 {
                     hdr = hdr.child(
@@ -975,9 +966,7 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
                             .text_color(t.text_2)
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .justify_center()
+                            .center_row()
                             .child(live_len.to_string()),
                     );
                 }
@@ -996,41 +985,24 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
             }
             BoardRowItem::DoneFold { name, done_count, shown, idx_tag } => {
                 let done_name = name.clone();
-                let bg = t.container_high;
-                let hover = state_layer_hover(t.text, bg);
-                let press = state_layer_press(t.text, bg);
                 let label = if shown { "Hide done".to_string() } else { format!("{done_count} done") };
-                let mut fold = apply_stateful_group_radii(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("tfold-{idx_tag}"))))
-                        .w_full()
-                        .min_h(px(48.0))
-                        .pl(px(24.0))
-                        .pr(px(16.0))
-                        .py(px(10.0))
-                        .bg(bg),
-                    idx,
-                    total,
-                    M3Shape::LG_INC,
-                    M3Shape::XS,
-                )
-                .flex()
-                .items_center()
-                .gap(px(16.0))
-                .text_size(px(14.0))
-                .text_color(t.text_3)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if !app.state.tasks_done_open.remove(&done_name) {
-                        app.state.tasks_done_open.insert(done_name.clone());
-                    }
-                    app.state.open_done_projects.remove(&done_name);
-                    cx.notify();
-                }))
-                .child(icon(Icon::Check, 18.0, t.ok))
-                .child(label);
+                let mut fold = group_card(format!("tfold-{idx_tag}"), idx, total, t.container_high, t)
+                    .min_h(px(48.0))
+                    .pl(px(24.0))
+                    .pr(px(16.0))
+                    .py(px(10.0))
+                    .row_gap(16.0)
+                    .text_size(px(14.0))
+                    .text_color(t.text_3)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.state.tasks_done_open.remove(&done_name) {
+                            app.state.tasks_done_open.insert(done_name.clone());
+                        }
+                        app.state.open_done_projects.remove(&done_name);
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Check, 18.0, t.ok))
+                    .child(label);
                 if !reduced {
                     fold = fold.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                 }
@@ -1064,47 +1036,21 @@ fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
         let held_names = held_buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
         let paused_open = app.state.tasks_paused_open;
         let title = if held_count == 1 { "1 paused project".into() } else { format!("{held_count} paused projects") };
-        let bg = t.container;
-        let hover = state_layer_hover(t.text, bg);
-        let press = state_layer_press(t.text, bg);
-
-        let toggle = div()
-            .id("tasks-paused-toggle")
-            .w_full()
-            .mt(px(16.0))
-            .min_h(px(64.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded_tl(px(M3Shape::LG_INC))
-            .rounded_tr(px(M3Shape::LG_INC))
-            .rounded_bl(px(if paused_open { M3Shape::XS } else { M3Shape::LG_INC }))
-            .rounded_br(px(if paused_open { M3Shape::XS } else { M3Shape::LG_INC }))
-            .bg(bg)
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(|app, _, _, cx| {
+        let toggle = board_nav_card(
+            "tasks-paused-toggle",
+            12.0,
+            M3Type::TITLE_MD.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2)).child(title),
+            held_names,
+            None,
+            icon(if paused_open { Icon::ChevronUp } else { Icon::ChevronDown }, 20.0, t.text_3),
+            if paused_open { M3Shape::XS } else { M3Shape::LG_INC },
+            t,
+            cx,
+            |app, cx| {
                 app.state.tasks_paused_open = !app.state.tasks_paused_open;
                 cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        M3Type::TITLE_MD
-                            .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2))
-                            .child(title),
-                    )
-                    .child(M3Type::BODY_MD.apply(div().text_color(t.text_3).truncate()).child(held_names)),
-            )
-            .child(icon(if paused_open { Icon::ChevronUp } else { Icon::ChevronDown }, 20.0, t.text_3));
+            },
+        );
 
         col = col.child(toggle);
         if paused_open {
@@ -1121,39 +1067,18 @@ fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
         } else {
             format!("{done_count} done")
         };
-        let bg = t.container;
-        let hover = state_layer_hover(t.text, bg);
-        let press = state_layer_press(t.text, bg);
-        col = col.child(
-            div()
-                .id("tasks-archived-entry")
-                .w_full()
-                .mt(px(16.0))
-                .min_h(px(64.0))
-                .px(px(16.0))
-                .py(px(12.0))
-                .rounded(px(M3Shape::LG_INC))
-                .bg(bg)
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press))
-                .on_click(cx.listener(|app, _, _, cx| app.open_tasks_archive(cx)))
-                .child(icon_tile_round(Icon::Archive, 20.0, 40.0, t.container_high, t.text_2))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Archived"))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text_3).truncate()).child(subtitle)),
-                )
-                .child(icon(Icon::ChevronRight, 20.0, t.text_3)),
-        );
+        col = col.child(board_nav_card(
+            "tasks-archived-entry",
+            14.0,
+            M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Archived"),
+            subtitle,
+            Some(icon_tile_round(Icon::Archive, 20.0, 40.0, t.container_high, t.text_2).into_any_element()),
+            icon(Icon::ChevronRight, 20.0, t.text_3),
+            M3Shape::LG_INC,
+            t,
+            cx,
+            |app, cx| app.open_tasks_archive(cx),
+        ));
     }
 
     col
@@ -1178,18 +1103,14 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let header = div()
         .w_full()
         .min_h(px(48.0))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
+        .row_gap(8.0)
         .child(
             div()
                 .id("tarch-back")
                 .size(px(40.0))
                 .rounded_full()
                 .bg(back_base_bg)
-                .flex()
-                .items_center()
-                .justify_center()
+                .center_row()
                 .cursor_pointer()
                 .hover(move |s| s.bg(back_hover))
                 .on_click(cx.listener(|app, _, _, cx| app.close_tasks_archive(cx)))
@@ -1198,9 +1119,7 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         .child(
             div()
                 .flex_1()
-                .flex()
-                .items_baseline()
-                .gap(px(8.0))
+                .baseline_gap(8.0)
                 .child(
                     M3Type::TITLE_MD
                         .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text))
@@ -1216,9 +1135,7 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         .px(px(14.0))
         .rounded_full()
         .bg(t.container)
-        .flex()
-        .items_center()
-        .gap(px(10.0))
+        .row_gap(10.0)
         .child(icon(Icon::Search, 18.0, t.text_3))
         .child(div().flex_1().min_w_0().child(app.tasks_archive_input.clone()));
 
@@ -1228,9 +1145,7 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
                 .id("tarch-clear")
                 .size(px(28.0))
                 .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .center_row()
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.state.tasks_archive_query.clear();
@@ -1244,51 +1159,24 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let mut col = div().w_full().flex().flex_col().child(header).child(search_bar);
 
     if app.state.tasks_archive_loading && hits.is_empty() {
-        return col.child(
-            div()
-                .w_full()
-                .py(px(48.0))
-                .flex()
-                .justify_center()
-                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child("Loading archive...")),
-        );
+        return col.child(centered_status("Loading archive...", 48.0, t));
     }
 
     if hits.is_empty() {
         let msg =
             if query_raw.is_empty() { "Nothing done yet. Done items move here a day after." } else { "No matches" };
-        return col.child(
-            div()
-                .w_full()
-                .py(px(48.0))
-                .flex()
-                .justify_center()
-                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg)),
-        );
+        return col.child(centered_status(msg, 48.0, t));
     }
 
-    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
-    for item in hits {
-        let ts = item["done_at"].as_f64().or_else(|| item["updated"].as_f64()).unwrap_or(0.0);
-        let d = day_label(ts, now);
-        if let Some((last_day, rows)) = groups.last_mut()
-            && last_day == &d
-        {
-            rows.push(item);
-        } else {
-            groups.push((d, vec![item]));
-        }
-    }
+    let groups =
+        group_by_day(&hits, |item| item["done_at"].as_f64().or_else(|| item["updated"].as_f64()).unwrap_or(0.0), now);
 
     for (gi, (day, rows)) in groups.into_iter().enumerate() {
-        col =
-            col.child(div().mt(px(20.0)).mb(px(8.0)).px(px(16.0)).child(
-                M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2)).child(day),
-            ));
+        col = col.child(section_title(day, t).mt(px(20.0)).mb(px(8.0)).px(px(16.0)));
         let n = rows.len();
-        let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let prefix = format!("arch-{gi}");
-        for (i, item) in rows.iter().enumerate() {
+        let grp = v_stack(2.0).children(rows.into_iter().enumerate().map(|(i, (_, item))| {
+            let item = *item;
             let proj = item["project"].as_str().unwrap_or("");
             let owner = item["owner"].as_str().unwrap_or("");
             let mut parts = Vec::new();
@@ -1298,9 +1186,8 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
             if !owner.is_empty() && owner != "you" && owner != proj {
                 parts.push(SubPart::Plain(owner.to_string()));
             }
-            grp =
-                grp.child(render_task_row(app, item, TaskKind::Done, parts, &prefix, i, n, true, false, query_raw, cx));
-        }
+            render_task_row(app, item, TaskKind::Done, parts, &prefix, i, n, true, false, query_raw, cx)
+        }));
         col = col.child(grp);
     }
 
@@ -1340,14 +1227,7 @@ fn render_needs_row(
         .into_any_element()
     };
 
-    let swipe_dx =
-        if kind == TaskKind::You && state != "done" && app.state.tasks_swipe_tid.as_deref() == Some(id.as_str()) {
-            app.state.tasks_swipe_dx
-        } else {
-            0.0
-        };
-    let swiping_this = swipe_dx > 0.0;
-    let armed = swipe_dx >= SWIPE_ARM_PX;
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, kind == TaskKind::You && state != "done", &id);
 
     let inner = apply_group_radii(
         div().w_full().min_h(px(64.0)).px(px(16.0)).py(px(12.0)).ml(px(swipe_dx)).bg(t.warn_container),
@@ -1356,50 +1236,18 @@ fn render_needs_row(
         M3Shape::XL,
         M3Shape::SM,
     )
-    .flex()
-    .items_center()
-    .gap(px(16.0))
+    .row_gap(16.0)
     .child(leading)
     .child(
         div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
+            .fill()
+            .col_gap(2.0)
             .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_warn_container).line_clamp(2)).child(title))
             .child(render_sub_parts(&parts, Some(item), false, t.on_warn_container.with_alpha(0.85), true, t)),
     );
 
-    let mut row = apply_stateful_group_radii(
-        div()
-            .id(ElementId::Name(SharedString::from(format!("tneed-{id}-{idx}"))))
-            .relative()
-            .w_full()
-            .overflow_hidden()
-            .bg(if swiping_this { t.ok_container } else { t.warn_container }),
-        idx,
-        total,
-        M3Shape::XL,
-        M3Shape::SM,
-    )
-    .focus_visible(|s| focus_ring_style(s, t))
-    .when(swiping_this, |el| {
-        el.child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .top_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
-                .child("Done"),
-        )
-    })
-    .child(inner);
+    let mut row =
+        swipe_row_shell(format!("tneed-{id}-{idx}"), idx, total, t.warn_container, swiping_this, armed, inner, t);
 
     if kind == TaskKind::You && state != "done" && !id.is_empty() {
         row = attach_swipe_to_tick(row, id, cx);
@@ -1435,22 +1283,16 @@ fn render_running_row(
     let bg = t.container;
     let hover = state_layer_hover(t.text, bg);
     let reduced = is_reduced_motion();
-    let mut row = apply_stateful_group_radii(
+    let mut row = group_radii(
         div()
             .id(ElementId::Name(SharedString::from(format!("trun-{id}-{idx}"))))
             .w_full()
-            .min_h(px(64.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .row_box(64.0, 16.0, 12.0)
             .bg(bg),
         idx,
         total,
-        M3Shape::LG_INC,
-        M3Shape::XS,
     )
-    .flex()
-    .flex_col()
-    .gap(px(2.0))
+    .col_gap(2.0)
     .focus_visible(|s| focus_ring_style(s, t))
     .when(nav_target.is_some(), |el| el.hover(move |s| s.bg(hover)))
     .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
@@ -1467,9 +1309,7 @@ fn render_progress_bar(frac: Option<f32>, prog_label: &str, freeze_motion: bool,
     div()
         .mt(px(8.0))
         .w_full()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
+        .row_gap(12.0)
         .child(div().flex_1().child(wavy_progress(frac, t.primary, t.container_highest, freeze_motion)))
         .when(!prog_label.is_empty(), |el| {
             el.child(
@@ -1529,27 +1369,12 @@ fn render_task_row(
             TaskKind::Done => (Icon::Check, t.ok),
             TaskKind::Open | TaskKind::You => (Icon::OpenDot, t.text_3),
         };
-        Some(
-            div()
-                .size(px(40.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(ic, 18.0, ic_color))
-                .into_any_element(),
-        )
+        Some(div().size(px(40.0)).flex_none().center_row().child(icon(ic, 18.0, ic_color)).into_any_element())
     } else {
         None
     };
 
-    let swipe_dx = if owner == "you" && !done && app.state.tasks_swipe_tid.as_deref() == Some(id.as_str()) {
-        app.state.tasks_swipe_dx
-    } else {
-        0.0
-    };
-    let swiping_this = swipe_dx > 0.0;
-    let armed = swipe_dx >= SWIPE_ARM_PX;
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, owner == "you" && !done, &id);
 
     let mut tx_col =
         div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(2.0)).child(
@@ -1570,59 +1395,26 @@ fn render_task_row(
 
     let hover = state_layer_hover(title_fg, base_bg);
     let reduced = is_reduced_motion();
-    let mut inner = apply_stateful_group_radii(
+    let mut inner = group_radii(
         div()
             .id(ElementId::Name(SharedString::from(format!("trow-in-{key_prefix}-{id}-{idx}"))))
             .w_full()
-            .min_h(px(if in_project { 56.0 } else { 64.0 }))
-            .px(px(16.0))
-            .py(px(10.0))
+            .row_box(if in_project { 56.0 } else { 64.0 }, 16.0, 10.0)
             .ml(px(swipe_dx))
             .bg(base_bg),
         idx,
         total,
-        M3Shape::LG_INC,
-        M3Shape::XS,
     )
     .when(nav_target.is_some() && !swiping_this, |el| el.hover(move |s| s.bg(hover)))
-    .flex()
-    .items_center()
-    .gap(px(12.0))
+    .row_gap(12.0)
     .children(leading)
     .child(tx_col);
     if !reduced && !swiping_this {
         inner = inner.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
     }
 
-    let mut row = apply_stateful_group_radii(
-        div()
-            .id(ElementId::Name(SharedString::from(format!("trow-{key_prefix}-{id}-{idx}"))))
-            .relative()
-            .w_full()
-            .overflow_hidden()
-            .bg(if swiping_this { t.ok_container } else { base_bg }),
-        idx,
-        total,
-        M3Shape::LG_INC,
-        M3Shape::XS,
-    )
-    .focus_visible(|s| focus_ring_style(s, t))
-    .when(swiping_this, |el| {
-        el.child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .top_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
-                .child("Done"),
-        )
-    })
-    .child(inner);
+    let mut row =
+        swipe_row_shell(format!("trow-{key_prefix}-{id}-{idx}"), idx, total, base_bg, swiping_this, armed, inner, t);
 
     if owner == "you" && !done && !id.is_empty() {
         row = attach_swipe_to_tick(row, id, cx);
@@ -1772,10 +1564,8 @@ mod tests {
     fn project_partitioning_ranking_and_archive_merge_match_web() {
         let board = json!({
             "projects": [
-                { "name": "quiet", "paused": false },
-                { "name": "urgent", "paused": false },
-                { "name": "held", "paused": true },
-                { "name": "finished", "paused": false }
+                { "name": "quiet", "paused": false }, { "name": "urgent", "paused": false },
+                { "name": "held", "paused": true }, { "name": "finished", "paused": false }
             ],
             "tasks": [
                 { "id": "#1", "project": "quiet", "owner": "w1", "state": "open", "pos": 1 },

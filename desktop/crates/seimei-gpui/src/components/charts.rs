@@ -344,6 +344,44 @@ pub(crate) fn tool_btn_icon(appearance: &ToolBtnAppearance) -> Svg {
     icon(appearance.icon, appearance.icon_size, appearance.fg)
 }
 
+fn button_surface(
+    el: Stateful<Div>,
+    corners: (f32, f32, f32, f32),
+    (bg, fg, hover, press): (Hsla, Hsla, Hsla, Hsla),
+    press_radius: f32,
+    animate_text: bool,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    let (tl, tr, bl, br) = corners;
+    let reduced = is_reduced_motion();
+    let mut el = el
+        .rounded_tl(px(tl))
+        .rounded_tr(px(tr))
+        .rounded_bl(px(bl))
+        .rounded_br(px(br))
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| focus_ring_style(s, t))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| {
+            let s = s.bg(press);
+            if reduced { s } else { s.rounded(px(press_radius)) }
+        });
+    if !reduced {
+        el = if animate_text {
+            el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).text_color(effects_fast()))
+        } else {
+            el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()))
+        };
+    }
+    el
+}
+
 fn build_tool_btn(
     id: impl Into<ElementId>,
     icon_kind: Icon,
@@ -360,41 +398,24 @@ fn build_tool_btn(
         other => format!("{other:?}"),
     };
     let look = tool_btn_look(kind, t);
-    let flash = flash_key.and_then(active_flash);
-    let appearance = tool_btn_appearance(kind, icon_kind, slot, flash, t);
-    let reduced = is_reduced_motion();
-    let (tl, tr, bl, br) = appearance.corners;
+    let appearance = tool_btn_appearance(kind, icon_kind, slot, flash_key.and_then(active_flash), t);
+    let el = div()
+        .id(elem_id)
+        .min_w(px(look.min_w))
+        .h(px(look.height))
+        .px(px(appearance.pad_x))
+        .gap(px(look.gap))
+        .tooltip(tooltip_view(title, t));
     let mut btn = M3Type::LABEL_MD
-        .apply(
-            div()
-                .id(elem_id)
-                .min_w(px(look.min_w))
-                .h(px(look.height))
-                .px(px(appearance.pad_x))
-                .rounded_tl(px(tl))
-                .rounded_tr(px(tr))
-                .rounded_bl(px(bl))
-                .rounded_br(px(br))
-                .bg(appearance.bg)
-                .text_color(appearance.fg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(look.gap))
-                .cursor_pointer()
-                .tab_index(0)
-                .focus_visible(|s| focus_ring_style(s, t))
-                .hover(move |s| s.bg(appearance.hover_bg))
-                .active(move |s| {
-                    let s = s.bg(appearance.press_bg);
-                    if reduced { s } else { s.rounded(px(M3Shape::SM)) }
-                })
-                .tooltip(tooltip_view(title, t)),
-        )
+        .apply(button_surface(
+            el,
+            appearance.corners,
+            (appearance.bg, appearance.fg, appearance.hover_bg, appearance.press_bg),
+            M3Shape::SM,
+            true,
+            t,
+        ))
         .font_weight(appearance.weight);
-    if !reduced {
-        btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).text_color(effects_fast()));
-    }
     btn = btn.child(tool_btn_icon(&appearance));
     if let Some(label) = appearance.label {
         btn = btn.child(div().whitespace_nowrap().text_color(appearance.fg).child(label));
@@ -422,6 +443,12 @@ pub fn card_tool_btn(
     build_tool_btn(id, icon_kind, title, flash_key, ToolBtnKind::Card, slot, t)
 }
 
+fn svg_tree(svg: &str) -> Option<usvg::Tree> {
+    let opts =
+        usvg::Options { fontdb: font_db(), font_family: "Google Sans Flex".to_string(), ..usvg::Options::default() };
+    usvg::Tree::from_str(svg, &opts).ok()
+}
+
 /// Rasterizes an SVG string into a GPUI RenderImage at the given scale factor using a bounded LRU cache.
 pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f32)> {
     let cache = SVG_CACHE.get_or_init(|| Mutex::new(SvgLruCache::default()));
@@ -432,9 +459,7 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
         return Some((hit.image, hit.width, hit.height));
     }
 
-    let opts =
-        usvg::Options { fontdb: font_db(), font_family: "Google Sans Flex".to_string(), ..usvg::Options::default() };
-    let tree = usvg::Tree::from_str(svg, &opts).ok()?;
+    let tree = svg_tree(svg)?;
     let size = tree.size();
     let max_dim = size.width().max(size.height()).max(1.0);
     let eff_scale = scale.min(4096.0 / max_dim);
@@ -466,9 +491,7 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
 
 /// Copies an SVG rendered at 2x PNG to clipboard (or saves PNG on fallback) and returns inline flash copy `(label, ok)`.
 pub fn copy_svg_as_png_2x_outcome(svg: &str, title: Option<&str>) -> (&'static str, bool) {
-    let opts =
-        usvg::Options { fontdb: font_db(), font_family: "Google Sans Flex".to_string(), ..usvg::Options::default() };
-    let Ok(tree) = usvg::Tree::from_str(svg, &opts) else {
+    let Some(tree) = svg_tree(svg) else {
         return ("Failed", false);
     };
     let size = tree.size();
@@ -554,28 +577,14 @@ pub fn wrap_svg_lines(text: &str, max_w: f64, char_w: f64) -> Vec<String> {
                 line.push(' ');
             }
             line.push_str(word);
-        } else if line.is_empty() {
-            let mut chunk = String::new();
-            for ch in word.chars() {
-                if !chunk.is_empty() && chunk.chars().count() >= max_chars {
-                    lines.push(std::mem::take(&mut chunk));
-                }
-                chunk.push(ch);
-            }
-            line = chunk;
         } else {
-            lines.push(std::mem::take(&mut line));
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
             if word.chars().count() <= max_chars {
                 line.push_str(word);
             } else {
-                let mut chunk = String::new();
-                for ch in word.chars() {
-                    if !chunk.is_empty() && chunk.chars().count() >= max_chars {
-                        lines.push(std::mem::take(&mut chunk));
-                    }
-                    chunk.push(ch);
-                }
-                line = chunk;
+                line = chunk_svg_word(word, max_chars, &mut lines);
             }
         }
     }
@@ -583,6 +592,17 @@ pub fn wrap_svg_lines(text: &str, max_w: f64, char_w: f64) -> Vec<String> {
         lines.push(line);
     }
     if lines.is_empty() { vec![String::new()] } else { lines }
+}
+
+fn chunk_svg_word(word: &str, max_chars: usize, lines: &mut Vec<String>) -> String {
+    let mut chunk = String::new();
+    for ch in word.chars() {
+        if !chunk.is_empty() && chunk.chars().count() >= max_chars {
+            lines.push(std::mem::take(&mut chunk));
+        }
+        chunk.push(ch);
+    }
+    chunk
 }
 
 fn zoom_button(
@@ -594,38 +614,9 @@ fn zoom_button(
 ) -> Stateful<Div> {
     let bg = t.container_high;
     let fg = t.text;
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
-    let (tl, tr, bl, br) = slot.corners();
-    let reduced = is_reduced_motion();
-    let mut el = M3Type::LABEL_MD.apply(
-        div()
-            .id(id.into())
-            .min_w(px(40.0))
-            .h(px(40.0))
-            .rounded_tl(px(tl))
-            .rounded_tr(px(tr))
-            .rounded_bl(px(bl))
-            .rounded_br(px(br))
-            .bg(bg)
-            .text_color(fg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .tab_index(0)
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| {
-                let s = s.bg(press);
-                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-            })
-            .tooltip(tooltip_view(title, t)),
-    );
-    if !reduced {
-        el = el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-    }
-    el.child(label.into())
+    let colors = (bg, fg, state_layer_hover(fg, bg), state_layer_press(fg, bg));
+    let el = div().id(id.into()).min_w(px(40.0)).h(px(40.0)).tooltip(tooltip_view(title, t));
+    M3Type::LABEL_MD.apply(button_surface(el, slot.corners(), colors, M3Shape::MD, false, t)).child(label.into())
 }
 
 fn zoom_label(id: impl Into<ElementId>, pct: u32, t: &SeimeiTheme) -> Stateful<Div> {
@@ -635,42 +626,18 @@ fn zoom_label(id: impl Into<ElementId>, pct: u32, t: &SeimeiTheme) -> Stateful<D
     } else {
         (t.container_high, t.text_2, FontWeight::MEDIUM)
     };
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
-    let (tl, tr, bl, br) = ToolBtnSlot::Middle.corners();
-    let reduced = is_reduced_motion();
-    let mut el = M3Type::LABEL_MD
-        .apply(
-            div()
-                .id(id.into())
-                .min_w(px(52.0))
-                .h(px(40.0))
-                .px(px(10.0))
-                .rounded_tl(px(tl))
-                .rounded_tr(px(tr))
-                .rounded_bl(px(bl))
-                .rounded_br(px(br))
-                .bg(bg)
-                .text_color(fg)
-                .font(tabular_font())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .tab_index(0)
-                .focus_visible(|s| focus_ring_style(s, t))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| {
-                    let s = s.bg(press);
-                    if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-                })
-                .tooltip(tooltip_view("Reset zoom", t)),
-        )
-        .font_weight(weight);
-    if !reduced {
-        el = el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).text_color(effects_fast()));
-    }
-    el.child(format!("{pct}%"))
+    let el = div()
+        .id(id.into())
+        .min_w(px(52.0))
+        .h(px(40.0))
+        .px(px(10.0))
+        .font(tabular_font())
+        .tooltip(tooltip_view("Reset zoom", t));
+    let colors = (bg, fg, state_layer_hover(fg, bg), state_layer_press(fg, bg));
+    M3Type::LABEL_MD
+        .apply(button_surface(el, ToolBtnSlot::Middle.corners(), colors, M3Shape::MD, true, t))
+        .font_weight(weight)
+        .child(format!("{pct}%"))
 }
 
 /// Renders a fullscreen zoomable GFM Markdown table overlay (`50%..300%`) preserving structured Inline formatting.

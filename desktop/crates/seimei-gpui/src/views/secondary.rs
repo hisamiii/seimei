@@ -23,7 +23,7 @@ use super::{
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::widgets::{
-    apply_group_radii, apply_stateful_group_radii, connected_segmented_button, empty_state, filled_pill,
+    StyledExt, apply_group_radii, apply_stateful_group_radii, connected_segmented_button, empty_state, filled_pill,
     icon_btn_titled, m3_switch, modal_sheet, text_btn, tonal_pill,
 };
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
@@ -35,6 +35,44 @@ const UPLOAD_KEEP_SECS: f64 = 30.0 * 86_400.0;
 const LOCAL_FILE_LINE_HEIGHT: f32 = 19.0;
 
 static ARTIFACT_SOURCE_TOGGLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn grouped_row_shell(id: String, index: usize, count: usize, bg: gpui::Hsla) -> gpui::Stateful<Div> {
+    apply_stateful_group_radii(
+        div().id(ElementId::Name(SharedString::from(id))).w_full().bg(bg),
+        index,
+        count,
+        M3Shape::LG_INC,
+        M3Shape::XS,
+    )
+}
+
+fn confirm_dialog(
+    app: &mut SeimeiApp,
+    headline: impl Into<String>,
+    body: impl Into<String>,
+    confirm_label: impl Into<String>,
+    danger: bool,
+    action: ConfirmAction,
+    cx: &mut Context<SeimeiApp>,
+) {
+    app.state.confirm = Some(ConfirmDialog {
+        headline: headline.into(),
+        body: body.into(),
+        confirm_label: confirm_label.into(),
+        danger,
+        action,
+    });
+    cx.notify();
+}
+
+fn end_lightbox_drag(app: &mut SeimeiApp, _: &gpui::MouseUpEvent, _: &mut gpui::Window, cx: &mut Context<SeimeiApp>) {
+    if let Some(l) = &mut app.state.lightbox
+        && l.dragging
+    {
+        l.dragging = false;
+        cx.notify();
+    }
+}
 
 thread_local! {
     static LOCAL_FILE_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
@@ -256,9 +294,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
         .mb(px(12.0))
         .rounded_full()
         .bg(t.container_high)
-        .flex()
-        .items_center()
-        .gap(px(10.0))
+        .row(10.0)
         .child(icon(Icon::Search, 20.0, t.text_3))
         .child(div().flex_1().min_w_0().child(app.search_input.clone()))
         .when(has_query, |el| {
@@ -267,9 +303,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                     .id("search-clear")
                     .size(px(32.0))
                     .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(state_layer_hover(t.text, t.container_high)))
                     .on_click(cx.listener(|app, _, _, cx| app.clear_search(cx)))
@@ -317,12 +351,9 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
             div()
                 .w_full()
                 .mb(px(12.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.error_container)
-                .text_size(px(13.0))
-                .text_color(t.on_error_container)
+                .pad_xy(14.0, 10.0)
+                .surface(M3Shape::MD, t.error_container)
+                .text_tone(13.0, t.on_error_container)
                 .child(err.clone()),
         );
     }
@@ -376,15 +407,12 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                 }
 
                 let title_row = div()
-                    .flex()
-                    .items_center()
+                    .row(0.0)
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                            .row(8.0)
                             .min_w_0()
                             .child(
                                 div()
@@ -397,58 +425,38 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                             .when_some(source_tag, |el, tag| {
                                 el.child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.container_high)
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_3)
+                                        .pad_xy(6.0, 1.0)
+                                        .surface(6.0, t.container_high)
+                                        .text_tone(11.0, t.text_3)
                                         .child(tag),
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font(tabular_font())
-                            .text_size(px(12.0))
-                            .text_color(t.text_3)
-                            .child(clock_local(hit.t)),
-                    );
+                    .child(div().flex_none().font(tabular_font()).text_tone(12.0, t.text_3).child(clock_local(hit.t)));
 
                 let row_hover = state_layer_hover(t.text, t.container);
                 let reduced = is_reduced_motion();
-                let mut srow = apply_stateful_group_radii(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("shit-{global_i}"))))
-                        .w_full()
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(t.container),
-                    local_i,
-                    n,
-                    M3Shape::LG_INC,
-                    M3Shape::XS,
-                )
-                .flex()
-                .items_start()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(row_hover))
-                .on_click(cx.listener(move |app, _, _, cx| app.jump_to_search_hit(hit_clone.clone(), cx)))
-                .child(icon_tile(source_icon, 20.0, 40.0, t.container_high, t.text_2, M3Shape::MD))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_col().gap(px(4.0)).child(title_row).child(
-                        div()
-                            .w_full()
-                            .max_h(px(60.0))
-                            .overflow_hidden()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .text_color(t.text_2)
-                            .child(styled),
-                    ),
-                );
+                let mut srow = grouped_row_shell(format!("shit-{global_i}"), local_i, n, t.container)
+                    .pad_xy(16.0, 12.0)
+                    .flex()
+                    .items_start()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .on_click(cx.listener(move |app, _, _, cx| app.jump_to_search_hit(hit_clone.clone(), cx)))
+                    .child(icon_tile(source_icon, 20.0, 40.0, t.container_high, t.text_2, M3Shape::MD))
+                    .child(
+                        div().flex_1().min_w_0().flex().flex_col().gap(px(4.0)).child(title_row).child(
+                            div()
+                                .w_full()
+                                .max_h(px(60.0))
+                                .overflow_hidden()
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
+                                .text_color(t.text_2)
+                                .child(styled),
+                        ),
+                    );
                 if !reduced {
                     srow = srow.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                 }
@@ -553,70 +561,52 @@ pub(crate) fn render_watches_content(app: &SeimeiApp, cx: &mut Context<SeimeiApp
                     ("time", Some(at)) => Some(
                         div()
                             .flex_none()
-                            .flex()
-                            .flex_col()
+                            .col(0.0)
                             .items_end()
                             .font(tabular_font())
                             .child(div().text_size(px(12.5)).text_color(t.text_2).child(reset_clock_local(at, now)))
                             .child(div().text_size(px(11.5)).text_color(t.text_3).child(ahead_text(at, now))),
                     ),
                     ("ping", _) => None,
-                    (_, Some(at)) => Some(
-                        div()
-                            .flex_none()
-                            .font(tabular_font())
-                            .text_size(px(12.0))
-                            .text_color(t.text_3)
-                            .child(ago(at, now)),
-                    ),
+                    (_, Some(at)) => {
+                        Some(div().flex_none().font(tabular_font()).text_tone(12.0, t.text_3).child(ago(at, now)))
+                    }
                     _ => None,
                 };
 
                 let row_hover = state_layer_hover(t.text, t.container);
                 let reduced = is_reduced_motion();
-                let mut wrow = apply_stateful_group_radii(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("wrow-{}", w.id))))
-                        .w_full()
-                        .min_h(px(64.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(t.container),
-                    i,
-                    n,
-                    M3Shape::LG_INC,
-                    M3Shape::XS,
-                )
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(row_hover))
-                .on_click(cx.listener(move |app, _, _, cx| app.open_sheet(ActiveSheet::WatchDetail(wid.clone()), cx)))
-                .child(tile)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .truncate()
-                                .child(w.title.clone()),
-                        )
-                        .when(!sub_text.is_empty(), |el| {
-                            el.child(div().text_size(px(13.0)).text_color(t.text_2).truncate().child(sub_text))
-                        })
-                        .when(!meta_line.is_empty(), |el| {
-                            el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(meta_line))
-                        }),
-                )
-                .when_some(time_col, |el, tc| el.child(tc));
+                let mut wrow = grouped_row_shell(format!("wrow-{}", w.id), i, n, t.container)
+                    .min_h(px(64.0))
+                    .pad_xy(16.0, 12.0)
+                    .row(14.0)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.open_sheet(ActiveSheet::WatchDetail(wid.clone()), cx)),
+                    )
+                    .child(tile)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .col(2.0)
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .truncate()
+                                    .child(w.title.clone()),
+                            )
+                            .when(!sub_text.is_empty(), |el| {
+                                el.child(div().text_size(px(13.0)).text_color(t.text_2).truncate().child(sub_text))
+                            })
+                            .when(!meta_line.is_empty(), |el| {
+                                el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(meta_line))
+                            }),
+                    )
+                    .when_some(time_col, |el, tc| el.child(tc));
                 if !reduced {
                     wrow = wrow.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                 }
@@ -713,8 +703,7 @@ pub(crate) fn render_files_content(app: &SeimeiApp, query: &str, cx: &mut Contex
                         .id(ElementId::Name(SharedString::from(format!("gal-img-{gi}-{ii}"))))
                         .w_full()
                         .h(px(210.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.container)
+                        .surface(M3Shape::MD, t.container)
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -749,61 +738,25 @@ pub(crate) fn render_files_content(app: &SeimeiApp, query: &str, cx: &mut Contex
                     let name_dl = name.clone();
                     let row_hover = state_layer_hover(t.text, t.container);
                     let reduced = is_reduced_motion();
-                    let mut frow = apply_stateful_group_radii(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!("gal-file-{gi}-{fi}"))))
-                            .w_full()
-                            .min_h(px(60.0))
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .bg(t.container),
-                        fi,
-                        n,
-                        M3Shape::LG_INC,
-                        M3Shape::XS,
-                    )
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .when(expired, |el| el.opacity(0.55))
-                    .when(!expired, |el| {
-                        el.cursor_pointer().hover(move |s| s.bg(row_hover)).on_click(cx.listener(
-                            move |app, _, _, cx| {
-                                app.download_gallery_upload(file_id.clone(), name_dl.clone(), cx);
-                            },
-                        ))
-                    });
+                    let mut frow = grouped_row_shell(format!("gal-file-{gi}-{fi}"), fi, n, t.container)
+                        .min_h(px(60.0))
+                        .pad_xy(16.0, 10.0)
+                        .row(14.0)
+                        .when(expired, |el| el.opacity(0.55))
+                        .when(!expired, |el| {
+                            el.cursor_pointer().hover(move |s| s.bg(row_hover)).on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    app.download_gallery_upload(file_id.clone(), name_dl.clone(), cx);
+                                },
+                            ))
+                        });
                     if !reduced && !expired {
                         frow = frow.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                     }
                     fgrp = fgrp.child(
-                        frow.child(
-                            div()
-                                .size(px(36.0))
-                                .rounded(px(10.0))
-                                .bg(t.container_high)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(ic, 18.0, t.text_2)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub)),
-                        )
-                        .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3))),
+                        frow.child(icon_tile(ic, 18.0, 36.0, t.container_high, t.text_2, 10.0))
+                            .child(crate::views::chat::file_chip_body(name, sub, t))
+                            .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3))),
                     );
                 }
                 content = content.child(fgrp);
@@ -842,9 +795,7 @@ pub fn render_lightbox_with_window(
     let img_box = div()
         .id("lb-stage")
         .relative()
-        .flex()
-        .items_center()
-        .justify_center()
+        .flex_center()
         .ml(px(lb.pan_x))
         .mt(px(lb.pan_y))
         .when(z > 1.01, |el| if lb.dragging { el.cursor_grabbing() } else { el.cursor_grab() })
@@ -901,28 +852,8 @@ pub fn render_lightbox_with_window(
                 }
             }
         }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
-                if let Some(l) = &mut app.state.lightbox
-                    && l.dragging
-                {
-                    l.dragging = false;
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
-                if let Some(l) = &mut app.state.lightbox
-                    && l.dragging
-                {
-                    l.dragging = false;
-                    cx.notify();
-                }
-            }),
-        )
+        .on_mouse_up(MouseButton::Left, cx.listener(end_lightbox_drag))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(end_lightbox_drag))
         .child(if let Some(path) = cached {
             gpui::img(path)
                 .w(px(img_w))
@@ -942,8 +873,7 @@ pub fn render_lightbox_with_window(
         .occlude()
         .overflow_hidden()
         .bg(t.surface_lowest.with_alpha(0.94))
-        .flex()
-        .flex_col()
+        .col(0.0)
         .items_center()
         .justify_center()
         .p(px(12.0))
@@ -976,9 +906,7 @@ pub fn render_lightbox_with_window(
                 .absolute()
                 .top(px(16.0))
                 .right(px(16.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
+                .row(8.0)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when(z > 1.01, |el| {
                     el.child(
@@ -1028,9 +956,7 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
         .w_full()
         .max_w(px(720.0))
         .mx_auto()
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
+        .col(16.0)
         // Appearance
         .child(
             div().flex().flex_col().gap(px(2.0)).child(group_header("Appearance")).child(
@@ -1041,9 +967,7 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
         // Server
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .col(2.0)
                 .child(group_header("Server"))
                 .child(
                     settings_row("set-cfg", Icon::Server, "Server config", true, false, 0, 2, t)
@@ -1076,66 +1000,49 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
             let total = 2;
             el.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .col(2.0)
                     .child(group_header("This computer"))
                     .child(
-                        apply_stateful_group_radii(
-                            div()
-                                .id("host-autostart")
-                                .w_full()
-                                .min_h(px(56.0))
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .bg(t.container),
-                            0,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let cur = app.host.autostart();
-                            match app.host.set_autostart(!cur) {
-                                Ok(()) => cx.notify(),
-                                Err(e) => app.show_snack(format!("Autostart failed: {e}"), None, cx),
-                            }
-                        }))
-                        .child(div().text_size(px(15.0)).text_color(t.text).child("Start at login"))
-                        .child(m3_switch("sw-host-autostart", autostart, t)),
+                        grouped_row_shell("host-autostart".into(), 0, total, t.container)
+                            .min_h(px(56.0))
+                            .pad_xy(16.0, 12.0)
+                            .row(0.0)
+                            .justify_between()
+                            .gap(px(12.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let cur = app.host.autostart();
+                                match app.host.set_autostart(!cur) {
+                                    Ok(()) => cx.notify(),
+                                    Err(e) => app.show_snack(format!("Autostart failed: {e}"), None, cx),
+                                }
+                            }))
+                            .child(div().text_size(px(15.0)).text_color(t.text).child("Start at login"))
+                            .child(m3_switch("sw-host-autostart", autostart, t)),
                     )
                     .child(
-                        apply_stateful_group_radii(
-                            div().id("host-unpair").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                            1,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let action = match app.host.device_id() {
-                                Some(did) => ConfirmAction::RevokeDevice(did),
-                                None => ConfirmAction::Logout,
-                            };
-                            app.state.confirm = Some(ConfirmDialog {
-                                headline: "Unpair this computer?".into(),
-                                body: "Revokes this device key on the server and clears cached messages.".into(),
-                                confirm_label: "Unpair".into(),
-                                danger: true,
-                                action,
-                            });
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(15.0)).text_color(t.error).child("Unpair this computer")),
+                        grouped_row_shell("host-unpair".into(), 1, total, t.container)
+                            .min_h(px(56.0))
+                            .pad_xy(16.0, 12.0)
+                            .row(0.0)
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let action = match app.host.device_id() {
+                                    Some(did) => ConfirmAction::RevokeDevice(did),
+                                    None => ConfirmAction::Logout,
+                                };
+                                confirm_dialog(
+                                    app,
+                                    "Unpair this computer?",
+                                    "Revokes this device key on the server and clears cached messages.",
+                                    "Unpair",
+                                    true,
+                                    action,
+                                    cx,
+                                );
+                            }))
+                            .child(div().text_size(px(15.0)).text_color(t.error).child("Unpair this computer")),
                     ),
             )
         })
@@ -1151,14 +1058,15 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
         .when(auth, |el| {
             el.child(settings_row("set-logout", Icon::Logout, "Log out", false, true, 0, 1, t).on_click(cx.listener(
                 |app, _, _, cx| {
-                    app.state.confirm = Some(ConfirmDialog {
-                        headline: "Log out?".into(),
-                        body: "You will need your password or pairing to sign back in.".into(),
-                        confirm_label: "Log out".into(),
-                        danger: true,
-                        action: ConfirmAction::Logout,
-                    });
-                    cx.notify();
+                    confirm_dialog(
+                        app,
+                        "Log out?",
+                        "You will need your password or pairing to sign back in.",
+                        "Log out",
+                        true,
+                        ConfirmAction::Logout,
+                        cx,
+                    );
                 },
             )))
         });
@@ -1205,16 +1113,8 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         let what = if is_open { format_audit_expanded(&c.input) } else { audit_what(&c.input) };
                         let row_bg = if c.failed { t.error_container.with_alpha(0.35) } else { t.container_high };
                         let top = div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(11.5))
-                                    .text_color(t.text_3)
-                                    .child(clock_local(c.t)),
-                            )
+                            .row(8.0)
+                            .child(div().font(tabular_font()).text_tone(11.5, t.text_3).child(clock_local(c.t)))
                             .child(
                                 div()
                                     .text_size(px(13.0))
@@ -1232,10 +1132,8 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                             .when(c.failed, |el| {
                                 el.child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.error_container)
+                                        .pad_xy(6.0, 1.0)
+                                        .surface(6.0, t.error_container)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.on_error_container)
@@ -1243,62 +1141,42 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                 )
                             });
                         list = list.child(
-                            apply_stateful_group_radii(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!("audit-row-{global_i}"))))
-                                    .w_full()
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .bg(row_bg),
-                                local_i,
-                                n,
-                                M3Shape::LG_INC,
-                                M3Shape::XS,
-                            )
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if !app.state.audit_expanded.remove(&global_i) {
-                                    app.state.audit_expanded.insert(global_i);
-                                }
-                                cx.notify();
-                            }))
-                            .child(top)
-                            .when(!what.is_empty(), |el| {
-                                if is_open {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .p(px(8.0))
-                                            .rounded(px(M3Shape::SM))
-                                            .bg(t.surface_lowest)
-                                            .font(mono_font())
-                                            .text_size(px(11.5))
-                                            .line_height(px(17.0))
-                                            .text_color(t.text_2)
-                                            .child(what),
-                                    )
-                                } else {
-                                    el.child(
-                                        div()
-                                            .font(mono_font())
-                                            .text_size(px(12.0))
-                                            .text_color(t.text_2)
-                                            .truncate()
-                                            .child(what),
-                                    )
-                                }
-                            }),
+                            grouped_row_shell(format!("audit-row-{global_i}"), local_i, n, row_bg)
+                                .pad_xy(14.0, 10.0)
+                                .col(4.0)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if !app.state.audit_expanded.remove(&global_i) {
+                                        app.state.audit_expanded.insert(global_i);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(top)
+                                .when(!what.is_empty(), |el| {
+                                    if is_open {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(8.0))
+                                                .surface(M3Shape::SM, t.surface_lowest)
+                                                .font(mono_font())
+                                                .text_size(px(11.5))
+                                                .line_height(px(17.0))
+                                                .text_color(t.text_2)
+                                                .child(what),
+                                        )
+                                    } else {
+                                        el.child(
+                                            div().font(mono_font()).text_tone(12.0, t.text_2).truncate().child(what),
+                                        )
+                                    }
+                                }),
                         );
                     }
                 }
             }
             div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
+                .col(12.0)
                 .child(
                     div().text_size(px(22.0)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Activity log"),
                 )
@@ -1330,27 +1208,12 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         n,
                         M3Shape::LG_INC,
                         M3Shape::XS,
-                    )
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.text)
-                                    .truncate()
-                                    .child(d.name.clone()),
-                            )
-                            .child(div().text_size(px(12.0)).text_color(t.text_3).child(meta_text)),
-                    )
-                    .child(
+                    ).flex().items_center().justify_between().gap(px(8.0)).child(
+                        div().flex().flex_col().min_w_0().child(
+                                div().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(t.text)
+                                    .truncate().child(d.name.clone()),
+                            ).child(div().text_size(px(12.0)).text_color(t.text_3).child(meta_text)),
+                    ).child(
                         text_btn(ElementId::Name(SharedString::from(format!("rev-{}", d.id))), "Unpair", true, t)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 if !is_this && is_device_auth {
@@ -1360,21 +1223,16 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                     cx.notify();
                                     return;
                                 }
-                                app.state.confirm = Some(ConfirmDialog {
-                                    headline: format!("Unpair {dname}?"),
-                                    body: "This device will lose access immediately.".into(),
-                                    confirm_label: "Unpair".into(),
-                                    danger: true,
-                                    action: ConfirmAction::RevokeDevice(did.clone()),
-                                });
-                                cx.notify();
+                                confirm_dialog(
+                                    app, format!("Unpair {dname}?"), "This device will lose access immediately.",
+                                    "Unpair", true, ConfirmAction::RevokeDevice(did.clone()), cx,
+                                );
                             })),
                     ),
                 );
             }
             let hdr = div()
-                .flex()
-                .items_center()
+                .row(0.0)
                 .justify_between()
                 .child(
                     div()
@@ -1399,12 +1257,9 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     box_el = box_el.child(
                         div()
                             .w_full()
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .rounded(px(M3Shape::MD))
-                            .bg(t.container_high)
-                            .flex()
-                            .items_center()
+                            .pad_xy(14.0, 10.0)
+                            .surface(M3Shape::MD, t.container_high)
+                            .row(0.0)
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -1417,12 +1272,8 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                             ))),
                     );
                 } else {
-                    box_el = box_el.child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(t.text_3)
-                            .child("Android APK not available on this server."),
-                    );
+                    box_el = box_el
+                        .child(div().text_tone(12.5, t.text_3).child("Android APK not available on this server."));
                 }
             }
 
@@ -1440,36 +1291,25 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         div()
                             .w_full()
                             .p(px(16.0))
-                            .rounded(px(M3Shape::LG))
-                            .bg(t.surface_lowest)
+                            .surface(M3Shape::LG, t.surface_lowest)
                             .border_1()
                             .border_color(t.outline_variant)
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
+                            .col(10.0)
                             .when(!host.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .flex()
-                                        .items_center()
+                                        .row(0.0)
                                         .justify_between()
                                         .gap(px(8.0))
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
+                                                .col(0.0)
                                                 .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(t.text_3)
-                                                        .child("In the app, connect to"),
-                                                )
+                                                .child(div().text_tone(12.0, t.text_3).child("In the app, connect to"))
                                                 .child(
                                                     div()
                                                         .font(mono_font())
-                                                        .text_size(px(13.0))
-                                                        .text_color(t.text)
+                                                        .text_tone(13.0, t.text)
                                                         .truncate()
                                                         .child(host),
                                                 ),
@@ -1484,21 +1324,13 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                             })
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
+                                    .row(0.0)
                                     .justify_between()
                                     .gap(px(8.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(t.text_3)
-                                                    .child("then type this code:"),
-                                            )
+                                            .col(2.0)
+                                            .child(div().text_tone(12.0, t.text_3).child("then type this code:"))
                                             .child(
                                                 div()
                                                     .font(mono_font())
@@ -1509,11 +1341,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                                     .child(code.clone()),
                                             )
                                             .child(
-                                                div()
-                                                    .font(tabular_font())
-                                                    .text_size(px(12.0))
-                                                    .text_color(t.text_3)
-                                                    .child(exp_text),
+                                                div().font(tabular_font()).text_tone(12.0, t.text_3).child(exp_text),
                                             ),
                                     )
                                     .child(tonal_pill("dev-copy-code", "Copy code", t).h(px(36.0)).on_click(
@@ -1557,44 +1385,28 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         n,
                         M3Shape::LG_INC,
                         M3Shape::XS,
-                    )
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
+                    ).flex().items_center().justify_between().gap(px(8.0)).child(
+                        div().flex().flex_col().min_w_0().child(
                                 div().font(mono_font()).text_size(px(14.0)).text_color(t.text).truncate().child(title),
-                            )
-                            .when(!sub.is_empty(), |el| {
+                            ).when(!sub.is_empty(), |el| {
                                 el.child(div().text_size(px(12.0)).text_color(t.text_3).child(sub))
                             }),
-                    )
-                    .child(
+                    ).child(
                         text_btn(ElementId::Name(SharedString::from(format!("del-sec-{}", s.name))), "Delete", true, t)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.state.confirm = Some(ConfirmDialog {
-                                    headline: format!("Delete {sname}?"),
-                                    body: format!(
+                                confirm_dialog(
+                                    app, format!("Delete {sname}?"),
+                                    format!(
                                         "Deletes the secret file. Running plugins keep cached values until {brand_c} restarts. Revoke it with the provider if compromised."
                                     ),
-                                    confirm_label: "Delete".into(),
-                                    danger: true,
-                                    action: ConfirmAction::DeleteSecret(sname.clone()),
-                                });
-                                cx.notify();
+                                    "Delete", true, ConfirmAction::DeleteSecret(sname.clone()), cx,
+                                );
                             })),
                     ),
                 );
             }
             div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
+                .col(12.0)
                 .child(div().text_size(px(22.0)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Secrets"))
                 .child(div().text_size(px(13.0)).text_color(t.text_3).child(
                     "Secrets requested by agents are stored in private files on the server and never posted to chat.",
@@ -1611,9 +1423,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
             let wid = id.clone();
             let brand = app.state.brand.clone();
             let box_el = div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
+                .col(12.0)
                 .child(div().text_size(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
                 .when(!sub.is_empty(), |el| el.child(div().text_size(px(14.0)).text_color(t.text_2).child(sub)));
 
@@ -1626,30 +1436,27 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     .id("watch-rm")
                     .w_full()
                     .min_h(px(56.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(M3Shape::LG))
-                    .bg(t.surface_lowest)
-                    .flex()
-                    .items_center()
+                    .pad_xy(14.0, 10.0)
+                    .surface(M3Shape::LG, t.surface_lowest)
+                    .row(0.0)
                     .justify_between()
                     .gap(px(12.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(rm_hover))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.state.confirm = Some(ConfirmDialog {
-                            headline: "Remove watch?".into(),
-                            body: format!("Stops this watch rule on the server. {brand_notify_dlg}"),
-                            confirm_label: "Remove".into(),
-                            danger: true,
-                            action: ConfirmAction::RemoveWatch(wid.clone()),
-                        });
-                        cx.notify();
+                        confirm_dialog(
+                            app,
+                            "Remove watch?",
+                            format!("Stops this watch rule on the server. {brand_notify_dlg}"),
+                            "Remove",
+                            true,
+                            ConfirmAction::RemoveWatch(wid.clone()),
+                            cx,
+                        );
                     }))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .col(0.0)
                             .child(
                                 div()
                                     .text_size(px(14.5))
@@ -1676,14 +1483,12 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
             let n_dl = display_name.clone();
 
             let header = div()
-                .flex()
-                .items_center()
+                .row(0.0)
                 .justify_between()
                 .gap(px(8.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .col(0.0)
                         .min_w_0()
                         .child(
                             div()
@@ -1694,12 +1499,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                 .child(display_name.clone()),
                         )
                         .child(
-                            div()
-                                .font(mono_font())
-                                .text_size(px(12.0))
-                                .text_color(t.text_3)
-                                .truncate()
-                                .child(display_path.clone()),
+                            div().font(mono_font()).text_tone(12.0, t.text_3).truncate().child(display_path.clone()),
                         ),
                 )
                 .child(
@@ -1730,8 +1530,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                             .id("local-file-scroll")
                             .max_h(px(480.0))
                             .overflow_y_scroll()
-                            .rounded(px(M3Shape::MD))
-                            .bg(t.surface_lowest)
+                            .surface(M3Shape::MD, t.surface_lowest)
                             .py(px(8.0))
                             .flex()
                             .flex_col(),
@@ -1739,14 +1538,8 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         &scroll_handle,
                     );
                     if info.lines.is_empty() {
-                        lines_box = lines_box.child(
-                            div()
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .text_size(px(13.0))
-                                .text_color(t.text_3)
-                                .child("(Empty file)"),
-                        );
+                        lines_box =
+                            lines_box.child(div().pad_xy(14.0, 8.0).text_tone(13.0, t.text_3).child("(Empty file)"));
                     } else {
                         for (idx, line) in info.lines.iter().enumerate() {
                             let ln = idx + 1;
@@ -1771,15 +1564,12 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         }
                     }
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
+                        .col(8.0)
                         .child(lines_box)
                         .when(info.truncated, |el| {
                             el.child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(t.text_3)
+                                    .text_tone(12.0, t.text_3)
                                     .child("Showing the first 512 KB. Use Download for the full file."),
                             )
                         })
@@ -1790,18 +1580,13 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     div()
                         .w_full()
                         .p(px(20.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.surface_lowest)
-                        .flex()
-                        .flex_col()
+                        .surface(M3Shape::MD, t.surface_lowest)
+                        .col(0.0)
                         .items_center()
                         .gap(px(10.0))
                         .child(icon(Icon::FileDoc, 32.0, t.text_3))
                         .child(
-                            div()
-                                .text_size(px(14.0))
-                                .text_color(t.text_2)
-                                .child(format!("Binary file ({})", format_bytes(info.size))),
+                            div().text_tone(14.0, t.text_2).child(format!("Binary file ({})", format_bytes(info.size))),
                         )
                         .child(filled_pill("local-bin-dl", "Download file", t).h(px(40.0)).on_click(cx.listener(
                             move |app, _, _, cx| {
@@ -1814,21 +1599,17 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                 div()
                     .w_full()
                     .p(px(14.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.error_container)
-                    .text_size(px(13.0))
-                    .text_color(t.on_error_container)
+                    .surface(M3Shape::MD, t.error_container)
+                    .text_tone(13.0, t.on_error_container)
                     .child(err.to_string())
                     .into_any_element()
             } else {
                 div()
                     .w_full()
                     .p(px(16.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
+                    .surface(M3Shape::MD, t.surface_lowest)
                     .font(mono_font())
-                    .text_size(px(12.5))
-                    .text_color(t.text_3)
+                    .text_tone(12.5, t.text_3)
                     .child("Loading file...")
                     .into_any_element()
             };
@@ -1891,8 +1672,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
 
             let mut box_el = div().flex().flex_col().gap(px(12.0)).child(
                 div()
-                    .flex()
-                    .items_center()
+                    .row(0.0)
                     .justify_between()
                     .gap(px(8.0))
                     .child(
@@ -1921,25 +1701,15 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     div()
                         .w_full()
                         .p(px(14.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.surface_lowest)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .surface(M3Shape::MD, t.surface_lowest)
+                        .flex_center()
                         .child(gpui::img(render_img).w(px(w * scale)).h(px(h * scale))),
                 );
             } else if !is_svg && loaded {
                 let size_lbl = if *size > 0 { format!(" ({})", format_bytes(*size)) } else { String::new() };
                 box_el = box_el.child(
-                    div()
-                        .w_full()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.primary_container)
-                        .text_size(px(13.0))
-                        .text_color(t.on_primary_container)
-                        .child(format!(
+                    div().w_full().px(px(14.0)).py(px(10.0)).rounded(px(M3Shape::MD)).bg(t.primary_container)
+                        .text_size(px(13.0)).text_color(t.on_primary_container).child(format!(
                             "Downloaded authenticated HTML artifact{size_lbl}. Click Open in browser to interact with it locally."
                         )),
                 );
@@ -1953,8 +1723,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         .max_h(px(if is_svg { 220.0 } else { 420.0 }))
                         .overflow_y_scroll()
                         .p(px(14.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.surface_lowest)
+                        .surface(M3Shape::MD, t.surface_lowest)
                         .font(mono_font())
                         .text_size(px(12.0))
                         .line_height(px(18.0))

@@ -15,6 +15,16 @@ const IMAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 static PENDING_DROPPED_IMAGES: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 
+fn pending_dropped_images() -> &'static Mutex<Vec<Arc<RenderImage>>> {
+    PENDING_DROPPED_IMAGES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn drop_entry(entry: CachedEntry, window: Option<&mut Window>, cx: &mut App) {
+    if let Some(Ok(image)) = entry.item.get() {
+        cx.drop_image(image, window);
+    }
+}
+
 /// Disables transparent huge pages and delays on mimalloc purging so freed slices return to the OS promptly.
 /// Must run single-threaded at the start of `main()` before worker pools spawn.
 pub fn configure_allocator() {
@@ -40,21 +50,17 @@ pub fn trim_heaps() {
 
 /// Queues an evicted `RenderImage` so its GPU atlas tile is released on the next render or window close.
 pub fn queue_drop_render_image(image: Arc<RenderImage>) {
-    let slot = PENDING_DROPPED_IMAGES.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut queue) = slot.lock() {
+    if let Ok(mut queue) = pending_dropped_images().lock() {
         queue.push(image);
     }
 }
 
-/// Queues several evicted `RenderImage`s for GPU atlas release.
 pub fn queue_drop_render_images(images: impl IntoIterator<Item = Arc<RenderImage>>) {
-    let slot = PENDING_DROPPED_IMAGES.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut queue) = slot.lock() {
+    if let Ok(mut queue) = pending_dropped_images().lock() {
         queue.extend(images);
     }
 }
 
-/// Releases all queued `RenderImage` atlas tiles from `window`.
 pub fn drain_dropped_render_images(window: &mut Window, cx: &mut App) {
     let Some(slot) = PENDING_DROPPED_IMAGES.get() else {
         return;
@@ -70,10 +76,9 @@ pub fn drain_dropped_render_images(window: &mut Window, cx: &mut App) {
 
 /// Clears process-wide and thread-local UI caches and drops their GPU atlas tiles before closing a window to tray.
 pub fn clear_window_caches(window: &mut Window, cx: &mut App) {
-    for image in crate::components::charts::clear_caches() {
-        cx.drop_image(image, Some(window));
-    }
-    for image in crate::components::markdown::clear_caches() {
+    let images =
+        crate::components::charts::clear_caches().into_iter().chain(crate::components::markdown::clear_caches());
+    for image in images {
         cx.drop_image(image, Some(window));
     }
     drain_dropped_render_images(window, cx);
@@ -125,9 +130,7 @@ impl LruImageCache {
         });
         cx.observe_release(&entity, |cache, cx| {
             for (_, entry) in std::mem::take(&mut cache.entries) {
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, None);
-                }
+                drop_entry(entry, None, cx);
             }
             cache.total_bytes = 0;
         })
@@ -137,9 +140,7 @@ impl LruImageCache {
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
         for (_, entry) in std::mem::take(&mut self.entries) {
-            if let Some(Ok(image)) = entry.item.get() {
-                cx.drop_image(image, Some(window));
-            }
+            drop_entry(entry, Some(window), cx);
         }
         self.total_bytes = 0;
     }
@@ -150,9 +151,7 @@ impl LruImageCache {
         {
             if let Some(entry) = self.entries.remove(&victim_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, Some(window));
-                }
+                drop_entry(entry, Some(window), cx);
             }
         }
     }
@@ -202,17 +201,11 @@ impl ImageCache for LruImageCache {
         let out = entry.item.use_image(window);
 
         if !entry.measured {
-            match &out {
-                Some(Ok(img)) => {
-                    let sz = render_image_bytes(img);
-                    entry.bytes = sz;
-                    entry.measured = true;
-                    self.total_bytes = self.total_bytes.saturating_add(sz);
-                }
-                Some(Err(_)) => {
-                    entry.measured = true;
-                }
-                None => {}
+            entry.measured = true;
+            if let Some(Ok(img)) = &out {
+                let sz = render_image_bytes(img);
+                entry.bytes = sz;
+                self.total_bytes = self.total_bytes.saturating_add(sz);
             }
         }
 
@@ -229,7 +222,6 @@ mod tests {
     #[test]
     fn configure_allocator_disables_thp_and_sets_zero_purge_delay() {
         configure_allocator();
-        // SAFETY: reading configured mimalloc options is safe in test after configuration.
         unsafe {
             assert!(!libmimalloc_sys::mi_option_is_enabled(MI_OPTION_ALLOW_THP));
             assert_eq!(libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY), 0);
@@ -262,19 +254,13 @@ mod tests {
                 self.0
             }
         }
-
         let mut map = HashMap::new();
         map.insert(1, Stub(10));
         map.insert(2, Stub(5));
         map.insert(3, Stub(20));
-
-        // Under both limits -> no eviction.
         assert_eq!(next_eviction_victim(&map, 100, 3, 200, 3), None);
-        // Over entry cap -> evicts oldest non-kept key (2).
         assert_eq!(next_eviction_victim(&map, 100, 2, 200, 3), Some(2));
-        // Oldest is the active kept key (2) -> evicts next oldest (1).
         assert_eq!(next_eviction_victim(&map, 100, 2, 200, 2), Some(1));
-        // Over byte cap -> evicts oldest non-kept key (2).
         assert_eq!(next_eviction_victim(&map, 500, 10, 200, 3), Some(2));
     }
 }

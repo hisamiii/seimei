@@ -92,13 +92,20 @@ fn parse_args() -> CliLaunch {
     {
         cfg.password = Some(pw);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--server" if i + 1 < args.len() => {
-                i += 1;
-                match normalize_cli_server(&args[i], allow_insecure_http) {
+    let mut args = std::env::args().skip(1);
+    macro_rules! next_arg {
+        ($it:expr) => {
+            match $it.next() {
+                Some(v) => v,
+                None => continue,
+            }
+        };
+    }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--server" => {
+                let raw = next_arg!(args);
+                match normalize_cli_server(&raw, allow_insecure_http) {
                     Ok(s) => cfg.server = Some(s),
                     Err(e) => {
                         eprintln!("seimei: {e}");
@@ -115,12 +122,12 @@ fn parse_args() -> CliLaunch {
                     cfg.server = Some(normalized);
                 }
             }
-            "--password" if i + 1 < args.len() => {
-                i += 1;
+            "--password" => {
+                let value = next_arg!(args);
                 eprintln!(
                     "seimei: warning: --password is deprecated and insecure (visible in ps); use --password-stdin, --password-file, or SEIMEI_PASSWORD env var"
                 );
-                cfg.password = Some(args[i].clone());
+                cfg.password = Some(value);
             }
             "--password-stdin" => {
                 use std::io::Read;
@@ -132,9 +139,9 @@ fn parse_args() -> CliLaunch {
                     }
                 }
             }
-            "--password-file" if i + 1 < args.len() => {
-                i += 1;
-                match std::fs::read_to_string(&args[i]) {
+            "--password-file" => {
+                let path = next_arg!(args);
+                match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         let pw = content.trim_end_matches(['\r', '\n']).to_string();
                         if !pw.is_empty() {
@@ -142,54 +149,43 @@ fn parse_args() -> CliLaunch {
                         }
                     }
                     Err(e) => {
-                        eprintln!("seimei: failed to read password file '{}': {e}", args[i]);
+                        eprintln!("seimei: failed to read password file '{path}': {e}");
                     }
                 }
             }
-            "--route" if i + 1 < args.len() => {
-                i += 1;
-                cfg.initial_route = Some(args[i].clone());
-            }
-            "--lane" if i + 1 < args.len() => {
-                i += 1;
-                cfg.initial_lane = match args[i].as_str() {
+            "--route" => cfg.initial_route = Some(next_arg!(args)),
+            "--lane" => {
+                cfg.initial_lane = match next_arg!(args).as_str() {
                     "trajectory" | "t" => Some(ChatLane::Trajectory),
                     "tasks" | "k" => Some(ChatLane::Tasks),
                     _ => Some(ChatLane::Chat),
                 };
             }
-            "--theme" if i + 1 < args.len() => {
-                i += 1;
-                if let Some((preset, mode)) = args[i].split_once(':') {
+            "--theme" => {
+                let value = next_arg!(args);
+                if let Some((preset, mode)) = value.split_once(':') {
                     cfg.theme_override = Some(preset.to_string());
                     cfg.mode_override = Some(mode.to_string());
                 } else {
-                    cfg.theme_override = Some(args[i].clone());
+                    cfg.theme_override = Some(value);
                 }
             }
-            "--size" if i + 1 < args.len() => {
-                i += 1;
-                if let Some((w, h)) = args[i].split_once('x')
+            "--size" => {
+                let value = next_arg!(args);
+                if let Some((w, h)) = value.split_once('x')
                     && let (Ok(wf), Ok(hf)) = (w.parse::<f32>(), h.parse::<f32>())
                 {
                     cfg.window_size = (wf, hf);
                 }
             }
-            "--open-sheet" if i + 1 < args.len() => {
-                i += 1;
-                cfg.initial_sheet = Some(args[i].clone());
-            }
+            "--open-sheet" => cfg.initial_sheet = Some(next_arg!(args)),
             "--open-first-agent" => cfg.open_first_agent = true,
-            "--tasks-view" if i + 1 < args.len() => {
-                i += 1;
-                cfg.tasks_view_all = args[i] == "all";
-            }
+            "--tasks-view" => cfg.tasks_view_all = next_arg!(args) == "all",
             "--open-drawer" => cfg.open_drawer = true,
             "--freeze-motion" => cfg.freeze_motion = true,
             "--hidden" => hidden = true,
             _ => {}
         }
-        i += 1;
     }
     CliLaunch { cfg, hidden }
 }

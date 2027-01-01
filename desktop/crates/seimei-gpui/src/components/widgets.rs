@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::assets::{Icon, icon};
 use crate::motion::{
     effects_fast, is_reduced_motion, rise_enter_animation, scrim_fade_animation, sheet_enter_animation, spatial_fast,
+    stop_in_animation,
 };
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
 
@@ -259,10 +260,8 @@ impl Render for TooltipPill {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         M3Type::LABEL_MD.apply(
             div()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(M3Shape::SM))
-                .bg(self.bg)
+                .pad_xy(10.0, 5.0)
+                .surface(M3Shape::SM, self.bg)
                 .border_1()
                 .border_color(self.border)
                 .text_color(self.fg)
@@ -296,6 +295,37 @@ pub fn apply_group_radii<E: Styled>(el: E, index: usize, count: usize, _outer: f
     el.rounded_tl(px(top)).rounded_tr(px(top)).rounded_bl(px(bottom)).rounded_br(px(bottom))
 }
 
+/// Concise builder chains for common layout, surface, text, and spacing combinations.
+pub trait StyledExt: Sized {
+    fn row(self, gap: f32) -> Self;
+    fn col(self, gap: f32) -> Self;
+    fn flex_center(self) -> Self;
+    fn surface(self, radius: f32, bg: Hsla) -> Self;
+    fn text_tone(self, size: f32, color: Hsla) -> Self;
+    fn pad_xy(self, x: f32, y: f32) -> Self;
+}
+
+impl<E: Styled + Sized> StyledExt for E {
+    fn row(self, gap: f32) -> Self {
+        self.flex().items_center().gap(px(gap))
+    }
+    fn col(self, gap: f32) -> Self {
+        self.flex().flex_col().gap(px(gap))
+    }
+    fn flex_center(self) -> Self {
+        self.flex().items_center().justify_center()
+    }
+    fn surface(self, radius: f32, bg: Hsla) -> Self {
+        self.rounded(px(radius)).bg(bg)
+    }
+    fn text_tone(self, size: f32, color: Hsla) -> Self {
+        self.text_size(px(size)).text_color(color)
+    }
+    fn pad_xy(self, x: f32, y: f32) -> Self {
+        self.px(px(x)).py(px(y))
+    }
+}
+
 pub fn apply_stateful_group_radii(
     el: Stateful<Div>,
     index: usize,
@@ -307,6 +337,32 @@ pub fn apply_stateful_group_radii(
     apply_group_radii(el, index, count, outer, inner)
 }
 
+fn apply_interactive_state(
+    el: Stateful<Div>,
+    fg: Hsla,
+    bg: Hsla,
+    morph_radius: bool,
+    focus_theme: Option<&SeimeiTheme>,
+) -> Stateful<Div> {
+    let reduced = is_reduced_motion();
+    let (hover, press) = (state_layer_hover(fg, bg), state_layer_press(fg, bg));
+    let mut el = el.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| {
+        let s = s.bg(press);
+        if morph_radius && !reduced { s.rounded(px(M3Shape::MD)) } else { s }
+    });
+    if let Some(t) = focus_theme {
+        el = el.focus_visible(|s| focus_ring_style(s, t));
+    }
+    if !reduced {
+        el = if morph_radius {
+            el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast()))
+        } else {
+            el.transitions(|t| t.bg(effects_fast()))
+        };
+    }
+    el
+}
+
 fn pill_btn(
     id: impl Into<ElementId>,
     label: impl Into<String>,
@@ -315,34 +371,13 @@ fn pill_btn(
     semibold: bool,
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
-    let reduced = is_reduced_motion();
-    let mut el = M3Type::LABEL_LG.apply(
-        div()
-            .id(id)
-            .h(px(48.0))
-            .px(px(24.0))
-            .rounded(px(24.0))
-            .bg(bg)
-            .text_color(fg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, theme))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| {
-                let s = s.bg(press);
-                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-            }),
-    );
+    let mut el = M3Type::LABEL_LG
+        .apply(div().id(id).h(px(48.0)).px(px(24.0)).rounded(px(24.0)).bg(bg).text_color(fg).flex_center().gap(px(8.0)))
+        .child(label.into());
     if semibold {
         el = el.font_weight(FontWeight::SEMIBOLD);
     }
-    let el = el.child(label.into());
-    if reduced { el } else { el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast())) }
+    apply_interactive_state(el, fg, bg, true, Some(theme))
 }
 
 /// M3E filled primary pill button (`.btn.filled`, 48px height, morphs corner radius on active).
@@ -363,51 +398,32 @@ pub fn text_btn(
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
     let fg = if danger { theme.error } else { theme.primary };
-    let base_bg = fg.with_alpha(0.0);
-    let hover = state_layer_hover(fg, gpui::transparent_black());
-    let press = state_layer_press(fg, gpui::transparent_black());
-    let reduced = is_reduced_motion();
     let el = M3Type::LABEL_LG
         .apply(
             div()
                 .id(id)
                 .h(px(48.0))
                 .px(px(16.0))
-                .rounded(px(24.0))
-                .bg(base_bg)
+                .surface(24.0, fg.with_alpha(0.0))
                 .text_color(fg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, theme))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press)),
+                .row(0.0)
+                .justify_center(),
         )
         .child(label.into());
-    if reduced { el } else { el.transitions(|t| t.bg(effects_fast())) }
+    apply_interactive_state(el, fg, gpui::transparent_black(), false, Some(theme))
 }
 
 /// Circular 48x48 header / toolbar icon button (`.icon-btn`) with M3E hover/press state layers.
 pub fn icon_btn(id: impl Into<ElementId>, kind: Icon, icon_size: f32, color: Hsla) -> Stateful<Div> {
-    let base_bg = color.with_alpha(0.0);
-    let hover = state_layer_hover(color, gpui::transparent_black());
-    let press = state_layer_press(color, gpui::transparent_black());
-    let reduced = is_reduced_motion();
     let el = div()
         .id(id)
         .size(px(48.0))
         .flex_none()
         .rounded_full()
-        .bg(base_bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
+        .bg(color.with_alpha(0.0))
+        .flex_center()
         .child(icon(kind, icon_size, color));
-    if reduced { el } else { el.transitions(|t| t.bg(effects_fast())) }
+    apply_interactive_state(el, color, gpui::transparent_black(), false, None)
 }
 
 /// Circular 48x48 header / toolbar icon button with `:focus-visible` ring and M3 hover tooltip
@@ -424,6 +440,124 @@ pub fn icon_btn_titled(
         .tooltip(tooltip_view(title, theme))
 }
 
+/// Compact 40px tonal action pill used by detail header actions.
+pub fn tonal_action_btn(id: &'static str, label: impl Into<String>, theme: &SeimeiTheme) -> Stateful<Div> {
+    let el = M3Type::LABEL_LG
+        .apply(
+            div()
+                .id(id)
+                .h(px(40.0))
+                .px(px(16.0))
+                .surface(20.0, theme.tonal)
+                .text_color(theme.on_tonal)
+                .flex()
+                .items_center(),
+        )
+        .child(label.into());
+    apply_interactive_state(el, theme.on_tonal, theme.tonal, true, None)
+}
+
+/// Shared composer dock shell (`mt(-28)`, top-rounded container surface, 8px stack gap).
+pub fn composer_dock_shell(theme: &SeimeiTheme) -> Div {
+    div()
+        .occlude()
+        .flex_none()
+        .mt(px(-28.0))
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(12.0))
+        .rounded_t(px(M3Shape::XL))
+        .bg(theme.container)
+        .col(8.0)
+}
+
+/// Shared 52px-high composer text field shell.
+pub fn composer_field_shell(theme: &SeimeiTheme) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h(px(52.0))
+        .surface(28.0, theme.container_high)
+        .flex()
+        .items_end()
+        .pl(px(4.0))
+        .pr(px(8.0))
+}
+
+/// Shared composer send button; `styled` keeps the hover/active treatment for the main chat composer.
+pub fn composer_send_button(
+    id: &'static str,
+    enabled: bool,
+    styled: bool,
+    theme: &SeimeiTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let bg = if enabled { theme.primary } else { theme.text.with_alpha(0.12) };
+    let hover = state_layer_hover(theme.on_primary, bg);
+    let reduced = is_reduced_motion();
+    let mut el = div()
+        .id(id)
+        .size(px(52.0))
+        .flex_none()
+        .rounded_full()
+        .bg(bg)
+        .flex_center()
+        .when(enabled, |el| {
+            let el = el.cursor_pointer();
+            if styled {
+                el.hover(move |s| s.bg(hover)).active(|s| s.rounded(px(M3Shape::MD))).on_click(on_click)
+            } else {
+                el.on_click(on_click)
+            }
+        })
+        .child(icon(Icon::Send, 20.0, if enabled { theme.on_primary } else { theme.text.with_alpha(0.38) }));
+    if styled && !reduced {
+        el = el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+    }
+    el.into_any_element()
+}
+
+/// Shared composer stop button with pending dimming and pill-to-LG enter animation.
+pub fn composer_stop_button(
+    id: &'static str,
+    anim_id: &'static str,
+    pending: bool,
+    morph_active: bool,
+    child: AnyElement,
+    theme: &SeimeiTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let reduced = is_reduced_motion();
+    let hover = state_layer_hover(theme.on_primary_container, theme.primary_container);
+    let mut btn = div()
+        .id(id)
+        .size(px(52.0))
+        .flex_none()
+        .surface(M3Shape::LG, theme.primary_container)
+        .flex_center()
+        .when(pending, |el| el.opacity(0.55))
+        .child(child);
+    if !pending {
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| if morph_active { s.rounded(px(M3Shape::MD)) } else { s })
+            .on_click(on_click);
+    }
+    if !reduced {
+        btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+    }
+    btn.with_animation(anim_id, stop_in_animation(reduced), move |el, delta| {
+        if reduced {
+            el
+        } else {
+            let r = 26.0 + (M3Shape::LG - 26.0) * delta.clamp(0.0, 1.0);
+            el.rounded(px(r))
+        }
+    })
+    .into_any_element()
+}
+
 /// Numeric unread/attention pill badge (`.nbadge`) with OpenType tabular numerals.
 pub fn count_badge(n: u32, attention: bool, theme: &SeimeiTheme) -> Div {
     let (bg, fg) = if attention { (theme.warn, theme.on_warn) } else { (theme.primary, theme.on_primary) };
@@ -434,12 +568,10 @@ pub fn count_badge(n: u32, attention: bool, theme: &SeimeiTheme) -> Div {
                 .min_w(px(18.0))
                 .h(px(18.0))
                 .px(px(5.0))
-                .rounded(px(9.0))
-                .bg(bg)
+                .surface(9.0, bg)
                 .font(tabular_font())
                 .text_color(fg)
-                .flex()
-                .items_center()
+                .row(0.0)
                 .justify_center(),
         )
         .font_weight(FontWeight::SEMIBOLD)
@@ -475,9 +607,6 @@ pub fn connected_segmented_button(
     } else {
         (inner, inner, inner, inner)
     };
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
-    let reduced = is_reduced_motion();
     let el = M3Type::LABEL_LG
         .apply(
             div()
@@ -492,20 +621,12 @@ pub fn connected_segmented_button(
                 .rounded_tr(px(tr))
                 .rounded_bl(px(bl))
                 .rounded_br(px(br))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, theme))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| {
-                    let s = s.bg(press);
-                    if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-                }),
+                .row(0.0)
+                .justify_center(),
         )
         .font_weight(weight)
         .child(label.into());
-    if reduced { el } else { el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast())) }
+    apply_interactive_state(el, fg, bg, true, Some(theme))
 }
 
 /// Connected M3E segmented button row (`.tview` / `.tseg` / `.seg`, 48px height).
@@ -548,8 +669,7 @@ pub fn m3_switch(id: impl Into<ElementId>, checked: bool, theme: &SeimeiTheme) -
         .bg(track_bg)
         .border_2()
         .border_color(border_col)
-        .flex()
-        .items_center()
+        .row(0.0)
         .cursor_pointer()
         .focus_visible(|s| focus_ring_style(s, theme))
         .hover(move |s| s.bg(hover))
@@ -634,9 +754,7 @@ pub fn modal_sheet_with_options(
             .pt(px(2.0))
             .px(px(20.0))
             .pb(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
+            .col(6.0)
             .overflow_hidden()
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -660,13 +778,11 @@ pub fn modal_sheet_with_options(
             .w_full()
             .max_w(px(opts.max_width))
             .max_h(px(cap))
-            .rounded(px(M3Shape::XL))
-            .bg(theme.container)
+            .surface(M3Shape::XL, theme.container)
             .pt(px(22.0))
             .px(px(24.0))
             .pb(px(24.0))
-            .flex()
-            .flex_col()
+            .col(0.0)
             .overflow_hidden()
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -682,21 +798,18 @@ pub fn modal_sheet_with_options(
             .w_full()
             .max_w(px(opts.max_width))
             .max_h(gpui::relative(0.86))
-            .flex()
-            .flex_col()
+            .col(0.0)
             .child(
                 div()
                     .w_full()
                     .flex_initial()
                     .min_h_0()
                     .max_h(px(SHEET_MAX_HEIGHT_PX))
-                    .rounded(px(M3Shape::XL))
-                    .bg(theme.container)
+                    .surface(M3Shape::XL, theme.container)
                     .pt(px(22.0))
                     .px(px(24.0))
                     .pb(px(24.0))
-                    .flex()
-                    .flex_col()
+                    .col(0.0)
                     .overflow_hidden()
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -795,8 +908,7 @@ pub fn empty_state(title: impl Into<String>, subtitle: impl Into<String>, theme:
         .w_full()
         .py(px(64.0))
         .px(px(24.0))
-        .flex()
-        .flex_col()
+        .col(0.0)
         .items_center()
         .gap(px(6.0))
         .child(M3Type::TITLE_MD.apply(div().text_color(theme.text)).child(title.into()))
@@ -827,11 +939,9 @@ pub fn confirm_dialog_view_responsive(
     let mut card = div()
         .relative()
         .p(px(24.0))
-        .rounded(px(M3Shape::XL))
-        .bg(theme.container_high)
+        .surface(M3Shape::XL, theme.container_high)
         .shadow_lg()
-        .flex()
-        .flex_col()
+        .col(0.0)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
     card = match viewport_width {
@@ -871,9 +981,7 @@ pub fn confirm_dialog_view_responsive(
         .absolute()
         .inset_0()
         .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
+        .flex_center()
         .p(px(24.0))
         .track_focus(focus_handle)
         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
@@ -928,8 +1036,7 @@ pub fn snackbar_view_positioned(
         div()
             .max_w(px(max_w))
             .min_h(px(48.0))
-            .rounded(px(M3Shape::SM))
-            .bg(theme.text)
+            .surface(M3Shape::SM, theme.text)
             .text_color(theme.surface)
             .shadow_md()
             .flex()
@@ -957,12 +1064,9 @@ pub fn snackbar_view_positioned(
                     .flex_none()
                     .min_h(px(48.0))
                     .px(px(16.0))
-                    .rounded(px(24.0))
-                    .bg(theme.text)
+                    .surface(24.0, theme.text)
                     .text_color(theme.inverse_primary)
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .cursor_pointer()
                     .focus_visible(|s| focus_ring_style(s, theme))
                     .hover(move |s| s.bg(action_hover))
@@ -977,9 +1081,7 @@ pub fn snackbar_view_positioned(
             .size(px(40.0))
             .rounded_full()
             .bg(theme.text)
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, theme))
             .hover(move |s| s.bg(close_hover))

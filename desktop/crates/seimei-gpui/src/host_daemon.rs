@@ -54,13 +54,9 @@ impl Default for PresenceState {
 /// Lifecycle and daemon events broadcast to `main.rs` and `SeimeiApp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
-    /// Open or focus the main window (tray Open, notification click, or second-instance launch).
     ShowWindow,
-    /// Terminate the entire process (tray Quit).
     Quit,
-    /// Pairing ended via server revocation (`Error::Unpaired`) or user-initiated unpair.
     Forgotten { note: String },
-    /// Server brand name changed (e.g. from `/api/hello`).
     BrandChanged { brand: String },
 }
 
@@ -78,12 +74,10 @@ pub struct GpuiHost {
 }
 
 impl GpuiHost {
-    /// Creates and registers the process-wide `GpuiHost` owned by `main.rs`.
     pub fn init_global(dir: PathBuf) -> Arc<Self> {
         GLOBAL_HOST.get_or_init(|| Self::new_isolated(dir)).clone()
     }
 
-    /// Returns the process-wide `GpuiHost`, if initialized by `main.rs`.
     pub fn global() -> Option<Arc<Self>> {
         GLOBAL_HOST.get().cloned()
     }
@@ -96,12 +90,8 @@ impl GpuiHost {
         Self::new_isolated(dir)
     }
 
-    /// Creates a fresh non-global `GpuiHost` (useful in tests).
     pub fn new_isolated(dir: PathBuf) -> Arc<Self> {
-        let initial_brand = device::load_pairing(&dir)
-            .and_then(|p| p.brand)
-            .map(|b| device::normalize_brand(Some(&b)))
-            .unwrap_or_else(|| device::DEFAULT_BRAND.into());
+        let initial_brand = device::normalize_brand(device::load_pairing(&dir).and_then(|p| p.brand).as_deref());
         let (presence_tx, _) = watch::channel(PresenceState::default());
         let (events_tx, _) = broadcast::channel(64);
         Arc::new(GpuiHost {
@@ -206,39 +196,27 @@ impl GpuiHost {
         set_autostart(enabled)
     }
 
-    pub fn set_window_focused(&self, focused: bool) {
-        self.presence_tx.send_if_modified(|cur| {
-            if cur.focused == focused {
-                false
-            } else {
-                cur.focused = focused;
-                true
-            }
-        });
-    }
-
-    pub fn set_view(&self, view: impl Into<String>) {
-        let view = view.into();
-        self.presence_tx.send_if_modified(|cur| {
-            if cur.view == view {
-                false
-            } else {
-                cur.view = view;
-                true
-            }
-        });
-    }
-
-    pub fn set_presence(&self, view: impl Into<String>, focused: bool) {
-        let next = PresenceState { view: view.into(), focused };
+    fn set_presence_state(&self, next: PresenceState) {
         self.presence_tx.send_if_modified(|cur| {
             if *cur == next {
                 false
             } else {
-                *cur = next;
+                *cur = next.clone();
                 true
             }
         });
+    }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        self.set_presence_state(PresenceState { focused, ..self.current_presence() });
+    }
+
+    pub fn set_view(&self, view: impl Into<String>) {
+        self.set_presence_state(PresenceState { view: view.into(), focused: self.current_presence().focused });
+    }
+
+    pub fn set_presence(&self, view: impl Into<String>, focused: bool) {
+        self.set_presence_state(PresenceState { view: view.into(), focused });
     }
 
     pub fn current_presence(&self) -> PresenceState {
@@ -290,9 +268,7 @@ impl GpuiHost {
 
     /// Aborts all background host tasks and drops the active session.
     pub fn stop_tasks(&self) {
-        for task in self.tasks.lock().unwrap().drain(..) {
-            task.abort();
-        }
+        self.tasks.lock().unwrap().drain(..).for_each(|task| task.abort());
         *self.session.lock().unwrap() = None;
     }
 
@@ -365,6 +341,10 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     if enabled { auto.enable() } else { auto.disable() }.map_err(|e| e.to_string())
 }
 
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
 // ---------- single-instance lock & IPC show signal ----------
 
 pub struct SingleInstanceGuard {
@@ -385,6 +365,24 @@ pub enum SingleInstance {
     Secondary,
 }
 
+fn retry_connect(mut attempt: impl FnMut() -> bool) -> bool {
+    for _ in 0..10 {
+        if attempt() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    false
+}
+
+fn confirm_instance_stream(mut stream: impl Read, buf_len: usize, want: &str, on_show: &(dyn Fn() + Send + Sync)) {
+    let mut buf = vec![0u8; buf_len];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.trim() == want) {
+        on_show();
+    }
+}
+
 #[cfg(unix)]
 fn unix_socket_path(data_dir: &Path) -> PathBuf {
     let direct = data_dir.join("instance.sock");
@@ -399,35 +397,37 @@ fn unix_socket_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 fn signal_primary_unix(sock_path: &Path) -> bool {
     use std::os::unix::net::UnixStream;
-    for _ in 0..10 {
-        if let Ok(mut stream) = UnixStream::connect(sock_path) {
-            let _ = stream.write_all(b"show\n");
-            let _ = stream.flush();
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    false
+    retry_connect(|| {
+        let Ok(mut stream) = UnixStream::connect(sock_path) else { return false };
+        let _ = stream.write_all(b"show\n");
+        let _ = stream.flush();
+        true
+    })
 }
 
 #[cfg(windows)]
 fn signal_primary_windows(port_path: &Path) -> bool {
     use std::net::TcpStream;
-    for _ in 0..10 {
-        if let Ok(text) = fs::read_to_string(port_path) {
-            let mut parts = text.split_whitespace();
-            if let (Some(port_str), Some(nonce)) = (parts.next(), parts.next())
-                && let Ok(port) = port_str.parse::<u16>()
-                && let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port))
-            {
-                let _ = write!(stream, "show {nonce}\n");
-                let _ = stream.flush();
-                return true;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    false
+    retry_connect(|| {
+        let Ok(text) = fs::read_to_string(port_path) else { return false };
+        let mut parts = text.split_whitespace();
+        let (Some(port_str), Some(nonce)) = (parts.next(), parts.next()) else { return false };
+        let Ok(port) = port_str.parse::<u16>() else { return false };
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else { return false };
+        let _ = write!(stream, "show {nonce}\n");
+        let _ = stream.flush();
+        true
+    })
+}
+
+#[cfg(unix)]
+fn signal_primary(data_dir: &Path) -> bool {
+    signal_primary_unix(&unix_socket_path(data_dir))
+}
+
+#[cfg(windows)]
+fn signal_primary(data_dir: &Path) -> bool {
+    signal_primary_windows(&data_dir.join("instance.port"))
 }
 
 /// Acquires an exclusive per-data-dir instance lock.
@@ -435,19 +435,13 @@ fn signal_primary_windows(port_path: &Path) -> bool {
 pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + Sync>) -> SingleInstance {
     let _ = fs::create_dir_all(data_dir);
     let lock_path = data_dir.join("instance.lock");
-    let lock_file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path) {
+    let lock_file = match open_lock(&lock_path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("seimei: single-instance lock open failed: {e}");
             return SingleInstance::Primary(SingleInstanceGuard {
                 _lock_file: File::open(&lock_path).unwrap_or_else(|_| {
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(std::env::temp_dir().join("seimei-fallback.lock"))
-                        .expect("fallback lock")
+                    open_lock(&std::env::temp_dir().join("seimei-fallback.lock")).expect("fallback lock")
                 }),
                 ipc_path: PathBuf::new(),
                 stop: Arc::new(AtomicBool::new(false)),
@@ -456,16 +450,8 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
     };
 
     if lock_file.try_lock().is_err() {
-        #[cfg(unix)]
-        {
-            let sock_path = unix_socket_path(data_dir);
-            let _ = signal_primary_unix(&sock_path);
-        }
-        #[cfg(windows)]
-        {
-            let port_path = data_dir.join("instance.port");
-            let _ = signal_primary_windows(&port_path);
-        }
+        #[cfg(any(unix, windows))]
+        let _ = signal_primary(data_dir);
         return SingleInstance::Secondary;
     }
 
@@ -485,12 +471,8 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
                     if stop_c.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Ok(mut stream) = incoming {
-                        let mut buf = [0u8; 32];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        if std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.trim() == "show") {
-                            on_show();
-                        }
+                    if let Ok(stream) = incoming {
+                        confirm_instance_stream(stream, 32, "show", on_show.as_ref());
                     }
                 }
             });
@@ -517,12 +499,8 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
                     if stop_c.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Ok(mut stream) = incoming {
-                        let mut buf = [0u8; 64];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        if std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.trim() == want) {
-                            on_show();
-                        }
+                    if let Ok(stream) = incoming {
+                        confirm_instance_stream(stream, 64, &want, on_show.as_ref());
                     }
                 }
             });
@@ -544,11 +522,7 @@ fn load_tray_icon() -> Result<TrayIconImage, String> {
             let (w, h) = rgba.dimensions();
             return (rgba.into_raw(), w, h);
         }
-        let mut px = Vec::with_capacity(16 * 16 * 4);
-        for _ in 0..(16 * 16) {
-            px.extend_from_slice(&[92, 74, 114, 255]);
-        }
-        (px, 16, 16)
+        ([92u8, 74, 114, 255].repeat(256), 16, 16)
     });
     TrayIconImage::from_rgba(rgba.clone(), *w, *h).map_err(|e| e.to_string())
 }
@@ -634,41 +608,36 @@ fn refresh_tray_indicator(handles: &mut TrayHandles, host: &GpuiHost) {
 
 /// Starts the OS system tray icon and menu.
 /// Degrades gracefully without crashing in headless or trayless desktop sessions.
-pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: &gpui::App) {
+pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, _cx: &gpui::App) {
     #[cfg(target_os = "linux")]
-    {
-        let _ = cx;
-        crate::tray_linux::start(host, rt);
-    }
+    crate::tray_linux::start(host, rt);
 
     #[cfg(not(target_os = "linux"))]
-    {
-        cx.spawn(async move |cx| {
-            let mut handles = match build_tray_handles(&host) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("seimei: tray unavailable: {e}");
-                    return;
-                }
-            };
-            refresh_tray_indicator(&mut handles, &host);
-            let mut ticks: u32 = 0;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                if host.is_shutting_down() {
-                    break;
-                }
-                while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    handle_tray_menu_event(ev, &handles, &host, &rt);
-                }
-                ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(20) {
-                    refresh_tray_indicator(&mut handles, &host);
-                }
+    _cx.spawn(async move |cx| {
+        let mut handles = match build_tray_handles(&host) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("seimei: tray unavailable: {e}");
+                return;
             }
-        })
-        .detach();
-    }
+        };
+        refresh_tray_indicator(&mut handles, &host);
+        let mut ticks: u32 = 0;
+        loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            if host.is_shutting_down() {
+                break;
+            }
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                handle_tray_menu_event(ev, &handles, &host, &rt);
+            }
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(20) {
+                refresh_tray_indicator(&mut handles, &host);
+            }
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -695,29 +664,18 @@ mod tests {
         };
         device::save(&dir, &pairing, &key).unwrap();
         assert!(device::load(&dir).is_some());
-
         let host = GpuiHost::new_isolated(dir.clone());
         assert_eq!(host.brand(), "kuro");
         let mut rx = host.subscribe();
-
         host.forget_local("This computer was unpaired.");
         assert!(device::load(&dir).is_none());
         assert_eq!(host.brand(), device::DEFAULT_BRAND);
         assert_eq!(host.status(), UNPAIRED);
         assert_eq!(host.take_note().as_deref(), Some("This computer was unpaired."));
         assert_eq!(host.take_note(), None);
-
-        let mut saw_brand = false;
-        let mut saw_forgotten = false;
-        while let Ok(ev) = rx.try_recv() {
-            match ev {
-                HostEvent::BrandChanged { brand } if brand == device::DEFAULT_BRAND => saw_brand = true,
-                HostEvent::Forgotten { note } if note == "This computer was unpaired." => saw_forgotten = true,
-                _ => {}
-            }
-        }
-        assert!(saw_brand);
-        assert!(saw_forgotten);
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(events.contains(&HostEvent::BrandChanged { brand: device::DEFAULT_BRAND.into() }));
+        assert!(events.contains(&HostEvent::Forgotten { note: "This computer was unpaired.".into() }));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -736,18 +694,13 @@ mod tests {
             SingleInstance::Primary(g) => g,
             SingleInstance::Secondary => panic!("first instance must be primary"),
         };
-
         let second = acquire_single_instance(&dir, Arc::new(|| {}));
         assert!(matches!(second, SingleInstance::Secondary));
-
-        for _ in 0..40 {
-            if hits.load(Ordering::SeqCst) > 0 {
-                break;
-            }
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-
         drop(guard);
         let third = acquire_single_instance(&dir, Arc::new(|| {}));
         assert!(matches!(third, SingleInstance::Primary(_)));
@@ -771,16 +724,14 @@ mod tests {
     fn presence_updates_view_and_focus() {
         let dir = temp_dir("presence");
         let host = GpuiHost::new_isolated(dir.clone());
-        assert_eq!(host.current_presence(), PresenceState { view: "chat".into(), focused: true });
-
+        let ps = |view: &str, focused| PresenceState { view: view.into(), focused };
+        assert_eq!(host.current_presence(), ps("chat", true));
         host.set_view("agents");
-        assert_eq!(host.current_presence(), PresenceState { view: "agents".into(), focused: true });
-
+        assert_eq!(host.current_presence(), ps("agents", true));
         host.set_window_focused(false);
-        assert_eq!(host.current_presence(), PresenceState { view: "agents".into(), focused: false });
-
+        assert_eq!(host.current_presence(), ps("agents", false));
         host.set_presence("hidden", false);
-        assert_eq!(host.current_presence(), PresenceState { view: "hidden".into(), focused: false });
+        assert_eq!(host.current_presence(), ps("hidden", false));
         let _ = fs::remove_dir_all(&dir);
     }
 
