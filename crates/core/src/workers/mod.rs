@@ -84,8 +84,6 @@ const GATE_ROLE_NOTE: &str = "\n\nRole: gate reviewer. Verify changes thoroughly
 const POLL_STEER: &str = "[seimei] You are polling a background task in a loop. Stop polling and end your turn or wait for completion instead of burning turns.";
 const SHELLS_DONE: &str =
     "[seimei] Your background commands have finished. Review their results and wrap up your report.";
-const TIMEOUT_NUDGE: &str =
-    "[seimei] Your time budget is up. Wrap up now and write your final report; you will be stopped shortly.";
 
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 static NON_SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9-]+").unwrap());
@@ -96,12 +94,6 @@ fn env_secs(name: &str, default: f64, min: f64) -> f64 {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .map_or(default, |v| v.max(min))
-}
-fn timeout_grace() -> Duration {
-    Duration::from_secs_f64(env_secs("SEIMEI_TIMEOUT_GRACE", 60.0, 0.05))
-}
-fn timeout_unit() -> f64 {
-    env_secs("SEIMEI_TIMEOUT_UNIT", 60.0, 0.05)
 }
 fn batch_wait() -> Duration {
     Duration::from_secs_f64(env_secs("SEIMEI_BATCH", 3.0, 0.0))
@@ -412,7 +404,6 @@ pub struct Summon {
     pub base_ref: Option<String>,
     pub quiet: bool,
     pub ephemeral: bool,
-    pub timeout_mins: Option<u32>,
     pub handoff_from: Option<String>,
     pub role: Option<String>,
     pub can_message: Vec<String>,
@@ -507,10 +498,6 @@ pub struct Record {
     #[serde(skip_serializing_if = "is_false")]
     pub ephemeral: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_mins: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_at: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -573,7 +560,8 @@ impl Record {
     }
     pub fn parse(mut v: Value) -> serde_json::Result<Record> {
         if let Some(o) = v.as_object_mut() {
-            o.retain(|_, x| !x.is_null());
+            // Old workers.json entries may still carry the removed wall-clock timeout fields.
+            o.retain(|k, x| !x.is_null() && k != "timeout_mins" && k != "timeout_at");
         }
         serde_json::from_value(v)
     }
@@ -1525,9 +1513,6 @@ pub(super) struct Session {
     chunk: String,
     chunk_until: Option<tokio::time::Instant>,
     streamed: bool,
-    timeout_due: Option<tokio::time::Instant>,
-    timeout_nudged: bool,
-    timed_out: bool,
     pub(super) last_text: String,
     pub(super) message: String,
     pub(super) aside: Option<oneshot::Sender<Result<String, String>>>,
@@ -1556,9 +1541,6 @@ impl Session {
             chunk: String::new(),
             chunk_until: None,
             streamed: false,
-            timeout_due: None,
-            timeout_nudged: false,
-            timed_out: false,
             last_text: String::new(),
             message: String::new(),
             aside: None,
@@ -1575,8 +1557,7 @@ impl Session {
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         loop {
-            let (grace, chunk_at, stop_at, to_at, idle_at) =
-                (self.grace, self.chunk_until, self.stop_due, self.timeout_due, self.idle);
+            let (grace, chunk_at, stop_at, idle_at) = (self.grace, self.chunk_until, self.stop_due, self.idle);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Close(done)) => { self.close().await; let _ = done.send(()); return; }
@@ -1590,7 +1571,6 @@ impl Session {
                 _ = tokio::time::sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle().await,
                 _ = tokio::time::sleep_until(chunk_at.unwrap_or_else(far)), if chunk_at.is_some() => self.flush_chunk(),
                 _ = tokio::time::sleep_until(stop_at.unwrap_or_else(far)), if stop_at.is_some() => self.stop_timed_out().await,
-                _ = tokio::time::sleep_until(to_at.unwrap_or_else(far)), if to_at.is_some() => self.on_timeout().await,
                 _ = tokio::time::sleep_until(idle_at.unwrap_or_else(far)), if idle_at.is_some() => {
                     self.idle = None;
                     if !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
@@ -1688,8 +1668,7 @@ impl Session {
 
     async fn close(&mut self) {
         self.close_session().await;
-        (self.turn, self.idle, self.grace, self.stop_due, self.timeout_due, self.chunk_until) =
-            (false, None, None, None, None, None);
+        (self.turn, self.idle, self.grace, self.stop_due, self.chunk_until) = (false, None, None, None, None);
         self.compact.compacting = false;
         if let Some(tx) = self.aside.take() {
             let _ = tx.send(Err("its session ended".into()));
@@ -1701,7 +1680,6 @@ impl Session {
 
     pub(super) fn go_idle(&mut self) {
         self.turn = false;
-        self.timeout_due = None;
         self.schedule_idle();
     }
 
@@ -1783,12 +1761,6 @@ impl Session {
         (self.stopping, self.stop_due, self.grace, self.turn, self.shell_wait) = (false, None, None, true, false);
         if !was_turn {
             self.poll.reset();
-            (self.timeout_nudged, self.timed_out) = (false, false);
-            if let Some(m) = self.w.with_rec(|r| r.timeout_mins) {
-                let secs = m as f64 * timeout_unit();
-                self.w.edit(|r| r.timeout_at = Some(now() + secs));
-                self.timeout_due = Some(tokio::time::Instant::now() + Duration::from_secs_f64(secs));
-            }
         }
         let mut ev = json!({"type": "user", "text": shown.unwrap_or(text)});
         if !files.is_empty() {
@@ -1832,11 +1804,10 @@ impl Session {
     fn mark_stopped(&mut self) {
         (self.stopping, self.stop_due, self.grace, self.shell_wait) = (false, None, None, false);
         self.tasks.clear();
-        let why = if std::mem::take(&mut self.timed_out) { "Stopped (timed out)" } else { "Stopped" };
         if self.w.is_thread() {
             self.w.set("idle", |_| {});
         } else {
-            self.w.set("stopped", |r| r.summary = why.into());
+            self.w.set("stopped", |r| r.summary = "Stopped.".into());
             self.pool.report(&self.w, "stopped", "");
         }
     }
@@ -1845,22 +1816,6 @@ impl Session {
         self.stop_due = None;
         self.close().await;
         self.mark_stopped();
-    }
-
-    async fn on_timeout(&mut self) {
-        self.timeout_due = None;
-        if !self.timeout_nudged {
-            self.timeout_nudged = true;
-            self.w.add(json!({"type": "system", "level": "warn", "text": "Time budget reached; nudging to wrap up."}));
-            self.timeout_due = Some(tokio::time::Instant::now() + timeout_grace());
-            if let Some(h) = self.session.as_mut() {
-                let _ = h.send(TIMEOUT_NUDGE, &[]);
-            }
-        } else {
-            self.timed_out = true;
-            self.w.add(json!({"type": "system", "level": "warn", "text": "Time budget grace expired; stopping."}));
-            self.stop().await;
-        }
     }
 
     async fn tune(
@@ -2724,7 +2679,7 @@ impl Pool {
             "created": r.created, "updated": r.updated, "summary": r.summary, "question": r.question,
             "doing": r.doing, "card": r.card, "tunes": r.tunes, "effort_next": r.effort_next,
             "mode": r.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(&self.mode),
-            "quiet": r.quiet, "ephemeral": r.ephemeral, "timeout_mins": r.timeout_mins,
+            "quiet": r.quiet, "ephemeral": r.ephemeral,
             "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree,
         });
         if !r.can_message.is_empty() {
@@ -3890,7 +3845,6 @@ impl Pool {
             }
             None => (BTreeMap::new(), s.max_peer_turns),
         };
-        let timeout_mins = s.timeout_mins.filter(|&m| m >= 1);
         let rec = Record {
             id: id.clone(),
             name: name.clone(),
@@ -3907,8 +3861,6 @@ impl Pool {
             mode: s.mode.clone(),
             quiet: s.quiet,
             ephemeral: s.ephemeral,
-            timeout_mins,
-            timeout_at: timeout_mins.map(|m| at + m as f64 * timeout_unit()),
             role: s.role.clone(),
             can_message,
             max_peer_turns,
@@ -4114,7 +4066,6 @@ impl Pool {
             account: rec.account.clone(),
             quiet: rec.quiet,
             ephemeral: rec.ephemeral,
-            timeout_mins: rec.timeout_mins,
             handoff_from: Some(prev.id.clone()),
             role: rec.role.clone(),
             workspace_id: rec.workspace_id.clone(),
@@ -4372,5 +4323,47 @@ impl Pool {
             tokio::spawn(self.clone().process_queues(None, None));
         }
         notes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_timeout_fields_load_cleanly() {
+        let dir = std::env::temp_dir().join(format!("seimei-legacy-timeout-{}", uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([{
+            "id": "w1",
+            "name": "legacy",
+            "state": "done",
+            "task": "old timeout record",
+            "cwd": dir.display().to_string(),
+            "model": "sonnet",
+            "session_id": "s1",
+            "started": true,
+            "timeout_mins": 30,
+            "timeout_at": 1800001800.0,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), Some(events.clone()))));
+        let usage = Arc::new(Usage::new(&dir, Some(events.clone())));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").expect("legacy worker loads");
+        assert_eq!(w.rec().name, "legacy");
+        assert_eq!(w.state(), "done");
+        assert!(!w.rec().other.contains_key("timeout_mins"));
+        assert!(!w.rec().other.contains_key("timeout_at"));
+        assert!(pool.info(&w.rec()).get("timeout_mins").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

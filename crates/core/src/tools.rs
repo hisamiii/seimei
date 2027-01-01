@@ -190,7 +190,6 @@ fn merge_batch_item(top: &Value, item: &Value) -> Value {
         "account",
         "quiet",
         "ephemeral",
-        "timeout_mins",
         "workspace",
         "workspace_id",
         "tools",
@@ -220,13 +219,6 @@ fn parse_summon_item(
     if !prob.is_empty() {
         return Err(prob);
     }
-    let timeout_mins = match a.get("timeout_mins").filter(|v| !v.is_null()) {
-        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
-            Some(n) => Some(n as u32),
-            None => return Err("timeout_mins must be >= 1".into()),
-        },
-        None => None,
-    };
     let max_peer_turns = match a.get("max_peer_turns").filter(|v| !v.is_null()) {
         Some(v) => match v.as_u64().filter(|&n| (1..=20).contains(&n)) {
             Some(n) => Some(n as u32),
@@ -282,7 +274,6 @@ fn parse_summon_item(
         base_ref: a["base_ref"].as_str().filter(|s| !s.is_empty()).map(String::from),
         quiet: flag(&a["quiet"]),
         ephemeral: flag(&a["ephemeral"]),
-        timeout_mins,
         handoff_from: a["handoff_from"].as_str().filter(|s| !s.is_empty()).map(String::from),
         role: a["role"].as_str().filter(|s| !s.is_empty()).map(String::from),
         can_message: str_list(&a["can_message"]),
@@ -451,9 +442,6 @@ pub(crate) async fn call_summon_with(
     }
     if r.ephemeral {
         out.push_str(" Ephemeral.");
-    }
-    if let Some(m) = r.timeout_mins {
-        out.push_str(&format!(" Timeout: {m}m."));
     }
     if !r.can_message.is_empty() {
         out.push_str(&format!(" Peers: {}.", r.can_message.join(", ")));
