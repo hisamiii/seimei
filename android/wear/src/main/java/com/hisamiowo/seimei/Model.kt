@@ -56,6 +56,8 @@ sealed interface Screen {
 
   data object Watches : Screen
 
+  data object Tasks : Screen
+
   data object Files : Screen
 
   data object Usage : Screen
@@ -79,6 +81,9 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
   var pairError by mutableStateOf<String?>(null)
   var stack by mutableStateOf(listOf<Screen>(Screen.Home))
+    private set
+
+  var tasks by mutableStateOf<List<JSONObject>>(emptyList())
     private set
 
   var homePage by mutableStateOf(0)
@@ -242,8 +247,12 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     stack = stack + s
     when (s) {
       Screen.Threads -> loadThreads()
-      Screen.Watches,
-      Screen.Drawer -> loadWatches()
+      Screen.Watches -> loadWatches()
+      Screen.Drawer -> {
+        loadWatches()
+        loadTasks()
+      }
+      Screen.Tasks -> loadTasks()
       Screen.Files -> loadGallery()
       Screen.Usage ->
         throttledCost {
@@ -254,6 +263,14 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
       else -> {}
     }
     presence()
+  }
+
+  fun loadTasks() = launchIo {
+    try {
+      tasks = api.get("api/tasks").optJSONArray("tasks")?.objects() ?: emptyList()
+    } catch (_: Exception) {
+      tasks = emptyList()
+    }
   }
 
   fun go(s: Screen) {

@@ -87,127 +87,151 @@ private fun CountdownText(targetSec: Double, color: Color, size: androidx.compos
 }
 
 @Composable
-private fun TransformingLazyColumnItemScope.WearSubRow(label: String, dotColor: Color, spec: TransformationSpec,
-  index: Int, count: Int, onClick: () -> Unit
-) {
+fun Drawer(vm: Model) {
   val t = LocalT.current
-  val src = remember { MutableInteractionSource() }
-  val pressed by src.collectIsPressedAsState()
-  Row(
-    transformMod(spec)
-      .fillMaxWidth()
-      .heightIn(min = 36.dp)
-      .clip(segmentShape(index, count, pressed))
-      .background(t.container)
-      .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
-      .padding(start = 18.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(8.dp)
-  ) {
-    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-    T(label, Modifier.weight(1f), SMALL1, t.text2, FontWeight.Medium, 1)
+  val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
+  val agents = vm.agents()
+  val asking = agents.count { it.state == "ask" }
+  val working = agents.count { it.state == "work" }
+  val openTasks = vm.tasks.filter { it.str("state") != "done" }
+  val taskAsks = openTasks.count {
+    it.str("state") in setOf("asks", "review") || (it.str("owner") == "you" && it.str("state") == "open")
+  }
+  val taskRunning = openTasks.count { it.str("state") == "running" }
+  val five = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
+  val usageUtil = five?.optDouble("utilization", 0.0) ?: 0.0
+  var wakeups by remember { mutableStateOf(vm.prefs.wakeups) }
+  val rowColors = ButtonDefaults.buttonColors(containerColor = t.container, contentColor = t.text)
+  Screen(
+    spacing = 2.dp,
+    edgeButton = {
+      EdgeButton(onClick = { vm.go(Screen.Home) }, buttonSize = edgeSize) {
+        T("Chat", size = SMALL1, color = t.onPrimary, weight = FontWeight.SemiBold, lines = 1)
+      }
+    }
+  ) { spec ->
+    item("head") {
+      Row(
+        transformMod(spec).fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        T(vm.brand, Modifier.weight(1f), TITLE, t.text, FontWeight.Medium, 1)
+        IconButton({ vm.go(Screen.Settings) }, Modifier.size(48.dp)) {
+          Ico(Icons.tune, 18.dp, t.text2, desc = "Settings")
+        }
+      }
+    }
+    item("agents") {
+      Button(
+        onClick = { vm.go(Screen.Agents) },
+        modifier = transformMod(spec).fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = rowColors,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        transformation = SurfaceTransformation(spec)
+      ) {
+        Ico(Icons.pulse, 18.dp, if (asking > 0) t.warn else t.text2)
+        Spacer(Modifier.width(8.dp))
+        T("Agents", Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
+        when {
+          asking > 0 -> T("$asking ask", size = SMALL0, color = t.warn, weight = FontWeight.SemiBold, lines = 1)
+          working > 0 -> T("$working", size = SMALL0, color = t.text3, lines = 1, tnum = true)
+        }
+      }
+    }
+    item("wakeups") {
+      SplitSwitchButton(
+        checked = wakeups,
+        onCheckedChange = {
+          wakeups = it
+          vm.prefs.wakeups = it
+        },
+        toggleContentDescription = "Wakeups",
+        onContainerClick = {
+          wakeups = !wakeups
+          vm.prefs.wakeups = wakeups
+        },
+        modifier = transformMod(spec).fillMaxWidth(),
+        transformation = SurfaceTransformation(spec),
+        label = { T("Wakeups", size = BODY, color = t.text, weight = FontWeight.Medium, lines = 1) }
+      )
+    }
+    item("tasks") {
+      Button(
+        onClick = { vm.go(Screen.Tasks) },
+        modifier = transformMod(spec).fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = rowColors,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        transformation = SurfaceTransformation(spec)
+      ) {
+        Ico(Icons.list, 18.dp, if (taskAsks > 0) t.warn else t.text2)
+        Spacer(Modifier.width(8.dp))
+        T("Tasks", Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
+        when {
+          taskAsks > 0 -> T("$taskAsks ask", size = SMALL0, color = t.warn, weight = FontWeight.SemiBold, lines = 1)
+          taskRunning > 0 -> T("$taskRunning run", size = SMALL0, color = t.text3, lines = 1, tnum = true)
+        }
+      }
+    }
+    item("usage") {
+      Button(
+        onClick = { vm.go(Screen.Usage) },
+        modifier = transformMod(spec).fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = rowColors,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        transformation = SurfaceTransformation(spec)
+      ) {
+        UsageRing(usageUtil, 18.dp)
+        Spacer(Modifier.width(8.dp))
+        T("Usage", Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
+        T(pct(usageUtil), size = SMALL0, color = t.text3, weight = FontWeight.SemiBold, lines = 1, tnum = true)
+      }
+    }
   }
 }
 
 @Composable
-fun Drawer(vm: Model) {
+fun Tasks(vm: Model) {
   val t = LocalT.current
-  @Composable fun Time(s: String, color: Color = t.text3) = Meta(s, color = color)
-  val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
-  val liveThreads = vm.threads.filter { !it.optBoolean("archived") }
-  val projUnread = liveThreads.sumOf { maxOf(0, it.optInt("unread")) }
-  val topProjects =
-    liveThreads
-      .sortedWith(
-        compareByDescending<JSONObject> { it.optInt("unread") > 0 }
-          .thenByDescending { maxOf(it.optDouble("updated", 0.0), it.optDouble("since", 0.0)) }
-      )
-      .take(3)
-  val liveAgents = vm.agents().filter { !it.archived }
-  val activeAgents =
-    liveAgents
-      .filter { it.state == "ask" || it.state == "work" }
-      .sortedWith(compareByDescending<Agent> { it.state == "ask" }.thenByDescending { it.since })
-  val agentsAsking = activeAgents.count { it.state == "ask" }
-  val agentsActive = activeAgents.size
-  val topAgents = activeAgents.take(3)
-  val wBadge =
-    vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null }
-      ?: vm.watches.size.takeIf { it > 0 }?.toString()
-  Screen(
-    spacing = 2.dp,
-    edgeButton = {
-      EdgeButton(onClick = { vm.go(Screen.Settings) }, buttonSize = edgeSize) {
-        Ico(Icons.tune, 18.dp, t.onPrimary, desc = "Settings")
+  val open = vm.tasks.filter { it.str("state") != "done" }
+  Screen(spacing = 2.dp) { spec ->
+    item("h") { Label("Tasks") }
+    if (open.isEmpty())
+      item("none") {
+        Box(Modifier.fillMaxWidth().height(170.dp)) { EmptyState(Icons.list, "No open tasks") }
       }
-    }
-  ) { spec ->
-    item("seimei") {
-      WearRow(vm.brand, spec, segment = 0 to 1, bg = t.primaryContainer, color = t.onPrimaryContainer,
-        lead = { Glyph(20.dp) }
-      ) {
-        vm.go(Screen.Home)
+    else
+      itemsIndexed(open, key = { _, task -> "t" + task.str("id") }) { i, task ->
+        val worker = task.str("worker")
+        val state = task.str("state")
+        val owner = task.str("owner")
+        val title = task.str("title").ifEmpty { task.str("id") }
+        val sub = listOfNotNull(owner.takeIf { it.isNotEmpty() && it != "you" }, state.takeIf { it.isNotEmpty() }).joinToString(", ")
+        val warm = state == "asks" || state == "review"
+        val src = remember { MutableInteractionSource() }
+        val pressed by src.collectIsPressedAsState()
+        val shape = segmentShape(i, open.size, pressed)
+        Row(
+          transformMod(spec).fillMaxWidth().heightIn(min = 52.dp).clip(shape)
+            .background(if (warm) t.warnContainer else t.container)
+            .let {
+              if (worker.isNotEmpty())
+                it.clickable(interactionSource = src, indication = LocalIndication.current) {
+                  vm.push(Screen.Agent("worker", worker))
+                }
+              else it
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          T(title, Modifier.weight(1f), BODY, if (warm) t.onWarnContainer else t.text, FontWeight.Medium, 2)
+          if (sub.isNotEmpty())
+            T(sub, size = LABEL, color = if (warm) t.onWarnContainer.copy(alpha = .85f) else t.text3, lines = 1)
+        }
       }
-    }
-    item("r1") { Gap(4.dp) }
-    val projCount = 1 + topProjects.size
-    item("threads") {
-      WearRow("Projects", spec, segment = 0 to projCount, lead = { Ico(Icons.thread, 18.dp) },
-        trail =
-          when {
-            projUnread > 0 -> ({ Time("$projUnread", t.error) })
-            liveThreads.isNotEmpty() -> ({ Time("${liveThreads.size}") })
-            else -> null
-          }
-      ) {
-        vm.go(Screen.Threads)
-      }
-    }
-    itemsIndexed(topProjects, key = { _, th -> "dp:" + th.str("id") }) { i, th ->
-      val id = th.str("id")
-      WearSubRow(th.str("name").ifEmpty { id }, if (th.optInt("unread") > 0) t.error else t.text3, spec, i + 1,
-        projCount
-      ) {
-        vm.push(Screen.Agent("thread", id))
-      }
-    }
-    item("r2") { Gap(4.dp) }
-    val agentCount = 1 + topAgents.size
-    item("agents") {
-      WearRow("Agents", spec, segment = 0 to agentCount, lead = { Ico(Icons.pulse, 18.dp) },
-        trail =
-          when {
-            agentsAsking > 0 -> ({ Time("$agentsAsking", t.warn) })
-            agentsActive > 0 -> ({ Time("$agentsActive") })
-            else -> null
-          }
-      ) {
-        vm.go(Screen.Agents)
-      }
-    }
-    itemsIndexed(topAgents, key = { _, a -> "da:" + a.kind + a.id }) { i, a ->
-      WearSubRow(a.name, if (a.state == "ask") t.warn else t.primary, spec, i + 1, agentCount) { vm.open(a) }
-    }
-    item("r3") { Gap(4.dp) }
-    item("watches") {
-      WearRow("Watches", spec, segment = 0 to 2, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
-        trail = wBadge?.let { { Time(it) } }
-      ) {
-        vm.go(Screen.Watches)
-      }
-    }
-    item("files") {
-      WearRow("Files", spec, segment = 1 to 2, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
-    }
-    item("r5") { Gap(4.dp) }
-    item("usage") {
-      val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
-      WearRow("Usage", spec, segment = 0 to 1, lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 18.dp) },
-        trail = w?.let { { Time(pct(it.optDouble("utilization"))) } }
-      ) {
-        vm.go(Screen.Usage)
-      }
-    }
   }
 }
 
@@ -307,7 +331,7 @@ fun AgentPage(vm: Model, pg: Page) {
       "thread" -> fromThread(pg.row)
       else -> fromSession(pg.row, vm.seen)
     }
-  val list = rememberLazyListState()
+  val list = rememberTransformingLazyColumnState()
   val lift = rememberLift(true)
   val runs =
     when (pg.kind) {
@@ -316,7 +340,7 @@ fun AgentPage(vm: Model, pg: Page) {
       else -> false
     }
   val follow =
-    rememberFollow(list, Triple(pg.items.lastOrNull()?.key, pg.ask?.str("tool_id"), pg.row.str("question")),
+    rememberWearFollow(list, Triple(pg.items.lastOrNull()?.key, pg.ask?.str("tool_id"), pg.row.str("question")),
       pg.sent.size, force = pg.ask != null
     )
   ScreenScaffold(scrollState = list, scrollIndicator = { ScrollIndicator(list, Modifier.align(Alignment.CenterEnd)) }
@@ -324,20 +348,26 @@ fun AgentPage(vm: Model, pg: Page) {
     Box(Modifier.fillMaxSize()) {
       Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-          Log(list, lift, room = 30.dp) {
-            pg.note?.let { n -> item("note") { T(n, size = SMALL, color = t.warn) } }
+          Log(list, lift) { spec ->
+            pg.note?.let { n -> item("note") { Box(transformMod(spec)) { T(n, size = SMALL, color = t.warn) } } }
             val q = pg.row.str("question")
             if (pg.kind == "worker" && pg.row.str("state") == "asking" && q.isNotEmpty())
               item("wask") {
-                Column(
-                  Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.warnContainer).padding(10.dp)
-                ) {
-                  Md(q, t.onWarnContainer)
+                Box(transformMod(spec)) {
+                  Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.warnContainer).padding(10.dp)
+                  ) {
+                    Md(q, t.onWarnContainer)
+                  }
                 }
               }
-            pg.ask?.let { ask -> item("ask") { Question(vm, ask) } }
-            items(pg.sent.reversed(), key = { "p" + it.cid }) { Bubble(it.text, dim = true) }
-            items(pg.items.asReversed(), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "p") }
+            pg.ask?.let { ask -> item("ask") { Box(transformMod(spec)) { Question(vm, ask) } } }
+            items(pg.sent.reversed(), key = { "p" + it.cid }) {
+              Box(transformMod(spec)) { Bubble(it.text, dim = true) }
+            }
+            items(pg.items.asReversed(), key = { it.key }, contentType = { it::class }) {
+              Box(transformMod(spec)) { ItemRow(it, vm, "p") }
+            }
           }
           JumpDown(list, follow)
         }

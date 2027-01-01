@@ -143,8 +143,7 @@ def seed():
     files = state / "files"
     files.mkdir()
     pics = []
-    for i, src in enumerate(["photo.jpg", "wide.png", "tall.png"]):
-        name = f"{i:032x}{Path(src).suffix}"
+    for name, src in [("apu-repaste.jpg", "photo.jpg"), ("thermal-plot.png", "wide.png"), ("tall.png", "tall.png")]:
         (files / name).write_bytes((QA / "img" / src).read_bytes())
         pics.append(name)
     add({"type": "user", "text": "also repasting the workstation tonight, the apu hits 95 under load"}, 40)

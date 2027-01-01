@@ -25,8 +25,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.*
 import androidx.core.content.ContextCompat
+import androidx.wear.compose.foundation.lazy.*
 import androidx.wear.compose.foundation.pager.*
 import androidx.wear.compose.material3.*
+import androidx.wear.compose.material3.lazy.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 
@@ -120,29 +122,55 @@ fun newsCount(vm: Model): Int =
   vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + vm.agents().count { it.state == "ask" }
 
 @Composable
-fun Log(state: LazyListState, lift: Lift, modifier: Modifier = Modifier, room: Dp = 12.dp, bottom: Dp = 8.dp,
-  active: Boolean = true, content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit
+fun Log(state: TransformingLazyColumnState, lift: Lift, modifier: Modifier = Modifier, bottom: Dp = 8.dp,
+  active: Boolean = true, content: TransformingLazyColumnScope.(TransformationSpec) -> Unit
 ) {
-  LazyColumn(
-    modifier
-      .padding(top = LOG_TOP)
-      .fillMaxWidth(0.84f)
-      .fillMaxHeight()
-      .nestedScroll(lift)
-      .fadeEdges(17.dp)
-      .crown(state, reverse = true, active = active),
+  val spec = rememberTransformationSpec()
+  val hInset = bezelHorizontalInset()
+  val topPad = bezelTopInset()
+  val bottomPad = bezelBottomInset(false) + bottom
+  TransformingLazyColumn(
+    modifier.fillMaxWidth().nestedScroll(lift).crown(state, reverse = true, active = active),
     state = state,
     reverseLayout = true,
     verticalArrangement = Arrangement.spacedBy(6.dp),
-    contentPadding = PaddingValues(top = room, bottom = bottom),
-    content = content
-  )
+    contentPadding = PaddingValues(start = hInset, end = hInset, top = topPad, bottom = bottomPad)
+  ) {
+    content(spec)
+  }
+}
+
+@Composable
+fun rememberWearFollow(state: TransformingLazyColumnState, newest: Any?, sent: Int, force: Boolean = false,
+  enabled: Boolean = true, near: Dp = 48.dp
+): Follow {
+  val f = remember { Follow() }
+  val nearPx = with(LocalDensity.current) { near.toPx() }
+  LaunchedEffect(state) {
+    snapshotFlow { Triple(state.isScrollInProgress, state.anchorItemIndex, state.anchorItemScrollOffset) }
+      .collect { (moving, i, off) -> if (moving) f.on = i == 0 && off < nearPx }
+  }
+  LaunchedEffect(newest) {
+    if (enabled && (f.on || force)) {
+      state.scrollToItem(0)
+      f.on = true
+    }
+  }
+  var seen by remember { mutableStateOf(sent) }
+  LaunchedEffect(sent) {
+    if (sent > seen) {
+      f.on = true
+      state.scrollToItem(0)
+    }
+    seen = sent
+  }
+  return f
 }
 
 @Composable
 fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
   val t = LocalT.current
-  val list = rememberLazyListState()
+  val list = rememberTransformingLazyColumnState()
   val lift = rememberLift(false)
   val rows = remember(vm.items) { compactChatItems(vm.items).asReversed() }
   val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "c" } }
@@ -150,7 +178,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
   val baseLead = (if (liveHere && liveSplit < 0) 1 else 0) + vm.pending.size
   val newest = rows.firstOrNull()
   val follow =
-    rememberFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
+    rememberWearFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
       force = newest is Item.Approval && newest.outcome == null
     )
   val open = openCard(rows)
@@ -160,21 +188,26 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
     Box(Modifier.fillMaxSize()) {
       Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-          Log(list, lift, active = active) {
-            if (liveHere && liveSplit < 0) item("live") { Md(vm.live) }
+          Log(list, lift, active = active) { spec ->
+            if (liveHere && liveSplit < 0) item("live") { Box(transformMod(spec)) { Md(vm.live) } }
             items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
-              Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null
-              )
+              Box(transformMod(spec)) {
+                Bubble(p.text, dim = !p.failed, failed = p.failed,
+                  onClick = if (p.failed) ({ vm.retrySend(p) }) else null
+                )
+              }
             }
             if (liveSplit >= 0) {
               items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) {
-                ItemRow(it, vm, "c", onFold)
+                Box(transformMod(spec)) { ItemRow(it, vm, "c", onFold) }
               }
-              item("live") { Md(vm.live) }
+              item("live") { Box(transformMod(spec)) { Md(vm.live) } }
               items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) {
-                ItemRow(it, vm, "c", onFold)
+                Box(transformMod(spec)) { ItemRow(it, vm, "c", onFold) }
               }
-            } else items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+            } else items(rows, key = { it.key }, contentType = { it::class }) {
+              Box(transformMod(spec)) { ItemRow(it, vm, "c", onFold) }
+            }
           }
           JumpDown(list, follow, openIdx)
         }
@@ -207,7 +240,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
 
 @Composable
 fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) {
-  val list = rememberLazyListState()
+  val list = rememberTransformingLazyColumnState()
   val lift = rememberLift(true)
   val rows = vm.trail.asReversed()
   LaunchedEffect(goto, rows.size) {
@@ -217,14 +250,16 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
     done()
   }
   val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "t" } }
-  val follow = rememberFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
+  val follow = rememberWearFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
   ScreenScaffold(scrollState = list, scrollIndicator = { ScrollIndicator(list, Modifier.align(Alignment.CenterEnd)) }
   ) { _ ->
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp), contentAlignment = Alignment.Center) {
-        Log(list, lift, room = 30.dp, active = active) {
-          if (liveHere) item("live") { Md(vm.live) }
-          items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "t") }
+        Log(list, lift, active = active) { spec ->
+          if (liveHere) item("live") { Box(transformMod(spec)) { Md(vm.live) } }
+          items(rows, key = { it.key }, contentType = { it::class }) {
+            Box(transformMod(spec)) { ItemRow(it, vm, "t") }
+          }
         }
         JumpDown(list, follow)
       }
@@ -237,7 +272,7 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
 }
 
 @Composable
-fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
+fun BoxScope.JumpDown(state: TransformingLazyColumnState, f: Follow, open: Int = -1) {
   val t = LocalT.current
   val scope = rememberCoroutineScope()
   val still = reducedMotion()
@@ -256,7 +291,7 @@ fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
         .clip(CircleShape)
         .clickable {
           scope.launch {
-            val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val last = state.layoutInfo.visibleItems.lastOrNull()?.index ?: 0
             if (open > last) state.animateScrollToItem(open)
             else {
               state.animateScrollToItem(0)

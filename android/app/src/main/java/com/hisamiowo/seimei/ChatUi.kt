@@ -412,7 +412,7 @@ fun PeerMsg(m: Item.Msg, vm: Seimei) {
       minHeight = 0.dp,
       padding = PaddingValues(0.dp),
       leading = {
-        ShapeTile(who, 22.dp, Colors.secondaryContainer, false) {
+        ShapeTile(who, 22.dp, Colors.secondaryContainer) {
           Icon(Icons.pulse, null, Modifier.size(12.dp), tint = Colors.onSecondaryContainer)
         }
       },

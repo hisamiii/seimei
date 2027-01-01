@@ -155,28 +155,6 @@ fun T(text: String, modifier: Modifier = Modifier, size: TextUnit = BODY, color:
 fun Ico(v: ImageVector, size: Dp = 16.dp, tint: Color = LocalT.current.text2, desc: String? = null) =
   Icon(v, desc, Modifier.size(size), tint = tint)
 
-fun Modifier.fadeEdges(top: Dp, bottom: Dp = 0.dp) =
-  this.graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen).drawWithCache {
-    val h = size.height
-    val topBrush =
-      if (top > 0.dp && h > 0f)
-        Brush.verticalGradient(0f to Color.Transparent, top.toPx() / 2 / h to Color.Transparent,
-          top.toPx() / h to Color.Black
-        )
-      else null
-    val bottomBrush =
-      if (bottom > 0.dp && h > 0f)
-        Brush.verticalGradient(1f - bottom.toPx() / h to Color.Black, 1f - bottom.toPx() / 2 / h to Color.Transparent,
-          1f to Color.Transparent
-        )
-      else null
-    onDrawWithContent {
-      drawContent()
-      if (topBrush != null) drawRect(topBrush, blendMode = BlendMode.DstIn)
-      if (bottomBrush != null) drawRect(bottomBrush, blendMode = BlendMode.DstIn)
-    }
-  }
-
 @Composable
 fun Modifier.crown(state: ScrollableState, reverse: Boolean = false, active: Boolean = true): Modifier {
   val focus = remember { FocusRequester() }
@@ -238,6 +216,7 @@ fun segmentShape(i: Int, n: Int, pressed: Boolean = false, selected: Boolean = f
 @Composable
 fun TransformingLazyColumnItemScope.transformMod(spec: TransformationSpec): Modifier =
   Modifier.transformedHeight(this, spec).graphicsLayer { with(spec) { applyContainerTransformation(scrollProgress) } }
+
 
 @Composable
 fun TransformingLazyColumnItemScope.WearRow(name: String, spec: TransformationSpec, modifier: Modifier = Modifier,

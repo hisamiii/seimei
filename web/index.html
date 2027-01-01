@@ -26,23 +26,11 @@
       <span class="status" id="status" role="status" aria-live="polite" data-s="connecting" hidden><span id="status-text"></span></span>
     </div>
     <button class="icon-btn sl" id="talk" type="button" aria-label="Voice call" hidden></button>
-    <button class="icon-btn sl" id="new-thread" type="button" aria-label="New project"></button>
+    <button class="btn tonal sm newproj sl" id="new-thread" type="button" aria-label="New project"></button>
   </div>
 </header>
-<nav class="ltabs" id="ltabs" role="tablist" aria-label="Chat, trajectory, or tasks">
-  <div class="ltabs-inner">
-    <button class="ltab sl on" type="button" role="tab" id="lt-chat" aria-selected="true" aria-controls="thread">Chat</button>
-    <button class="ltab sl" type="button" role="tab" id="lt-traj" aria-selected="false" aria-controls="traj">Trajectory</button>
-    <button class="ltab sl" type="button" role="tab" id="lt-tasks" aria-selected="false" aria-controls="tasks">Tasks</button>
-  </div>
-</nav>
 <main class="log" id="log" aria-label="Chat">
   <div class="thread" id="thread"><button class="older sl" id="older" type="button" hidden>Load earlier</button></div>
-  <div class="thread" id="traj" hidden>
-    <button class="older sl" id="older-t" type="button" hidden>Load earlier</button>
-    <p class="traj-empty" id="traj-empty">No activity yet</p>
-  </div>
-  <div class="tasks" id="tasks" hidden></div>
   <div class="hello" id="hello" hidden>
     <span class="hello-mark"><i class="glyph g40" aria-hidden="true"></i></span>
     <b id="hello-name">seimei</b>
@@ -69,6 +57,11 @@
     <button class="sl" id="retry" type="button">Try now</button>
   </section>
 </main>
+<main class="page" id="traj" aria-label="Trajectory" hidden>
+  <button class="older sl" id="older-t" type="button" hidden>Load earlier</button>
+  <p class="traj-empty" id="traj-empty">No activity yet</p>
+</main>
+<main class="page tasks" id="tasks" aria-label="Tasks" hidden></main>
 <main class="page" id="search" aria-label="Search" hidden></main>
 <main class="page" id="threads" aria-label="Projects" hidden></main>
 <main class="page" id="agents" aria-label="Agents" hidden></main>

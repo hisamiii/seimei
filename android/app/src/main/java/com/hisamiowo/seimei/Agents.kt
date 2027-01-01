@@ -62,7 +62,7 @@ private fun HeaderButton(label: String, desc: String, onClick: () -> Unit) =
     Text(label, style = Type.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1)
   }
 
-private fun harnessLabel(vm: Seimei, r: JSONObject): String {
+internal fun harnessLabel(vm: Seimei, r: JSONObject): String {
   val id = r.str("harness").removePrefix("acp:").ifEmpty { vm.defaultHarness }
   return vm.harnesses[id]?.label?.ifEmpty { id.cap() } ?: id.cap()
 }
@@ -248,42 +248,10 @@ fun Seimei.open(a: Agent) =
     else -> openSession(a.id.toLong())
   }
 
-private val SPRING_K =
-  floatArrayOf(0f, .103f, .3f, .506f, .684f, .817f, .907f, .962f, .994f, 1.009f, 1.014f, 1.014f, 1.012f, 1.008f, 1.006f,
-    1.003f, 1f
-  )
-private val SpringEasing = Easing { t ->
-  val x = t * (SPRING_K.size - 1)
-  val i = x.toInt().coerceAtMost(SPRING_K.size - 2)
-  SPRING_K[i] + (SPRING_K[i + 1] - SPRING_K[i]) * (x - i)
-}
-
 @Composable
-fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {
+fun ShapeTile(name: String, size: Dp, bg: Color, content: @Composable () -> Unit) {
   val shapeName = remember(name) { shapeOf(name) }
-  val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
-  if (!working || !started || !LocalTabVisible.current || reducedMotion()) {
-    Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
-    return
-  }
-  val me = SHAPES.getValue(shapeName)
-  val burst = SHAPES.getValue("soft-burst")
-  val phase = remember(name) { phaseOf(name) }
-  val run = rememberInfiniteTransition("tile")
-  val clock = run.animateFloat(0f, 4800f, infiniteRepeatable(tween(4800, easing = LinearEasing)), "morph")
-  val turn = run.animateFloat(0f, 360f, infiniteRepeatable(tween(9000, easing = LinearEasing)), "turn")
-  val path = remember { Path() }
-  Box(
-    Modifier.size(size).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer().drawBehind {
-      val at = (clock.value + phase) % 4800f
-      val t = SpringEasing.transform(if (at < 2400f) at / 2400f else (4800f - at) / 2400f)
-      writePolyPath(path, me, burst, t, this.size.width, this.size.height)
-      rotate(turn.value) { drawPath(path, bg) }
-    },
-    contentAlignment = Alignment.Center
-  ) {
-    content()
-  }
+  Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
 }
 
 @Composable
@@ -297,7 +265,7 @@ fun AgentTile(a: Agent) {
         "idle" -> t.containerHighest to (if (a.bad) Colors.error else Palette.text2)
         else -> Colors.surfaceContainerHigh to (if (a.bad) Colors.error else Palette.text2)
       }
-    ShapeTile(a.name, 44.dp, bg, a.state == "work") {
+    ShapeTile(a.name, 44.dp, bg) {
       val icon =
         when (a.state) {
           "ask" -> Icons.question
@@ -1091,16 +1059,191 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
 fun Details(vm: Seimei, pg: Page) {
   val r = pg.row
   val scope = rememberCoroutineScope()
+  val clip = androidx.compose.ui.platform.LocalClipboard.current
   var changing by remember { mutableStateOf(false) }
+  var showDetails by remember { mutableStateOf(false) }
+  var muting by remember { mutableStateOf(false) }
+  var armed by remember { mutableStateOf(false) }
+  var sending by remember { mutableStateOf(false) }
+  var actionError by remember { mutableStateOf<String?>(null) }
   LaunchedEffect(pg) { vm.loadMetrics(pg) }
   if (changing) {
     SheetScaffold({ changing = false }, "Change ${r.str("name")}") { ChangeSheet(vm, pg) { changing = false } }
     return
   }
-  SheetScaffold({ pg.details = false }, r.str("name")) {
-    if (pg.kind != "worker")
-      Text("Session ${r.str("kind")}".trim(), style = Type.bodySmall, color = Palette.text3)
-    if (pg.kind == "worker" && r.str("card").isNotEmpty())
+  val isWorker = pg.kind == "worker"
+  val state = r.str("state")
+  val a = if (isWorker) fromWorker(r) else fromSession(r, vm.seen)
+  val harnessDisplay = harnessLabel(vm, r)
+  val effortNow = r.str("effort").ifEmpty { r.str("effort_now") }
+  val effortText =
+    if (r.str("effort_next").isNotEmpty())
+      "${effortNow.ifEmpty { "default" }} -> ${r.str("effort_next")} at its next turn"
+    else if (effortNow.isEmpty()) "" else effortNow
+  val hasModel = vm.modelsFor(r).isNotEmpty()
+  val hasEffort = vm.effortsFor(r).isNotEmpty()
+  val tunable = isWorker && state !in listOf("released", "laptop")
+  val m = pg.metrics
+  val tok = m?.optJSONObject("tokens")
+  val totalTok = listOf("input", "output", "cache_read", "cache_write").sumOf { tok?.optLong(it) ?: 0L }
+  val cachedTok = (tok?.optLong("cache_read") ?: 0L) + (tok?.optLong("cache_write") ?: 0L)
+  val costVal = if (m != null) usd(m.optDouble("usd")) else "--"
+  val tokensVal = if (m != null) fmtTok(totalTok) else "--"
+  val tokensSub =
+    when {
+      m == null -> "Loading"
+      totalTok > 0L -> "${cachedTok * 100 / totalTok}% cached"
+      else -> "No tokens yet"
+    }
+  val timeVal = if (m != null) fmtDur(m.optDouble("busy").takeIf { it > 0.0 } ?: m.optDouble("wall")) else "--"
+  val createdAt = r.optDouble("created").takeIf { it > 0.0 } ?: r.optDouble("started")
+  val timeSub =
+    when {
+      m == null && createdAt <= 0.0 -> "Loading"
+      createdAt > 0.0 -> "Since ${clock(createdAt)}"
+      else -> "Wall ${fmtDur(m?.optDouble("wall") ?: 0.0)}"
+    }
+  val statusWord =
+    when (a.state) {
+      "ask" -> "Needs you"
+      "work" -> "Working"
+      "idle" -> "Idle"
+      else -> stateText(r)
+    }
+  val statusBg =
+    when (a.state) {
+      "ask" -> Tk.warnContainer
+      "work" -> Colors.primaryContainer
+      "idle" -> Colors.surfaceContainerHigh
+      else -> if (a.bad) Tk.errorContainer else Colors.surfaceContainerHigh
+    }
+  val statusFg =
+    when (a.state) {
+      "ask" -> Tk.onWarnContainer
+      "work" -> Colors.onPrimaryContainer
+      "idle" -> Palette.text2
+      else -> if (a.bad) Tk.onErrorContainer else Palette.text2
+    }
+  val canLaptop = isWorker && state != "laptop" && state != "released" && r.optBoolean("started", true)
+  val activeWorker = isWorker && state in ACTIVE
+  val stoppable = activeWorker || sessionStoppable(pg)
+  val toggleQuiet = {
+    if (!muting) {
+      muting = true
+      scope.launch {
+        vm.workerTune(pg, JSONObject().put("quiet", !r.optBoolean("quiet")))?.let { vm.snack = it }
+        muting = false
+      }
+    }
+  }
+  val facts =
+    buildList<Triple<String, String, Boolean>> {
+      fun fact(k: String, v: String, mono: Boolean = false) {
+        if (v.isNotEmpty()) add(Triple(k, v, mono))
+      }
+      fact("Project", r.str("workspace_name").ifEmpty { r.str("workspace_id") })
+      fact("Cohort", r.str("cohort"))
+      if (!tunable || !hasModel) fact("Model", r.str("model"))
+      if (!tunable && effortText.isNotEmpty()) fact("Effort", effortText)
+      if (!tunable && isWorker) fact("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On")
+      r.optJSONObject("worktree")?.let { wt ->
+        fact("Worktree",
+          "${wt.str("branch")} of ${home(wt.str("repo"))}" + if (wt.optBoolean("removed")) " (removed)" else "", true
+        )
+      }
+      fact("Compacts at", r.str("context_cap"))
+      fact("Subagents", r.str("subagents"))
+      val chs = JsonReader(r).strList("channels")
+      if (chs.isNotEmpty()) fact("Channels", chs.joinToString(", ") { "#$it" }, true)
+      val peers = JsonReader(r).strList("can_message")
+      if (peers.isNotEmpty()) fact("Linked peers", "${peers.size} linked")
+      r.context()?.let { fact("Context", "$it% used") }
+      val time =
+        atTime(r.optDouble(if (isWorker) "created" else "active"))
+          .let { if (it.startsWith("at ")) "today $it" else it }
+          .cap()
+      fact(if (isWorker) "Started" else "Last active", time)
+      if (isWorker) pg.metrics?.let { mt ->
+        for ((k, v) in metricFacts(mt, vm.brand)) if (k !in setOf("Cost", "Tokens", "Time")) fact(k, v)
+      }
+    }
+  SheetScaffold(
+    onDismiss = { pg.details = false },
+    header = {
+      SheetHero({ AgentTile(a) }, r.str("name").ifEmpty { a.name }, a.context) {
+        InfoPill(statusWord, statusBg, statusFg)
+        if (harnessDisplay.isNotEmpty()) InfoPill(harnessDisplay, Colors.primaryContainer, Colors.onPrimaryContainer)
+      }
+    },
+    footer = {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        actionError?.let { Text(it, style = Type.bodySmall, color = Colors.error) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (canLaptop)
+            FilledTonalButton(
+              onClick = {
+                if (state in ACTIVE && !armed) {
+                  armed = true
+                  return@FilledTonalButton
+                }
+                sending = true
+                scope.launch {
+                  actionError = vm.workerLaptop(pg.id)?.let { "Couldn't open ${r.str("name")} on the server: $it" }
+                  sending = false
+                  armed = false
+                }
+              },
+              enabled = !sending,
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+            ) {
+              Icon(Icons.laptop, null, Modifier.size(18.dp))
+              Spacer(Modifier.width(8.dp))
+              Text(if (armed) "Confirm terminal" else "Terminal", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+          if (stoppable)
+            Button(
+              onClick = {
+                pg.stopping = true
+                vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
+                pg.details = false
+              },
+              enabled = !pg.stopping,
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+              colors = ButtonDefaults.buttonColors(containerColor = Colors.errorContainer,
+                contentColor = Colors.onErrorContainer
+              )
+            ) {
+              Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(Colors.onErrorContainer))
+              Spacer(Modifier.width(8.dp))
+              Text("Stop")
+            }
+          else if (isWorker && state == "failed")
+            FilledTonalButton(
+              onClick = {
+                pg.details = false
+                vm.workerRetry(pg.id)
+              },
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+            ) {
+              Text("Retry")
+            }
+          else if (!isWorker || state == "laptop" || state == "released" || a.state == "done")
+            FilledTonalButton(
+              onClick = {
+                pg.details = false
+                vm.setArchived(a, !a.archived)
+              },
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+            ) {
+              Icon(Icons.shelf, null, Modifier.size(18.dp))
+              Spacer(Modifier.width(8.dp))
+              Text(if (a.archived) "Unarchive" else "Archive")
+            }
+        }
+      }
+    }
+  ) {
+    if (isWorker && r.str("card").isNotEmpty())
       ListRow(RoundedCornerShape(16.dp), bg = Tk.warnContainer,
         padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         leading = { Icon(Icons.lock, null, Modifier.size(18.dp), tint = Tk.onWarnContainer) }
@@ -1109,143 +1252,67 @@ fun Details(vm: Seimei, pg: Page) {
           fontWeight = FontWeight.Medium, color = Tk.onWarnContainer
         )
       }
-    val effort = r.str("effort").ifEmpty { r.str("effort_now") }
-    val effortText =
-      if (r.str("effort_next").isNotEmpty())
-        "${effort.ifEmpty { "default" }} -> ${r.str("effort_next")} at its next turn"
-      else if (effort.isEmpty()) ""
-      else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " (default)" else ""
-    val hasModel = vm.modelsFor(r).isNotEmpty()
-    val hasEffort = vm.effortsFor(r).isNotEmpty()
-    val harnessDisplay = harnessLabel(vm, r)
-    val tunable = pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")
+    SheetStatTrio(costVal, "Session total", tokensVal, tokensSub, timeVal, timeSub)
+    if (isWorker && (r.str("task").isNotEmpty() || r.optJSONObject("now") != null))
+      TaskRow(r.str("task"), r.optJSONObject("now"))
     if (tunable) {
-      var muting by remember { mutableStateOf(false) }
-      val quiet = r.optBoolean("quiet")
-      val toggleQuiet = {
-        if (!muting) {
-          muting = true
-          scope.launch {
-            vm.workerTune(pg, JSONObject().put("quiet", !quiet))?.let { vm.snack = it }
-            muting = false
-          }
-        }
-      }
+      GroupTitle("Controls", Palette.text2, start = 4.dp, top = 4.dp, bottom = 2.dp)
       GroupedColumn(
         buildList {
-          if (hasModel) add(GroupRow("model") { s -> TuneFact("Model", r.str("model"), s) { changing = true } })
-          if (hasEffort) add(GroupRow("effort") { s -> TuneFact("Effort", effortText, s) { changing = true } })
           add(
-            GroupRow("mode") { s ->
-              TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), s) { changing = true }
+            GroupRow("harness-model") { s ->
+              val modelRow = listOf(harnessDisplay, r.str("model").ifEmpty { "default" }, effortText)
+                .filter { it.isNotEmpty() }.joinToString(", ")
+              SheetItem("Harness and model", modelRow, s, onClick = if (hasModel || hasEffort) ({ changing = true }) else null)
             }
           )
           add(
-            GroupRow("quiet") { s ->
-              Row(
-                Modifier.fillMaxWidth()
-                  .heightIn(min = 48.dp)
-                  .clip(s)
-                  .background(Colors.surfaceContainerHigh)
-                  .clickable(enabled = !muting, onClick = toggleQuiet)
-                  .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-              ) {
-                Text("Wakeups", style = Type.bodyMedium, color = Palette.text3, modifier = Modifier.width(104.dp))
-                Text(if (quiet) "Muted" else "On", style = Type.bodyMedium, modifier = Modifier.weight(1f))
-                Switch(checked = !quiet, onCheckedChange = { toggleQuiet() }, enabled = !muting)
+            GroupRow("permissions") { s ->
+              SheetItem("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), s) { changing = true }
+            }
+          )
+          add(
+            GroupRow("wakeups") { s ->
+              SheetItem("Wakeups", if (r.optBoolean("quiet")) "Muted" else "Notify on asks and finish", s,
+                trailing = {
+                  Switch(checked = !r.optBoolean("quiet"), onCheckedChange = { toggleQuiet() }, enabled = !muting)
+                }
+              )
+            }
+          )
+        }
+      )
+    }
+    Spacer(Modifier.height(2.dp))
+    SheetToggleHeader("Details and environment", showDetails) { showDetails = !showDetails }
+    if (showDetails) {
+      Spacer(Modifier.height(4.dp))
+      GroupedColumn(
+        buildList {
+          val cwd = home(r.str("cwd"))
+          if (r.str("cwd").isNotEmpty())
+            add(
+              GroupRow("folder") { s ->
+                SheetItem("Folder", cwd, s, mono = true,
+                  trailing = {
+                    TextButton({
+                      scope.launch {
+                        clip.setClipEntry(
+                          androidx.compose.ui.platform.ClipEntry(
+                            android.content.ClipData.newPlainText("folder", cwd)
+                          )
+                        )
+                      }
+                      vm.snack = "Copied"
+                    }) { Text("Copy") }
+                  }
+                )
               }
-            }
-          )
+            )
+          for ((k, v, mono) in facts) add(GroupRow(k) { s -> SheetItem(k, v, s, mono = mono) })
         }
       )
     }
-    if (pg.kind == "worker" && r.str("task").isNotEmpty()) TaskRow(r.str("task"), r.optJSONObject("now"))
-    val staticFacts =
-      buildList<Triple<String, String, Boolean>> {
-        fun fact(k: String, v: String, mono: Boolean = false) {
-          if (v.isNotEmpty()) add(Triple(k, v, mono))
-        }
-        fact("Harness", harnessDisplay)
-        fact("Project", r.str("workspace_name").ifEmpty { r.str("workspace_id") })
-        fact("Cohort", r.str("cohort"))
-        if (!tunable || !hasModel) fact("Model", r.str("model"))
-        if (!tunable && effortText.isNotEmpty()) fact("Effort", effortText)
-        if (!tunable && pg.kind == "worker") fact("Wakeups", if (r.optBoolean("quiet")) "Muted" else "On")
-        fact("Folder", home(r.str("cwd")), true)
-        r.optJSONObject("worktree")?.let { wt ->
-          fact("Worktree",
-            "${wt.str("branch")} of ${home(wt.str("repo"))}" + if (wt.optBoolean("removed")) " (removed)" else "", true
-          )
-        }
-        fact("Compacts at", r.str("context_cap"))
-        fact("Subagents", r.str("subagents"))
-        val chs = JsonReader(r).strList("channels")
-        if (chs.isNotEmpty()) fact("Channels", chs.joinToString(", ") { "#$it" }, true)
-        val peers = JsonReader(r).strList("can_message")
-        if (peers.isNotEmpty()) fact("Linked peers", "${peers.size} linked")
-        r.context()?.let { fact("Context", "$it% used") }
-        val time =
-          atTime(r.optDouble(if (pg.kind == "worker") "created" else "active"))
-            .let { if (it.startsWith("at ")) "today $it" else it }
-            .cap()
-        fact(if (pg.kind == "worker") "Started" else "Last active", time)
-        if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) fact(k, v) }
-      }
-    if (staticFacts.isNotEmpty())
-      GroupedColumn(staticFacts.map { (k, v, mono) -> GroupRow(k) { s -> Fact(k, v, mono = mono, shape = s) } })
-    val state = r.str("state")
-    if (pg.kind == "worker" && state != "laptop" && state != "released" && r.optBoolean("started", true)) {
-      var armed by remember { mutableStateOf(false) }
-      var sending by remember { mutableStateOf(false) }
-      var error by remember { mutableStateOf<String?>(null) }
-      ActionButton(
-        onClick = {
-          if (state in ACTIVE && !armed) {
-            armed = true
-            return@ActionButton
-          }
-          sending = true
-          scope.launch {
-            error = vm.workerLaptop(pg.id)
-            sending = false
-            armed = false
-          }
-        },
-        enabled = !sending,
-        icon = { Icon(Icons.laptop, null, Modifier.size(18.dp)) },
-        label = if (armed) "Stop and open in terminal" else "Open in terminal"
-      )
-      error?.let {
-        Text("Couldn't open ${r.str("name")} on the server: $it", style = Type.bodySmall, color = Colors.error)
-      }
-    }
-    if ((pg.kind == "worker" && state in ACTIVE) || sessionStoppable(pg))
-      ActionButton(
-        onClick = {
-          pg.stopping = true
-          vm.workerStop(pg.id, pg.kind) { pg.stopping = false }
-          pg.details = false
-        },
-        enabled = !pg.stopping,
-        colors =
-          ButtonDefaults.filledTonalButtonColors(
-            containerColor = Colors.error.copy(alpha = .16f).compositeOver(Colors.surfaceContainer),
-            contentColor = Colors.error
-          ),
-        icon = { Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(Colors.error)) },
-        label = "Stop"
-      )
-    val agent = if (pg.kind == "worker") fromWorker(r) else fromSession(r, vm.seen)
-    if (agent.state == "done" || agent.state == "idle")
-      ActionButton(
-        onClick = {
-          pg.details = false
-          vm.setArchived(agent, !agent.archived)
-        },
-        icon = { Icon(Icons.shelf, null, Modifier.size(18.dp)) },
-        label = if (agent.archived) "Unarchive" else "Archive"
-      )
     if (pg.kind == "session")
       Text(
         if (pg.via == "seimei") "Relayed via ${vm.brand} (terminal is read-only)."

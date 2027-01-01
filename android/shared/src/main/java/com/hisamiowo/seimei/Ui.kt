@@ -17,7 +17,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.*
@@ -230,8 +232,9 @@ fun sheetBottomScrollGuard(): NestedScrollConnection =
 /** The web's sheet: 28 corners, drag handle, 20 padding, headline title, a 14 gap, optional sticky footer. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SheetScaffold(onDismiss: () -> Unit, title: String, titleAnnotated: AnnotatedString? = null,
-  footer: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit
+fun SheetScaffold(onDismiss: () -> Unit, title: String = "", titleAnnotated: AnnotatedString? = null,
+  footer: (@Composable () -> Unit)? = null, header: (@Composable () -> Unit)? = null,
+  content: @Composable ColumnScope.() -> Unit
 ) {
   val cs = Colors
   val tall = LocalConfiguration.current.screenHeightDp.dp * .844f - 28.dp
@@ -248,9 +251,10 @@ fun SheetScaffold(onDismiss: () -> Unit, title: String, titleAnnotated: Annotate
           .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = if (footer != null) 12.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
       ) {
-        if (titleAnnotated != null)
+        if (header != null) header()
+        else if (titleAnnotated != null)
           Text(titleAnnotated, style = Type.headlineSmall, fontWeight = FontWeight.Medium)
-        else Text(title, style = Type.headlineSmall, fontWeight = FontWeight.Medium)
+        else if (title.isNotEmpty()) Text(title, style = Type.headlineSmall, fontWeight = FontWeight.Medium)
         content()
       }
       if (footer != null) {
@@ -266,16 +270,131 @@ fun SheetScaffold(onDismiss: () -> Unit, title: String, titleAnnotated: Annotate
   }
 }
 
+@Composable
+fun InfoPill(text: String, bg: Color, fg: Color) {
+  Text(text, Modifier.clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 10.dp, vertical = 3.dp),
+    style = Type.labelMedium, fontWeight = FontWeight.Medium, color = fg, maxLines = 1,
+    overflow = TextOverflow.Ellipsis
+  )
+}
+
+@Composable
+fun SheetRing(pct: Int) {
+  val n = pct.coerceIn(0, 100)
+  val track = Colors.surfaceContainerHighest
+  val fill = if (n >= 80) Tk.warn else Colors.primary
+  Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+    Canvas(Modifier.size(38.dp)) {
+      val w = 3.dp.toPx()
+      val r = Size(size.width - w, size.height - w)
+      drawArc(track, 0f, 360f, false, Offset(w / 2, w / 2), r, style = Stroke(w))
+      drawArc(fill, -90f, 360f * n / 100, false, Offset(w / 2, w / 2), r,
+        style = Stroke(w, cap = StrokeCap.Round)
+      )
+    }
+    Text("$n%", style = Type.labelSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
+      color = Palette.text2
+    )
+  }
+}
+
+@Composable
+fun SheetHero(identity: @Composable () -> Unit, title: String, pct: Int? = null,
+  pills: @Composable RowScope.() -> Unit
+) {
+  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    identity()
+    Spacer(Modifier.width(12.dp))
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Text(title, style = Type.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 2,
+        overflow = TextOverflow.Ellipsis
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+        content = pills
+      )
+    }
+    if (pct != null) {
+      Spacer(Modifier.width(8.dp))
+      SheetRing(pct)
+    }
+  }
+}
+
+@Composable
+private fun SheetStatCard(label: String, value: String, sub: String, modifier: Modifier = Modifier) {
+  Column(modifier.heightIn(min = 88.dp).clip(RoundedCornerShape(16.dp)).background(Colors.surfaceContainerHigh)
+    .padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)
+  ) {
+    Text(label, style = Type.labelSmall, color = Palette.text3)
+    Text(value, style = Type.titleMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold,
+      maxLines = 1, overflow = TextOverflow.Ellipsis
+    )
+    Text(sub, style = Type.labelSmall, color = Palette.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+  }
+}
+
+@Composable
+fun SheetStatTrio(cost: String, costSub: String, tokens: String, tokensSub: String, time: String, timeSub: String) {
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    SheetStatCard("Cost", cost, costSub, Modifier.weight(1f))
+    SheetStatCard("Tokens", tokens, tokensSub, Modifier.weight(1f))
+    SheetStatCard("Time", time, timeSub, Modifier.weight(1f))
+  }
+}
+
+@Composable
+fun SheetItem(title: String, sub: String = "", shape: Shape = RoundedCornerShape(16.dp), mono: Boolean = false,
+  onClick: (() -> Unit)? = null, trailing: (@Composable RowScope.() -> Unit)? = null
+) {
+  val trail: (@Composable RowScope.() -> Unit)? =
+    trailing ?: if (onClick != null) {
+      { Icon(Icons.chev, null, Modifier.size(18.dp), tint = Palette.text3) }
+    } else null
+  ListRow(shape, bg = Colors.surfaceContainerHigh, onClick = onClick, minHeight = 56.dp,
+    padding = PaddingValues(horizontal = 16.dp, vertical = 10.dp), trailing = trail
+  ) {
+    Text(title, style = Type.bodyMedium, fontWeight = FontWeight.Medium, color = Colors.onSurface, maxLines = 2,
+      overflow = TextOverflow.Ellipsis
+    )
+    if (sub.isNotEmpty())
+      Text(mdInline(sub),
+        style = if (mono) Type.bodySmall.copy(fontFamily = FontFamily.Monospace) else Type.bodySmall,
+        color = Palette.text3, maxLines = if (mono) 2 else 1, overflow = TextOverflow.Ellipsis
+      )
+  }
+}
+
+@Composable
+fun SheetToggleHeader(title: String, expanded: Boolean, onToggle: () -> Unit) {
+  val deg by
+    animateFloatAsState(if (expanded) 180f else 0f, if (reducedMotion()) snap<Float>() else ExpressiveMotion.fastSpatial(),
+      label = "sheetChev"
+    )
+  Row(
+    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
+      .background(Colors.surfaceContainerHigh).clickable(onClick = onToggle)
+      .padding(horizontal = 16.dp, vertical = 10.dp)
+      .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed"; role = Role.Button },
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Text(title, Modifier.weight(1f), style = Type.titleSmall, fontWeight = FontWeight.SemiBold,
+      color = Palette.text2
+    )
+    Icon(Icons.expand, null, Modifier.size(20.dp).rotate(deg), tint = Palette.text3)
+  }
+}
+
 /** Shared M3 Expressive connected button group: 48dp touch targets, 2dp gaps, outer pill and 8dp inner corners that morph to 4dp on press and pill when selected. */
 @Composable
 fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit,
-  modifier: Modifier = Modifier, fillWidth: Boolean = true, compact: Boolean = false
+  modifier: Modifier = Modifier, fillWidth: Boolean = true, compact: Boolean = false, height: Dp = 48.dp
 ) {
   val cs = Colors
   val still = reducedMotion()
   val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
   val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
   val outer = if (compact) 18.dp else 24.dp
+  val visual = height.coerceIn(32.dp, 56.dp)
   Row((if (fillWidth) modifier.fillMaxWidth() else modifier).selectableGroup(),
     horizontalArrangement = Arrangement.spacedBy(2.dp)
   ) {
@@ -305,28 +424,19 @@ fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, 
       )
       val cell = (if (fillWidth) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
       Box(
-        if (compact)
-          cell.selectable(selected = on, interactionSource = src, indication = null, role = Role.RadioButton) {
-            onSelect(value)
-          }
-        else
-          cell
-            .clip(shape)
-            .background(bg)
-            .selectable(selected = on, interactionSource = src, indication = LocalIndication.current,
-              role = Role.RadioButton
-            ) { onSelect(value) }
-            .padding(horizontal = 8.dp),
+        cell.selectable(selected = on, interactionSource = src, indication = null, role = Role.RadioButton) {
+          onSelect(value)
+        },
         contentAlignment = Alignment.Center
       ) {
         Box(
-          if (compact)
-            Modifier.height(36.dp)
-              .clip(shape)
-              .background(bg)
-              .indication(src, androidx.compose.foundation.LocalIndication.current)
-              .padding(horizontal = 12.dp)
-          else Modifier,
+          Modifier
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .height(visual)
+            .clip(shape)
+            .background(bg)
+            .indication(src, androidx.compose.foundation.LocalIndication.current)
+            .padding(horizontal = if (compact) 12.dp else 8.dp),
           contentAlignment = Alignment.Center
         ) {
           Text(label, style = if (compact) Type.labelMedium else Type.labelLarge,
@@ -1039,28 +1149,13 @@ fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = Colors.pr
   val active = started && LocalTabVisible.current && !reducedMotion()
   val shapeSize = if (contained) size * (38f / 48f) else size * 0.8f
   val activeColor = if (contained && color == Colors.primary) Colors.onPrimaryContainer else color
-  val progress =
-    if (active) {
-      val inf = rememberInfiniteTransition(label = "m3eLoader")
-      inf.animateFloat(
-          initialValue = 0f,
-          targetValue = LOADER_SHAPES.size.toFloat(),
-          animationSpec = infiniteRepeatable(tween(4550, easing = LinearEasing)),
-          label = "morph"
-        )
-        .value
-    } else 0f
-  val deg =
-    if (active) {
-      val inf = rememberInfiniteTransition(label = "m3eLoaderSpin")
-      inf.animateFloat(
-          initialValue = 0f,
-          targetValue = 360f,
-          animationSpec = infiniteRepeatable(tween(3600, easing = LinearEasing)),
-          label = "spin"
-        )
-        .value
-    } else 0f
+  val flow = remember { Animatable(0f) }
+  LaunchedEffect(active) {
+    if (active) flow.animateTo(LOADER_SHAPES.size.toFloat(), tween(2200, easing = LinearEasing))
+    else flow.snapTo(0f)
+  }
+  val progress = flow.value
+  val deg = if (LOADER_SHAPES.isEmpty()) 0f else progress / LOADER_SHAPES.size * 720f
   val path = remember { Path() }
   Box(
     modifier

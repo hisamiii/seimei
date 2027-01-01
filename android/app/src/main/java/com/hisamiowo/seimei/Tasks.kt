@@ -227,7 +227,7 @@ fun TasksTab(vm: Seimei) {
 @Composable
 private fun ViewSwitch(view: String, pick: (String) -> Unit) =
   ConnectedButtonGroup(listOf("now" to "Now", "all" to "All", "watches" to "Watches"), view, pick,
-    Modifier.padding(vertical = 4.dp)
+    Modifier.padding(vertical = 4.dp), height = 40.dp
   )
 
 private fun ahead(t: Double): String {
@@ -272,7 +272,7 @@ private fun WatchRow(w: JSONObject, shape: Shape, onClick: () -> Unit) {
     padding = PaddingValues(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
     leading = {
       if (running)
-        ShapeTile("watch-" + w.str("id"), 44.dp, Colors.primary, true) {
+        ShapeTile("watch-" + w.str("id"), 44.dp, Colors.primary) {
           Icon(glyph, null, Modifier.size(20.dp), tint = Colors.onPrimary)
         }
       else
@@ -572,8 +572,8 @@ private fun StepBar(t: Task) {
   Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
     val bar = Modifier.weight(1f).height(6.dp)
     if (t.steps.isEmpty())
-      LinearProgressIndicator(color = Colors.primary, trackColor = track, strokeCap = StrokeCap.Round, gapSize = 4.dp,
-        modifier = bar
+      LinearProgressIndicator(progress = { 0.35f }, color = Colors.primary, trackColor = track,
+        strokeCap = StrokeCap.Round, gapSize = 4.dp, modifier = bar
       )
     else {
       LinearProgressIndicator(progress = { (t.stepsDone.toFloat() / t.steps.size).coerceIn(0.06f, 1f) },

@@ -615,8 +615,8 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     }
     if (vm.tab == "chat" && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
     if (vm.tab == "chat" || vm.tab == "threads")
-      IconButton({ vm.openDraft() }, Modifier.size(48.dp)) {
-        Icon(Icons.compose, "New project", Modifier.size(22.dp))
+      FilledTonalIconButton({ vm.openDraft() }, Modifier.size(48.dp), shape = RoundedCornerShape(16.dp)) {
+        Icon(Icons.compose, "New project", Modifier.size(20.dp))
       }
   }
 }

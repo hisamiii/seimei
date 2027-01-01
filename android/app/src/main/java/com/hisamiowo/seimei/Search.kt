@@ -77,7 +77,7 @@ fun SearchTab(vm: Seimei) {
           vm.searchMode = it
           if (it == "files" && vm.gallery == null) vm.loadGallery()
         },
-        Modifier.padding(top = 8.dp, bottom = 4.dp)
+        Modifier.padding(top = 8.dp, bottom = 4.dp), height = 40.dp
       )
     }
     item("field") {

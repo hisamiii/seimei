@@ -1,4 +1,4 @@
-// App shell and views matching a79b697 1:1: drawer, Chat|Trajectory|Tasks, Watches, Files, Search, Usage, Settings.
+// App shell and views: single-header chat, expanded/modal navigation rail, tasks, watches, files, search, usage, settings.
 import {
   $, h, setKids, button, btn, svg, onActivate, groupHead, ICON, S, api, post, put, hooks, brand, createStream,
   enc, ls, groupBy, groupByDay, harnessList, harnessOf, relTime, when, fmtDay, fmtTime, dur,
@@ -20,7 +20,7 @@ const [tasksEl, searchEl, usageEl, setEl] = [
   'tasks', 'search', 'usage', 'settings',
 ].map($);
 const WATCH_IC = { time: ICON.time, exits: ICON.term, reboot: ICON.reboot, ping: ICON.notify };
-const SLOT_IC = { ask: ICON.ask, review: ICON.review, run: ICON.spark, done: ICON.check };
+const SLOT_IC = { ask: ICON.ask, review: ICON.review, run: ICON.pulse, done: ICON.check };
 const T = { view: ls.get('seimei.tb.view', 'now'), more: false, paused: false, openDone: new Set() };
 const stOf = (t) => t.state || (t.done ? 'done' : t.status || 'open');
 const isDone = (t) => stOf(t) === 'done' || !!t.done;
@@ -70,12 +70,12 @@ function taskRow(t, kind, parts, { showTile = true, run = false, inList = false 
     }, done && svg(ICON.check, 20))
       : inList ? h(`span.tt.slot.${kind}`, svg(SLOT_IC[kind] || ICON.openDot, 18)) : null;
   const bar = run && h('span.tb',
-    h(`span.prog${steps.length ? '' : '.ind'}`, h('i', { style: { width: steps.length ? `${pct}%` : '0%' } })),
+    h(`span.prog${steps.length ? '' : '.ind'}`, h('i', { style: { width: steps.length ? `${pct}%` : '35%' } })),
     steps.length > 0 && h('span.pn', `${doneN} of ${steps.length}`));
   const row = h(`div.tr.k-${kind}${inList ? '.in' : ''}${t.worker ? '.go' : ''}`, t.worker ? {
     role: 'button', tabIndex: 0, onClick: () => openWorker(t.worker), onKeydown: onActivate(() => openWorker(t.worker)),
-  } : {}, lead, h('span.tx', h('span.tl', t.title || 'Untitled'),
-    h('span.ts-row', h('span.ts', parts.filter(Boolean).join(', ')),
+  } : {}, lead, h('span.tx', h('span.tl', { html: mdInline(t.title || 'Untitled') }),
+    h('span.ts-row', h('span.ts', { html: parts.filter(Boolean).map(mdInline).join(', ') }),
       inList && String(t.id || '').startsWith('#') && h('span.ref', t.id)), bar));
   if (yours && !done) {
     let [sx, dx] = [0, 0];
@@ -97,6 +97,7 @@ function renderTasks() {
     values: validViews, value: T.view,
     labelOf: (v) => (v === 'now' ? 'Now' : v === 'all' ? 'All' : 'Watches'),
     ariaLabel: 'Tasks view',
+    cls: 'seg sm fill',
     onChange: (v) => {
       T.view = v;
       ls.set('seimei.tb.view', v);
@@ -212,7 +213,7 @@ async function loadWatches() {
     const w = parseWatches((await api('api/panels').catch(() => null))?.panels);
     if (w) S.watches = w;
   }
-  if (S.tab === 'chat' && S.lane === 'k' && T.view === 'watches') renderTasks();
+  if (S.tab === 'tasks' && T.view === 'watches') renderTasks();
 }
 function watchNodes() {
   const parts = [['time', 'Timers'], ['exits', 'On exit'], ['reboot', 'After reboot'], ['ping', 'Pings']]
@@ -222,6 +223,12 @@ function watchNodes() {
         onClick: () => sheetMenu(w.title, [{
           label: 'Remove', icon: ICON.trash, danger: true,
           async onClick() {
+            const ok = await ask({
+              title: `Remove "${w.title}"?`,
+              body: 'The watch stops and seimei will not run its trigger.',
+              ok: 'Remove', danger: true,
+            });
+            if (!ok) return;
             const rm = () => post('api/panels/watches/remove', { id: w.id }).catch(() => snack("Couldn't remove watch"));
             await post(`api/watches/${enc(w.id)}/remove`).catch(rm);
             S.watches = S.watches.filter((x) => x.id !== w.id);
@@ -271,6 +278,7 @@ function renderSearch(focus = false) {
     values: ['messages', 'files'], value: SR.mode,
     labelOf: (v) => (v === 'messages' ? 'Messages' : 'Files'),
     ariaLabel: 'Search mode',
+    cls: 'seg sm fill',
     onChange: (v) => {
       SR.mode = v;
       renderSearch(false);
@@ -412,7 +420,7 @@ function renderUsage() {
       button('usbtn sl', {
         'aria-expanded': String(open), onClick: () => (open ? U.open.delete(k) : U.open.add(k), renderUsage()),
       },
-      h('span.tile.sh.ustile', { style: { '--me': wearShape(k) } }, svg(ICON.spark, 18)),
+      h('span.tile.sh.ustile', { style: { '--me': wearShape(k) } }, svg(ICON.pulse, 18)),
       h('span.tx', h('span.usname.trunc', s.name || s.id || 'Session')),
       h('span.ustrail', h('b', fmtUsd(s.usd)), h('small', `${fmtTok(tot)} tok`)), svg(ICON.down, 18)),
       open && h('div.usdetail',
@@ -732,11 +740,12 @@ function renderSettings() {
       'api/auth/logout', () => location.reload()), false, true)]));
 }
 
-// App shell: 260px permanent/modal drawer, Chat|Trajectory|Tasks tabs, routing, SSE, boot.
-const TABS = ['chat', 'search', 'threads', 'agents', 'usage', 'settings'];
+// App shell: single-header chat, 280px expanded rail or modal drawer, routing, SSE, boot.
+const TABS = ['chat', 'traj', 'tasks', 'search', 'threads', 'agents', 'usage', 'settings'];
 const PAGES = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
 const TITLES = {
-  search: 'Search', threads: 'Projects', agents: 'Agents', usage: 'Usage', settings: 'Settings',
+  traj: 'Trajectory', tasks: 'Tasks', search: 'Search', threads: 'Projects', agents: 'Agents',
+  usage: 'Usage', settings: 'Settings',
 };
 const onBadge = (n) => (n > 99 ? '99+' : String(n));
 const railMq = matchMedia('(min-width: 1080px)');
@@ -746,7 +755,7 @@ const drawerOpen = () => !isRail() && drawerOv.isOpen();
 let afterDrawer = null;
 
 $('drawer-btn').prepend(svg(ICON.menu, 24));
-setKids($('new-thread'), svg(ICON.newthread, 22));
+setKids($('new-thread'), svg(ICON.plus, 18), h('span.newproj-lbl', 'New project'));
 
 function renderDrawer() {
   if (!drawerOpen() && !isRail()) return;
@@ -758,10 +767,10 @@ function renderDrawer() {
     }, ic, h('span.lbl', label),
     badge > 0 && h(`i.nbadge${attn ? '.attn' : ''}`, onBadge(badge)), trail,
   );
-  const subItem = (dotCls, label, { on = false, run }) => button(
-    `dsub sl${on ? ' on' : ''}`, {
+  const subItem = (ic, label, { on = false, run, unread = false }) => button(
+    `dsub sl${on ? ' on' : ''}${unread ? ' unread' : ''}`, {
       'aria-current': on ? 'page' : undefined, onClick: () => pick(run),
-    }, h(`i.sdot${dotCls ? `.${dotCls}` : ''}`, { 'aria-hidden': 'true' }), h('span.lbl', label),
+    }, ic, h('span.lbl', label),
   );
   const tabItem = (ic, label, tab, extra = {}) => item(ic, label, {
     on: S.tab === tab && !open, run: () => goTab(tab), ...extra,
@@ -799,6 +808,10 @@ function renderDrawer() {
   const topAgents = activeAgents.slice(0, 3);
   const topAgentKeys = new Set(topAgents.map((a) => `${a.kind}:${a.id}`));
   const openKey = open ? `${open.kind}:${open.id}` : '';
+  const liveTasks = (S.tasks || []).filter((t) => !isDone(t));
+  const taskAsks = liveTasks.filter((t) => ['asks', 'review'].includes(stOf(t))
+    || (t.owner === 'you' && stOf(t) === 'open')).length;
+  const taskRuns = liveTasks.filter(isRun).length;
 
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
@@ -809,9 +822,12 @@ function renderDrawer() {
       trail: !projUnread && liveThreads.length > 0 && h('time', String(liveThreads.length)),
     }),
     ...topProjects.map((t) => subItem(
-      Number(t.unread || t.attn || 0) > 0 ? 'unread' : '',
+      svg(ICON.thread, 15),
       t.name || t.id,
-      { on: open?.kind === 'thread' && open.id === t.id, run: () => openThread(t.id) },
+      {
+        on: open?.kind === 'thread' && open.id === t.id, run: () => openThread(t.id),
+        unread: Number(t.unread || t.attn || 0) > 0,
+      },
     )),
     tabItem(svg(ICON.bot, 24), 'Agents', 'agents', {
       on: (S.tab === 'agents' && !open)
@@ -821,10 +837,16 @@ function renderDrawer() {
       trail: !agentsAsking && agentsActive > 0 && h('time', String(agentsActive)),
     }),
     ...topAgents.map((a) => subItem(
-      a.ask ? 'ask' : 'work',
+      svg(a.ask ? ICON.ask : ICON.pulse, 15, a.ask ? 'ask' : 'work'),
       a.name,
       { on: openKey === `${a.kind}:${a.id}`, run: a.run },
     )),
+    tabItem(svg(ICON.tasks, 24), 'Tasks', 'tasks', {
+      badge: taskAsks,
+      attn: taskAsks > 0,
+      trail: !taskAsks && taskRuns > 0 && h('time', `${taskRuns} run`),
+    }),
+    tabItem(svg(ICON.pulse, 24), 'Trajectory', 'traj'),
     tabItem(svg(ICON.search, 24), 'Search', 'search'));
 
   const w = primaryUsageWindow(S.usage);
@@ -862,25 +884,13 @@ document.addEventListener('touchmove', (e) => {
   else if (swipe.open && dx < -56) ((swipe = null), closeDrawer());
 }, { passive: true });
 
-const LANES = [['c', 'lt-chat', 'thread'], ['t', 'lt-traj', 'traj'], ['k', 'lt-tasks', 'tasks']]
-  .map(([k, b, p]) => [k, $(b), $(p)]);
+const LANES = { c: 'chat', t: 'traj', k: 'tasks' };
 function showLane(lane) {
-  if (S.tab !== 'chat') goTab('chat');
-  S.lane = LANES.some(([k]) => k === lane) ? lane : 'c';
-  document.body.dataset.lane = S.lane;
-  LANES.forEach(([k, b, p]) => {
-    p.hidden = k !== S.lane;
-    b.classList.toggle('on', k === S.lane);
-    b.setAttribute('aria-selected', String(k === S.lane));
-  });
-  if (S.lane === 'k') (renderTasks(), loadTasks());
-  else requestAnimationFrame(toEnd);
-  updateLift();
+  goTab(LANES[lane] || 'chat');
 }
-LANES.forEach(([k, b]) => (b.onclick = () => showLane(k)));
 
 const updateLift = () => document.body.classList.toggle('lifted',
-  S.tab === 'chat' && S.lane !== 'k' ? !nearEnd() : PAGES[S.tab].scrollTop > 0);
+  S.tab === 'chat' ? !nearEnd() : PAGES[S.tab].scrollTop > 0);
 TABS.forEach((t) => PAGES[t].addEventListener('scroll', updateLift, { passive: true }));
 
 function updateTopBar() {
@@ -903,6 +913,8 @@ function updateTopBar() {
 hooks.status = updateTopBar;
 
 const TAB_SHOW = {
+  traj: () => requestAnimationFrame(() => { const p = PAGES.traj; p.scrollTop = p.scrollHeight; }),
+  tasks: () => { renderTasks(); loadTasks(); },
   search: () => renderSearch(SR.mode === 'messages'), threads: renderThreads, agents: renderAgents,
   usage: () => loadUsage(), settings: renderSettings,
 };
@@ -911,7 +923,7 @@ function goTab(tab, { push = true } = {}) {
   if (tab === 'watches') {
     T.view = 'watches';
     ls.set('seimei.tb.view', 'watches');
-    showLane('k');
+    goTab('tasks');
     loadWatches();
     return;
   }
@@ -922,6 +934,8 @@ function goTab(tab, { push = true } = {}) {
   if (!TABS.includes(tab)) tab = 'chat';
   if (pageOpen()) closeActiveSubpage(true);
   document.body.dataset.tab = S.tab = tab;
+  S.lane = tab === 'traj' ? 't' : tab === 'tasks' ? 'k' : 'c';
+  document.body.dataset.lane = S.lane;
   TABS.forEach((k) => (PAGES[k].hidden = k !== tab));
   updateTopBar();
   updateLift();
@@ -930,6 +944,7 @@ function goTab(tab, { push = true } = {}) {
     history.pushState({ tab }, '', tab === 'chat' ? location.pathname : `#${tab}`);
   }
   TAB_SHOW[tab]?.();
+  if (tab === 'chat') requestAnimationFrame(toEnd);
 }
 
 $('new-thread').onclick = () => openDraftThread();
@@ -985,7 +1000,7 @@ const SSE_MAP = {
     const w = parseWatches(ev.panels);
     if (w) {
       S.watches = w;
-      if (S.tab === 'chat' && S.lane === 'k' && T.view === 'watches') renderTasks();
+      if (S.tab === 'tasks' && T.view === 'watches') renderTasks();
     }
   },
   theme: phoneTheme,

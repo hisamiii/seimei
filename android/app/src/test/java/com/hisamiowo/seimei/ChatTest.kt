@@ -528,7 +528,7 @@ class ChatTest {
     assertTrue(compact.none { it is Item.Fold || it is Item.Trig })
     val quiet = compact[1] as Item.Activity
     assertEquals(4, quiet.steps.size)
-    assertEquals("Running a command, 2 agent updates", activityStepsLabel(quiet.steps))
+    assertEquals("Running a command, 1 agent finished", activityStepsLabel(quiet.steps))
     assertEquals("All green.", (compact[2] as Item.Msg).text)
   }
 }

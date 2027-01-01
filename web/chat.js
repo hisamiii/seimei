@@ -240,6 +240,16 @@ export function showSheet(view, { scroll = false } = {}) {
   Object.assign(sheet, { view, beforeClose: null });
   sh.scroll = scroll;
   shBody.classList.toggle('scroll', scroll);
+  const heading = shBody.querySelector('.sheet-title');
+  if (heading) {
+    heading.id = 'sheet-title';
+    shPanel.setAttribute('aria-labelledby', 'sheet-title');
+    shPanel.removeAttribute('aria-label');
+  } else {
+    shPanel.removeAttribute('aria-labelledby');
+    shPanel.setAttribute('aria-label',
+      shBody.querySelector('.sheet-sub')?.textContent?.trim() || sheet.view || 'Details');
+  }
   sheetOv.open();
   shPanel.setAttribute('tabindex', '-1');
   requestAnimationFrame(() => (shBody.querySelector(
@@ -302,15 +312,12 @@ export function sheetMenu(title, items) {
     }, it.icon && svg(it.icon, 22), h('span', it.label, it.sub && h('small', it.sub))))));
   showSheet('menu');
 }
-function sheetSeg({ title, sub, values, value, labelOf, onPick }) {
+function sheetSeg({ title, sub, values, value, labelOf = (v) => v, onPick }) {
   setKids(shBody, h('h2.sheet-title', title), sub && h('p.sheet-sub', sub), segmented({
     values, value, labelOf, ariaLabel: title, onChange: (v) => (closeSheet(), onPick(v)),
   }));
   showSheet('seg');
 }
-const kvRow = (label, val, onClick = null) => h(onClick ? 'button' : 'div', {
-  class: `mopt row between${onClick ? ' sl' : ''}`, onClick,
-}, h('span.kv-k', label), h('span.kv-v', String(val || '')), onClick && svg(ICON.chev, 18, 'chev'));
 export const archRow = (sub, onClick) => button('archrow sl', { onClick },
   h('span.tile.done', svg(ICON.arch, 20)), h('span.tx', h('b', 'Archived'), h('span', sub)), svg(ICON.chev, 20));
 export function m3Switch(checked, onChange, ariaLabel = '') {
@@ -512,31 +519,57 @@ const TOOL_IC = [['bash', ICON.bash], ['shell', ICON.bash], ['read', ICON.doc], 
   ['write', ICON.edit], ['web', ICON.web], ['search', ICON.search]];
 const toolIcon = (n = '') => TOOL_IC.find(([k]) => String(n).toLowerCase().includes(k))?.[1] || ICON.tool;
 const wcard = (cls, ds, badge, title, sub, trail, ...rest) => h(`section.wcard.${cls}.replyable`, { dataset: ds },
-  h('div.head', badge, h('div.tx', title, sub && h('span.sub', sub)), trail), ...rest);
+  h('div.head', badge, h('div.tx', title,
+    sub && h('span.sub', typeof sub === 'string' ? { html: mdInline(sub) } : sub)), trail), ...rest);
 const quoteChip = (txt, onClick) => button('re sl', { onClick }, svg(ICON.reply, 13), h('span.trunc', txt));
 const mdEl = (t) => h('div.md', { html: md(t || '') });
-const pl = (n, w) => n && `${n} ${w}${n > 1 ? 's' : ''}`;
 const postSnack = (url, msg, close = false) => () => post(url)
   .then(() => (snack(msg), close && closeSheet())).catch(() => snack("Couldn't do that"));
 const shFoot = (...bs) => h('div.sheet-foot.row.wrap', ...bs);
+const listItem = (title, { sub = '', trail = null, onClick = null, mono = false, cls = '', after = '' } = {}) => {
+  const node = h(onClick ? 'button' : 'div', {
+    class: `mopt listitem${onClick ? ' sl' : ''}${cls ? ` ${cls}` : ''}`,
+    ...(onClick && after ? { 'aria-label': after } : {}),
+    ...(onClick ? { onClick } : {}),
+  }, h('span.col.grow.listtext', h('span.li-title', title),
+    sub && (mono ? h('span.li-sub.mono', String(sub)) : h('span.li-sub', { html: mdInline(String(sub)) }))), trail);
+  return node;
+};
+const OPTION_LBL = { plan: 'Plan', default: 'Ask', acceptEdits: 'Accept edits', bypassPermissions: 'Bypass' };
+const modeLabel = (v) => OPTION_LBL[v] || v || 'Ask';
 
 export const navCallbacks = { openLane: null };
 
 function createRun(compact = false) {
-  const s = { tools: 0, thoughts: 0, workers: [], hops: 0, open: false, err: false, firstId: 0 };
+  const s = {
+    tools: 0, thoughts: 0, hops: 0, done: 0, failed: 0, started: 0,
+    open: false, err: false, firstId: 0, lastId: 0,
+  };
   const [calls, body, lbl] = [new Map(), h('div.col'), h('span')];
   const drawer = h('div.calls.col', { hidden: true }, body, compact && btn('text sm', 'Trajectory', (e) => {
     e.stopPropagation();
     s.firstId ? goToEvent(s.firstId, 't') : navCallbacks.openLane?.('t');
   }));
-  const toggle = button('chip sl', {
+  const toggle = button('runpill sl', {
     'aria-expanded': 'false',
     onClick: () => (toggle.setAttribute('aria-expanded', String(s.open = !s.open)), (drawer.hidden = !s.open)),
-  }, svg(ICON.tool, 16), lbl, svg(ICON.down, 16));
+  }, svg(ICON.tool, 15), lbl, svg(ICON.chev, 14));
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const label = () => {
+    const parts = [];
+    if (s.done) parts.push(`${count(s.done, 'agent', 'agents')} finished`);
+    if (s.failed) parts.push(`${count(s.failed, 'agent', 'agents')} failed`);
+    if (!s.done && !s.failed && s.started) parts.push(`${count(s.started, 'agent', 'agents')} started`);
+    if (s.tools) parts.push(count(s.tools, 'tool', 'tools'));
+    if (s.hops) parts.push(count(s.hops, 'handoff', 'handoffs'));
+    if (!parts.length && s.thoughts) parts.push(count(s.thoughts, 'thought', 'thoughts'));
+    return parts.join(', ') || 'Activity';
+  };
   return {
-    el: h('div.col', toggle, drawer),
+    el: h('div.col.run', toggle, drawer),
     feed(ev) {
       if (!s.firstId && ev.id) s.firstId = ev.id;
+      if (ev.id) s.lastId = ev.id;
       const t = ev.type;
       if (t === 'tool') {
         s.tools++;
@@ -553,19 +586,25 @@ function createRun(compact = false) {
           c.row.firstElementChild.classList.toggle('err', !!ev.error);
           if (ev.text) Object.assign(c.out, { textContent: ev.text, hidden: false });
         }
-      } else if (t === 'update' || t === 'reasoning') (s.thoughts++, body.append(h('div.row', svg(ICON.think, 14),
-        mdEl(ev.text))));
-      else if (t === 'worker') {
-        const n = ev.name || ev.worker || 'agent';
-        if (!s.workers.includes(n)) s.workers.push(n);
+      } else if (t === 'update' || t === 'reasoning') {
+        s.thoughts++;
+        body.append(h('div.run-thought.row', svg(ICON.think, 14), mdEl(ev.text)));
+      } else if (t === 'worker') {
+        if (ev.event === 'done') s.done++;
+        else if (ev.event === 'failed') s.failed++;
+        else if (ev.event === 'summoned') s.started++;
         if (ev.event === 'failed') s.err = true;
-        body.append(button(`call sl${ev.event === 'failed' ? ' err' : ''}`, {
-          onClick: () => ev.worker && openWorker(ev.worker),
-        }, svg(ICON.bot, 15), h('b', n), h('span', stLbl(ev.event) || ''),
-          ev.text && h('span.trunc', ev.text.slice(0, 100))));
-      } else if (t === 'peer_message' || t === 'channel_message') (s.hops++, body.append(hopCard(ev)));
-      lbl.textContent = [pl(s.workers.length, 'agent'), pl(s.tools, 'tool'),
-        pl(s.thoughts, 'thought'), pl(s.hops, 'handoff')].filter(Boolean).join(', ') || 'Activity';
+        const n = ev.name || ev.worker || 'agent';
+        body.append(h('div.col.run-worker',
+          button(`call sl${ev.event === 'failed' ? ' err' : ''}`, {
+            onClick: () => ev.worker && openWorker(ev.worker),
+          }, svg(ICON.bot, 15), h('b', n), h('span', stLbl(ev.event) || ev.event || '')),
+          ev.text && ev.event !== 'summoned' && h('div.run-note.md', { html: md(ev.text) })));
+      } else if (t === 'peer_message' || t === 'channel_message') {
+        s.hops++;
+        body.append(hopCard(ev));
+      }
+      lbl.textContent = label();
       toggle.classList.toggle('err', s.err);
     },
   };
@@ -639,7 +678,7 @@ function renderApproval(ev, reg) {
       } catch (e) { (inp.disabled = false, snack(e.message || "Couldn't save secret")); }
     };
     if (!sc.multiline) inp.onkeydown = (e) => e.key === 'Enter' && (e.preventDefault(), give());
-    setKids(foot, sc.reason && h('span.sub', sc.reason),
+    setKids(foot, sc.reason && h('span.sub', { html: mdInline(sc.reason) }),
       sc.replaces && h('p.sec-warn', `Replaces ${sc.name || 'existing secret'}`), inp,
       h('div.foot', btn('tonal morph', 'Refuse', () => decide('deny', { note: 'Refused' })),
         btn('filled morph', 'Give', give)));
@@ -674,7 +713,7 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
         typeof f === 'string' ? f : f.name || f.file || 'file'))) : null;
     return h('article.msg.user', { dataset: { ...ds, cid: ev.cid || '' } },
       ev.quote && quoteChip(ev.quote, () => ev.quote_id && onQuoteClick?.(ev.quote_id, ev.quote_lane)),
-      att, ev.text || '', !!ev.t && h('time.time', fmtTime(ev.t)));
+      att, ev.text && mdEl(ev.text), !!ev.t && h('time.time', fmtTime(ev.t)));
   }
   if (t === 'assistant') {
     return h('article.msg.assistant.replyable', {
@@ -875,6 +914,8 @@ function flushDelta() {
 
 const rmPending = (box, cid) => cid && box.querySelector(`.msg.user.pending[data-cid="${CSS.escape(cid)}"]`)?.remove();
 const ACT_EVS = new Set(['tool', 'tool_result', 'update', 'reasoning', 'peer_message', 'channel_message']);
+const isRunItem = (ev) => ACT_EVS.has(ev.type)
+  || (ev.type === 'worker' && ev.event !== 'asking' && ev.event !== 'cohort_settled');
 function appendEvent(ev, { prepend = false, save = true } = {}) {
   if (ev.id) {
     C.lastId = Math.max(C.lastId, ev.id);
@@ -889,11 +930,16 @@ function appendEvent(ev, { prepend = false, save = true } = {}) {
   if (ev.type === 'assistant') clearStream();
   if (ev.type === 'user') rmPending(threadEl, ev.cid);
   const [isTraj, stick] = [ev.lane === 't', nearEnd()];
-  if (ACT_EVS.has(ev.type) || (ev.type === 'worker' && ev.event !== 'asking' && ev.event !== 'done'
-    && ev.event !== 'cohort_settled')) {
+  if (isRunItem(ev)) {
     if (!prepend) {
-      if (!isTraj) feedRun(C, 'chatRun', threadEl, true, ev);
-      feedRun(C, 'trajRun', trajEl, false, ev);
+      feedRun(C, 'chatRun', threadEl, true, ev);
+      if (ACT_EVS.has(ev.type) || (ev.type === 'worker' && !['done', 'failed'].includes(ev.event))) {
+        feedRun(C, 'trajRun', trajEl, false, ev);
+      } else {
+        C.trajRun = null;
+        const tNode = renderEvent(ev, { approvals: C.approvals, onReply: setReply, onQuoteClick: goToEvent, showTrajReply: true });
+        if (tNode) (trajEmpty.hidden = true, trajEl.append(tNode));
+      }
       trajEmpty.hidden = true;
     }
     return stick && toEnd();
@@ -901,18 +947,16 @@ function appendEvent(ev, { prepend = false, save = true } = {}) {
   const opts = {
     approvals: C.approvals, onReply: setReply, onQuoteClick: goToEvent, showTrajReply: isTraj,
   };
+  C.chatRun = null;
+  C.trajRun = null;
   if (!isTraj) {
-    C.chatRun = null;
     const node = renderEvent(ev, opts);
     if (node) {
       prepend ? olderBtn.after(node) : threadEl.append(node);
       helloEl.hidden = true;
       if (!prepend) stick ? toEnd() : C.unread++;
     }
-  } else if (!prepend && (ev.type === 'assistant' || ev.type === 'user')) {
-    feedRun(C, 'chatRun', threadEl, true, { type: 'update', id: ev.id, text: ev.text || '' });
   }
-  C.trajRun = null;
   const tNode = renderEvent(ev, { ...opts, showTrajReply: true });
   if (tNode) {
     trajEmpty.hidden = true;
@@ -1038,7 +1082,7 @@ const mainComp = wireComposer({
       ...(files.length && { files: files.map((f) => f.id) }),
     };
     reportDictationEdit(text);
-    const pending = h('article.msg.user.pending', { dataset: { cid } }, text || '(attachment)');
+    const pending = h('article.msg.user.pending', { dataset: { cid } }, mdEl(text || '(attachment)'));
     threadEl.append(pending);
     helloEl.hidden = quoteEl.hidden = true;
     C.reply = null;
@@ -1177,7 +1221,7 @@ function norm(x, kind) {
 const projectOf = (x) => x.workspaceName || x.project || 'General';
 export function tile(x, mini = false) {
   const live = x.state !== 'done';
-  const ic = x.icon || { work: ICON.spark, ask: ICON.ask, idle: ICON.time }[x.state]
+  const ic = x.icon || { work: ICON.pulse, ask: ICON.ask, idle: ICON.time }[x.state]
     || (x.bad ? ICON.alert : { stopped: ICON.end, interrupted: ICON.interrupted }[x.end] || ICON.check);
   return h(`span.tile${live ? '.sh' : ''}.${x.state}${x.bad ? '.bad' : ''}${mini ? '.mini' : ''}`, {
     style: live ? { '--me': wearShape(x.name || x.id) } : undefined,
@@ -1210,7 +1254,7 @@ function agentRow(x, isArch = false, grouped = false) {
   const parts = [];
   const proj = x.workspaceName || x.project;
   if (!grouped && proj && proj !== x.name) parts.push(h('span.proj', proj));
-  if (x.line) parts.push(h('span.line', x.line));
+  if (x.line) parts.push(h('span.line', { html: mdInline(x.line) }));
   const meta = [x.quiet && 'Quiet', x.cohort && `Cohort ${x.cohort}`].filter(Boolean);
   if (meta.length) parts.push(h('span.meta', meta.join(', ')));
   const sub = parts.flatMap((p, i) => (i ? [' - ', p] : [p]));
@@ -1307,7 +1351,8 @@ function threadRow(t) {
     h('span.tx', h('span.top', h('b', x.name),
       h('time.rel', { dataset: { ts: x.since, fmt: 'rel' } }, relTime(x.since)),
       unread > 0 && h('i.nbadge', unread > 99 ? '99+' : String(unread))),
-    h('span.sub', agentTag && h('span.meta', agentTag), agentTag && x.line && ' - ', h('span.line', x.line))));
+    h('span.sub', agentTag && h('span.meta', agentTag), agentTag && x.line && ' - ',
+      x.line && h('span.line', { html: mdInline(x.line) }))));
 }
 
 export function renderThreads() {
@@ -1402,7 +1447,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
           .then((r) => r.thread?.id && openThread(r.thread.id))
           .catch((e) => snack(e.message || "Couldn't start project"));
       }
-      tlInner.append(h('article.msg.user.pending', { dataset: { cid } }, text));
+      tlInner.append(h('article.msg.user.pending', { dataset: { cid } }, mdEl(text)));
       tl.scrollTop = tl.scrollHeight;
       await post(`${url}/send`, { text, files: fids, cid }).catch((e) => snack(e.message || 'Send failed'));
     },
@@ -1512,81 +1557,196 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
 function openInfoSheet(kind, id, m, onUpdate) {
   const [url, isW, isS] = [`${BASE[kind]}/${enc(id)}`, kind === 'worker', kind === 'session'];
   const hs = harnessOf(kind === 'thread' ? (S.harnesses?.thread || S.harnesses?.default) : m.harness);
-  const tune = (p) => post(`${url}/tune`, p).then((r) => (onUpdate(r), snack('Updated')))
-    .catch((e) => snack(e.message || "Couldn't update"));
-  const pick = (t, v, vs, k) => kvRow(t, v, () => sheetSeg({
-    title: t, values: vs, value: v, onPick: (x) => tune({ [k]: x }),
-  }));
+  const harnessText = (hs?.label || String(m.harness || '').replace(/^acp:/, '') || '').trim();
+  const name = nameOf(m);
+  const tune = async (p) => {
+    try {
+      const r = await post(`${url}/tune`, p);
+      onUpdate(r);
+      Object.assign(m, r || {});
+      snack('Updated');
+      openInfoSheet(kind, id, m, onUpdate);
+    } catch (e) { snack(e.message || "Couldn't update"); }
+  };
+  const pick = (label, v, vs, k, labelOf = (x) => x) => listItem(label, {
+    sub: k === 'mode' ? modeLabel(v) : v,
+    trail: svg(ICON.chev, 18, 'chev'),
+    onClick: () => sheetSeg({ title: label, values: vs, value: v, labelOf, onPick: (x) => tune({ [k]: x }) }),
+  });
+
+  const state = m.state || (m.busy ? 'running' : kind === 'thread' ? 'project' : 'idle');
+  const statusWord = stLbl(state);
+  const stateTone = state === 'asking' || state === 'failed'
+    ? (state === 'failed' ? 'bad' : 'warn')
+    : (['running', 'working', 'starting'].includes(state) ? 'pri' : 'ok');
+  const pills = [h(`span.info-pill.${stateTone}`, statusWord)];
+  if (harnessText) pills.push(h('span.info-pill.pri', harnessText));
+  if (!isW && !isS) pills.push(h('span.info-pill', 'Project'));
+  if (isS) pills.push(h('span.info-pill', 'Session'));
+  const pct = m.context || Math.round((m.ctx || 0) * 100);
+  const hero = h('div.info-hero',
+    h('span.info-shape', { style: { '--me': wearShape(name) }, 'aria-hidden': 'true' },
+      svg(isW ? ICON.bot : isS ? ICON.bash : ICON.thread, 22)),
+    h('div.col.grow.info-id', h('h2.sheet-title', name), h('div.info-pills', ...pills)),
+    pct > 0 && h('div.ctx-ring', {
+      style: { '--pct': `${Math.max(0, Math.min(100, pct))}%` }, role: 'img', 'aria-label': `Context ${pct}%`,
+    }, h('span', `${pct}%`)));
+
+  const statV = { cost: h('span.stat-v', '--'), tokens: h('span.stat-v', '--'), time: h('span.stat-v', '--') };
+  const statS = {
+    cost: h('span.stat-s', isW ? 'Session total' : 'No session data'),
+    tokens: h('span.stat-s', isW ? 'Loading' : 'No session data'),
+    time: h('span.stat-s', m.started ? `Since ${fmtTime(m.started)}` : relTime(m.updated || m.active || m.started)),
+  };
+  const trio = h('div.stat-trio',
+    h('div.stat-card', h('span.stat-k', 'Cost'), statV.cost, statS.cost),
+    h('div.stat-card', h('span.stat-k', 'Tokens'), statV.tokens, statS.tokens),
+    h('div.stat-card', h('span.stat-k', 'Time'), statV.time, statS.time));
+
+  const taskTitle = m.now?.title || m.task || '';
+  const taskHead = m.now?.id ? `Now on ${m.now.id}` : 'Task';
+  const taskCard = taskTitle ? h('section.task-card.col',
+    h('div.task-head.row.between', h('span.task-k', taskHead),
+      m.now && m.task && m.task !== m.now.title && h('span.task-note', 'Current task')),
+    mdEl(taskTitle),
+    m.now && m.task && m.task !== m.now.title && h('details.task-extra',
+      h('summary', 'Task prompt'), mdEl(m.task))) : null;
+
   const ctrls = [];
   if (isW && m.state !== 'released' && m.state !== 'laptop') {
-    if (hs?.models?.length) ctrls.push(pick('Model', m.model || hs.default_model || 'default', hs.models, 'model'));
+    const model = m.model || hs?.default_model || 'default';
+    if (hs?.models?.length) {
+      ctrls.push(pick('Harness and model', [harnessText, model].filter(Boolean).join(', '), hs.models, 'model'));
+    } else if (harnessText) {
+      ctrls.push(listItem('Harness', { sub: harnessText }));
+    }
     if (hs?.efforts?.length) {
       ctrls.push(pick('Effort', m.effort || hs.default_effort || 'default', hs.efforts, 'effort'));
     }
-    ctrls.push(
-      pick('Permissions', m.mode || 'default', ['plan', 'default', 'acceptEdits', 'bypassPermissions'], 'mode'),
-      h('div.mopt.row.between', h('span', 'Wakeups', h('small', 'Notify chat')),
-        m3Switch(!m.quiet, (on) => tune({ quiet: !on }), 'Wakeups')),
-    );
+    ctrls.push(pick('Permissions', modeLabel(m.mode || 'default'), ['plan', 'default', 'acceptEdits', 'bypassPermissions'],
+      'mode', modeLabel));
+    ctrls.push(listItem('Wakeups', {
+      sub: m.quiet ? 'Muted' : 'Notify on asks and finish',
+      trail: m3Switch(!m.quiet, (on) => tune({ quiet: !on }), 'Wakeups'),
+    }));
   } else if (kind === 'thread' && hs?.models?.length) {
-    ctrls.push(pick('Model', m.model || hs.default_model || 'default', hs.models, 'model'));
+    ctrls.push(pick('Harness and model',
+      [harnessText, m.model || hs.default_model || 'default'].filter(Boolean).join(', '), hs.models, 'model'));
   }
 
-  const pct = m.context || Math.round((m.ctx || 0) * 100);
-  const wsKids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
-  const kvs = [
-    ['Harness', isW && (m.harness || hs?.label)], ['Folder', m.cwd], ['Worktree', m.worktree],
+  const detailsPairs = [
+    ['Harness', harnessText],
     ['Project', isW && (m.workspace_name || m.workspace_id)],
     ['Cohort', isW && m.cohort],
-    ['Project', isS && (m.project || 'General')], ['Model', isS && (m.model || 'Unknown')],
-    ['Forked', kind === 'thread' && m.forked_count && `${m.forked_count} messages from chat`],
-    ['Agents', kind === 'thread' && (wsKids.length ? `${wsKids.length} (${m.active_workers || 0} active)` : 'Solo')],
-    ['Context', pct && `${pct}%`], ['Started', m.started && fmtTime(m.started)],
-    ['Channels', Array.isArray(m.channels) && m.channels.join(', ')],
-    ['Peers', Array.isArray(m.peers) && m.peers.join(', ')],
+    ['Project', isS && (m.project || 'General')],
+    ['Model', isS && (m.model || 'Unknown')],
+    ['Forked', kind === 'thread' && !!m.forked_count && `${m.forked_count} messages from chat`],
+    ['Agents', kind === 'thread' && (Array.isArray(m.workers) && m.workers.length
+      ? `${m.workers.length} (${m.active_workers || 0} active)` : 'Solo')],
+    ['Compacts at', m.context_cap],
+    ['Subagents', m.subagents],
+    ['Channels', Array.isArray(m.channels) && m.channels.map((c) => `#${c}`).join(', ')],
+    ['Linked peers', Array.isArray(m.peers) && m.peers.length ? `${m.peers.length} linked` : ''],
+    ['Context', pct > 0 && `${pct}% used`],
+    ['Started', m.started && fmtTime(m.started)],
+    ['Last active', isS && m.updated && fmtTime(m.updated)],
+    ['PID', isS && String(id)],
   ].filter(([, v]) => v);
-  const [mBox, stop, foot] = [isW ? h('div.grp', kvRow('Metrics', 'Loading...')) : null,
-    postSnack(`${url}/stop`, 'Stopped', true), []];
+  const detailRows = [];
+  if (isW && m.cwd) {
+    detailRows.push(listItem('Folder', {
+      sub: m.cwd, mono: true,
+      trail: copyBtn('Copy', () => m.cwd),
+    }));
+  }
+  if (isW && m.worktree) {
+    const wt = typeof m.worktree === 'object' ? m.worktree : { branch: String(m.worktree), repo: '' };
+    detailRows.push(listItem('Worktree', {
+      sub: `${wt.branch || ''} of ${wt.repo || ''}${wt.removed ? ' (removed)' : ''}`.trim(), mono: true,
+    }));
+  }
+  for (const [k, v] of detailsPairs) {
+    if (isW && k === 'Harness') continue;
+    detailRows.push(listItem(k, { sub: String(v), mono: ['Folder', 'Worktree', 'Channels'].includes(k) }));
+  }
+  const detailsWrap = h('div.col', { hidden: true }, h('div.grp', ...detailRows));
+  const detailsToggle = button('grp-toggle sl', {
+    'aria-expanded': 'false',
+    onClick: () => {
+      const open = detailsWrap.hidden = !detailsWrap.hidden;
+      detailsToggle.setAttribute('aria-expanded', String(open));
+    },
+  }, h('span.grp-toggle-lbl', 'Details and environment'), svg(ICON.down, 18));
+  const details = detailRows.length ? h('section.info-section',
+    detailsToggle, detailsWrap) : null;
+
+  const wsKids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
+  const childGrp = wsKids.length > 0 ? h('section.info-section',
+    groupHead('Agents', wsKids.length),
+    h('div.grp', ...wsKids.map((cw) => listItem(cw.name || 'Agent', {
+      sub: [stLbl(cw.state), cw.cohort && `Cohort ${cw.cohort}`].filter(Boolean).join(', '),
+      trail: svg(ICON.chev, 18, 'chev'),
+      onClick: () => (closeSheet(), openWorker(cw.id)),
+    })))) : null;
+
+  const archive = async () => {
+    const r = await post(`${url}/archive`, { archived: !m.archived, ...(kind === 'thread' && { summary: true }) })
+      .catch(() => null);
+    if (!r) return snack("Couldn't archive");
+    onUpdate({ archived: !m.archived });
+    closeSheet();
+    if (r?.archive_summary) snack('Project archived; summary posted in Chat');
+  };
+  const archiveItem = { label: m.archived ? 'Unarchive' : 'Archive', icon: ICON.arch, onClick: archive };
+  const moreMenu = () => sheetMenu(name, [
+    ...(isW ? [{ label: 'Open in terminal', icon: ICON.laptop, onClick: () =>
+      post(`${url}/laptop`).then(() => (snack('Opened in terminal'), closeSheet())).catch(() => snack("Couldn't open terminal")) }] : []),
+    ...(!isS ? [archiveItem] : []),
+  ]);
+  const splitStop = (disabled) => h('div.split-btn',
+    btn('danger stop-lead', 'Stop', postSnack(`${url}/stop`, 'Stopped', true), { disabled }),
+    button('btn danger split-trail sl', {
+      'aria-label': 'More actions', onClick: () => moreMenu(),
+    }, svg(ICON.down, 18)));
+  const foot = [];
   if (isW) {
     let armed = false;
     const tb = button('btn tonal sl', {
-      onClick: () => (ACT.has(m.state) && !armed ? ((armed = true), (tb.textContent = 'Stop and open in terminal'))
+      onClick: () => (ACT.has(m.state) && !armed
+        ? ((armed = true), tb.replaceChildren(svg(ICON.laptop, 18), h('span', 'Confirm terminal')))
         : postSnack(`${url}/laptop`, 'Opened in terminal', true)()),
-    }, svg(ICON.laptop, 18), 'Open in terminal');
-    foot.push(tb, btn('danger', 'Stop', stop, { disabled: !ACT.has(m.state) }));
+    }, svg(ICON.laptop, 18), h('span', 'Terminal'));
+    foot.push(tb, splitStop(!ACT.has(m.state)));
   } else if (isS) {
     foot.push(btn('tonal', 'Take over', postSnack(`${url}/adopt`, 'Takeover requested', true)),
-      btn('danger', 'Stop', stop));
+      splitStop(false));
   } else {
-    foot.push(btn('filled morph', 'Spawn agent', () => openPromoteSheet(id, m, onUpdate)));
+    foot.push(
+      btn('tonal', 'Send to seimei', () => openSendSheet(id)),
+      btn('filled morph', 'Spawn agent', () => openPromoteSheet(id, m, onUpdate)));
   }
-  if (!isS) {
-    foot.push(btn('text', m.archived ? 'Unarchive' : 'Archive', async () => {
-      const r = await post(`${url}/archive`, { archived: !m.archived, ...(kind === 'thread' && { summary: true }) });
-      onUpdate({ archived: !m.archived });
-      closeSheet();
-      if (r?.archive_summary) snack('Project archived; summary posted in Chat');
-    }));
-  }
-  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : 'Project';
-  const childGrp = wsKids.length > 0 ? h('div.grp',
-    ...wsKids.map((cw) => kvRow(cw.name, [stLbl(cw.state), cw.cohort && `Cohort ${cw.cohort}`].filter(Boolean).join(', '),
-      () => (closeSheet(), openWorker(cw.id))))) : null;
-  setKids(sheet.body, h('div', h('h2.sheet-title', nameOf(m)), sub && h('p.sheet-sub', sub)),
-    m.task && h('details.box', h('summary', 'Task prompt'), mdEl(m.task)),
-    ctrls.length > 0 && h('div.grp', ...ctrls),
-    childGrp,
-    kvs.length > 0 && h('div.grp', ...kvs.map(([k, v]) => kvRow(k, v))), mBox, shFoot(...foot));
+
+  setKids(sheet.body, hero, trio, taskCard,
+    ctrls.length > 0 && h('section.info-section', groupHead('Controls'), h('div.grp', ...ctrls)),
+    childGrp, details, shFoot(...foot));
   showSheet('info', { scroll: true });
-  if (mBox) {
+  if (isW) {
     api(`${url}/metrics`).then(({ metrics: mt }) => {
       if (!mt || sheet.view !== 'info') return;
       const tok = mt.tokens || {};
-      setKids(mBox, kvRow('Cost', fmtUsd(mt.usd)),
-        kvRow('Tokens', `${fmtTok(tok.input)} in, ${fmtTok(tok.output)} out`),
-        kvRow('Cache read', fmtTok(tok.cache_read)), kvRow('Wall / busy', `${dur(mt.wall)} / ${dur(mt.busy)}`),
-        kvRow('Follow-ups', String(mt.followups || 0)));
-    }).catch(() => mBox.remove());
+      const total = Number(tok.input || 0) + Number(tok.output || 0)
+        + Number(tok.cache_read || 0) + Number(tok.cache_write || 0);
+      const cached = Number(tok.cache_read || 0) + Number(tok.cache_write || 0);
+      statV.cost.textContent = fmtUsd(mt.usd);
+      statV.tokens.textContent = fmtTok(total);
+      statS.tokens.textContent = total ? `${Math.round((cached / total) * 100)}% cached` : 'No tokens yet';
+      statV.time.textContent = dur(mt.busy || mt.wall || 0);
+      statS.time.textContent = m.started ? `Since ${fmtTime(m.started)}` : `Wall ${dur(mt.wall || 0)}`;
+    }).catch(() => {
+      statS.cost.textContent = 'Unavailable';
+      statS.tokens.textContent = 'Unavailable';
+      statS.time.textContent = 'Unavailable';
+    });
   }
 }
 

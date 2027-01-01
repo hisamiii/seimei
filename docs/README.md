@@ -5,6 +5,7 @@ Start with [install.md](install.md), then [reach.md](reach.md) to bring seimei t
 - [architecture.md](architecture.md): what runs where, sessions, events, cards, files, the code map and the tests.
 - [v1-contract.md](v1-contract.md): v1.0 wire and config contract for `HarnessRegistry`, `/api/panels`, `[workers].permissions`, and hooks.
 - [V1_M3E_FULL_AUDIT.md](V1_M3E_FULL_AUDIT.md): screen-by-screen M3E, wording, contrast, and verification audit for the web, phone, and wear clients.
+- [V1_UX_SPEC_IMPLEMENTATION.md](V1_UX_SPEC_IMPLEMENTATION.md): v1.0 UX spec implementation across web, phone, and Wear OS 6 with verification results.
 - [install.md](install.md): requirements, install from a release or from source, the phone app, removal.
 - [reach.md](reach.md): HTTPS in front of seimei with Tailscale, a Cloudflare tunnel or a reverse proxy.
 - [config.md](config.md): every key of `config.toml`, permission modes, denied paths, the command line, the kitty bridge and the environment.

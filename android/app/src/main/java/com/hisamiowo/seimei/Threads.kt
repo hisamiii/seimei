@@ -13,6 +13,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -145,42 +146,99 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
 @Composable
 fun ThreadDetails(vm: Seimei, pg: Page) {
   var view by remember { mutableStateOf("details") }
+  var showDetails by remember { mutableStateOf(false) }
   val r = pg.row
   val close = { pg.details = false }
   when (view) {
     "model" -> ModelSheet(vm, pg) { view = "details" }
+    "send" -> SendSheet(vm, pg, close)
     "agent" -> AgentSheet(vm, pg, back = { view = "details" }, done = close)
-    else ->
-      SheetScaffold(close, r.str("name")) {
-        val forkedCount = r.optInt("forked_count")
-        val subText = if (forkedCount > 0) "Forked from $forkedCount messages" else "Project"
-        Text(subText, style = Type.bodySmall, color = Palette.text3)
-        val tunableModel = vm.modelsFor(r, thread = true).isNotEmpty()
-        val children = remember(r) {
+    else -> {
+      val a = fromThread(r)
+      val tunableModel = vm.modelsFor(r, thread = true).isNotEmpty()
+      val children =
+        remember(r) {
           val arr = r.optJSONArray("workers")
           List(arr?.length() ?: 0) { i -> arr!!.optJSONObject(i) }.filterNotNull()
         }
-        val facts = buildList {
+      val forkedCount = r.optInt("forked_count")
+      val createdAt = r.optDouble("created")
+      val startedText = if (createdAt > 0) "Since ${clock(createdAt)}" else "No start time"
+      val facts =
+        buildList {
           if (!tunableModel && r.str("model").isNotEmpty()) add("Model" to r.str("model"))
+          if (forkedCount > 0) add("Forked" to "$forkedCount messages from chat")
           add("Agents" to if (children.isEmpty()) "Solo" else "${children.size} (${r.optInt("active_workers")} active)")
           r.context()?.let { add("Context" to "$it% used") }
-          add("Started" to atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
+          if (r.str("cwd").isNotEmpty()) add("Folder" to home(r.str("cwd")))
+          add("Started" to atTime(createdAt).let { if (it.startsWith("at ")) "today $it" else it }.cap())
         }
-        GroupedColumn(
-          buildList {
-            if (tunableModel) add(GroupRow("model") { s -> TuneFact("Model", r.str("model"), s) { view = "model" } })
-            for ((k, v) in facts) add(GroupRow(k) { s -> Fact(k, v, shape = s) })
+      SheetScaffold(
+        onDismiss = close,
+        header = {
+          SheetHero({
+            ShapeTile(r.str("name").ifEmpty { "project" }, 44.dp, Colors.primaryContainer) {
+              Icon(Icons.thread, null, Modifier.size(20.dp), tint = Colors.onPrimaryContainer)
+            }
+          }, r.str("name").ifEmpty { "Project" }, a.context) {
+            InfoPill(if (a.state == "work") "Working" else "Idle",
+              if (a.state == "work") Colors.primaryContainer else Colors.surfaceContainerHigh,
+              if (a.state == "work") Colors.onPrimaryContainer else Palette.text2
+            )
+            if (children.isNotEmpty())
+              InfoPill("${children.size} ${if (children.size == 1) "agent" else "agents"}",
+                Colors.surfaceContainerHigh, Palette.text2
+              )
           }
-        )
+        },
+        footer = {
+          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            FilledTonalButton({ view = "send" }, Modifier.weight(1f).heightIn(min = 48.dp)) {
+              Text("Send", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FilledTonalIconButton({
+              close()
+              vm.setArchived(a, !a.archived)
+            }, Modifier.size(48.dp)) {
+              Icon(Icons.shelf, if (a.archived) "Unarchive" else "Archive", Modifier.size(20.dp))
+            }
+            Button({ view = "agent" }, Modifier.weight(1.15f).heightIn(min = 48.dp)) {
+              Text("Spawn agent", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+          }
+        }
+      ) {
+        SheetStatTrio("--", "Session total", "--", "No tokens yet", "--", startedText)
+        val task = r.str("task")
+        if (task.isNotEmpty())
+          Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Colors.surfaceContainerHigh)
+            .padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
+          ) {
+            Text("Task", style = Type.labelMedium, color = Colors.primary, fontWeight = FontWeight.SemiBold)
+            Md(task, 14, Palette.text2)
+          }
+        if (tunableModel) {
+          GroupTitle("Controls", Palette.text2, start = 4.dp, top = 4.dp, bottom = 2.dp)
+          GroupedColumn(
+            listOf(
+              GroupRow("model") { s ->
+                SheetItem("Harness and model", listOf(harnessLabel(vm, r), r.str("model").ifEmpty { "default" })
+                  .filter { it.isNotEmpty() }.joinToString(", "), s) { view = "model" }
+              }
+            )
+          )
+        }
         if (children.isNotEmpty()) {
-          Label("Child agents")
+          GroupTitle("Agents", Palette.text2, start = 4.dp, top = 8.dp, bottom = 2.dp)
           GroupedColumn(
             children.map { cw ->
               val cid = cw.str("id")
               val st = listOf(cw.str("state"), cw.str("cohort").takeIf { it.isNotEmpty() }?.let { "cohort: $it" })
                 .filterNotNull().filter { it.isNotEmpty() }.joinToString(", ")
               GroupRow("cw-$cid") { s ->
-                TuneFact(cw.str("name").ifEmpty { cid }, st, s) {
+                SheetItem(cw.str("name").ifEmpty { cid }, st, s) {
                   close()
                   vm.openWorker(cid)
                 }
@@ -188,19 +246,13 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
             }
           )
         }
-        ActionButton(onClick = { view = "agent" }, icon = { Icon(Icons.agents, null, Modifier.size(18.dp)) },
-          label = "Spawn agent"
-        )
-        val a = fromThread(r)
-        ActionButton(
-          onClick = {
-            close()
-            vm.setArchived(a, !a.archived)
-          },
-          icon = { Icon(Icons.shelf, null, Modifier.size(18.dp)) },
-          label = if (a.archived) "Unarchive" else "Archive"
-        )
+        SheetToggleHeader("Details and environment", showDetails) { showDetails = !showDetails }
+        if (showDetails) {
+          Spacer(Modifier.height(4.dp))
+          GroupedColumn(facts.map { (k, v) -> GroupRow(k) { s -> SheetItem(k, v, s) } })
+        }
       }
+    }
   }
 }
 

@@ -688,14 +688,18 @@ fun compactChatItems(rows: List<Item>): List<Item> {
 
 fun activityStepsLabel(steps: List<ActivityStep>, live: String? = null): String {
   val calls = steps.mapNotNull { (it as? ActivityStep.Tool)?.call }
+  val notes = steps.mapNotNull { (it as? ActivityStep.WorkerNote)?.worker }
+  val finished = notes.count { it.event == "done" }
+  val failed = notes.count { it.event == "failed" }
+  val started = notes.count { it.event == "summoned" }
   val extra =
-    listOfNotNull(
-      steps
-        .count { it is ActivityStep.WorkerNote }
-        .takeIf { it > 0 }
-        ?.let { plural(it, "1 agent update", "agent updates") },
-      steps.count { it is ActivityStep.HopNote }.takeIf { it > 0 }?.let { plural(it, "1 handoff", "handoffs") }
-    )
+    buildList {
+      if (finished > 0) add(plural(finished, "1 agent finished", "agents finished"))
+      if (failed > 0) add(plural(failed, "1 agent failed", "agents failed"))
+      if (finished == 0 && failed == 0 && started > 0) add(plural(started, "1 agent started", "agents started"))
+      val hops = steps.count { it is ActivityStep.HopNote }
+      if (hops > 0) add(plural(hops, "1 handoff", "handoffs"))
+    }
   if (calls.isEmpty()) return extra.joinToString(", ").ifEmpty { "Thought" }.cap()
   val base = activityLabel(calls, live)
   return if (extra.isEmpty()) base else "$base, ${extra.joinToString(", ")}"

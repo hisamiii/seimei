@@ -61,7 +61,9 @@ private fun DrawerItem(label: String, icon: @Composable () -> Unit, selected: Bo
 }
 
 @Composable
-private fun DrawerSubItem(label: String, dotColor: Color, selected: Boolean = false, onClick: () -> Unit) {
+private fun DrawerSubItem(label: String, icon: ImageVector, tint: Color = Palette.text3,
+  selected: Boolean = false, onClick: () -> Unit
+) {
   val colorSpec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.fastEffects()
   val bg by animateColorAsState(if (selected) Colors.primaryContainer else Color.Transparent, colorSpec, label = "dsBg")
   val fg by animateColorAsState(if (selected) Colors.onPrimaryContainer else Palette.text2, colorSpec, label = "dsFg")
@@ -74,9 +76,9 @@ private fun DrawerSubItem(label: String, dotColor: Color, selected: Boolean = fa
       .clickable(onClick = onClick)
       .padding(horizontal = 16.dp),
     verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(10.dp)
+    horizontalArrangement = Arrangement.spacedBy(8.dp)
   ) {
-    Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+    Icon(icon, null, Modifier.size(15.dp), tint = if (selected) fg else tint)
     Text(label, style = Type.labelMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
       color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis
     )
@@ -112,11 +114,11 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
   val topAgents = activeAgents.take(3)
   val topAgentKeys = topAgents.map { "${it.kind}:${it.id}" }.toSet()
   val openKey = page?.let { "${it.kind}:${it.id}" } ?: ""
-  ModalDrawerSheet(drawerContainerColor = Colors.surfaceContainerLow,
+  ModalDrawerSheet(drawerContainerColor = Colors.surface,
     drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
   ) {
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(4.dp)
+      verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
       val n = vm.unread
       DrawerItem(
@@ -133,13 +135,6 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       ) {
         pick { vm.show("chat") }
       }
-      val taskNeeds = remember(vm.board) { vm.board?.let(::board)?.let(::now)?.needs ?: 0 }
-      DrawerItem("Trajectory", { Ico(Icons.clock) }, selected = tab == "trajectory") { pick { vm.show("trajectory") } }
-      DrawerItem("Tasks", { Ico(Icons.list) }, selected = tab == "tasks",
-        trail = if (taskNeeds > 0) ({ DrawerBadge("$taskNeeds", t.warn, bold = true) }) else null
-      ) {
-        pick { vm.show("tasks") }
-      }
       DrawerItem("Projects", { Ico(Icons.thread) },
         selected = tab == "threads" || (pageKind == "thread" && page.id !in topProjIds),
         trail =
@@ -154,7 +149,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       for (th in topProjects) {
         val id = th.str("id")
         val unread = th.optInt("unread") > 0
-        DrawerSubItem(th.str("name").ifEmpty { id }, if (unread) Colors.error else Colors.outline,
+        DrawerSubItem(th.str("name").ifEmpty { id }, Icons.thread, if (unread) Palette.text2 else Palette.text3,
           selected = pageKind == "thread" && page.id == id
         ) {
           pick { vm.openThread(id) }
@@ -172,16 +167,24 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
         pick { vm.show("agents") }
       }
       for (a in topAgents) {
-        DrawerSubItem(a.name, if (a.state == "ask") t.warn else Colors.primary,
+        DrawerSubItem(a.name, if (a.state == "ask") Icons.question else if (a.kind == "session") Icons.bash else Icons.pulse,
+          if (a.state == "ask") t.warn else Colors.primary,
           selected = openKey == "${a.kind}:${a.id}"
         ) {
           pick { if (a.kind == "worker") vm.openWorker(a.id) else a.id.toLongOrNull()?.let(vm::openSession) }
         }
       }
+      val taskNeeds = remember(vm.board) { vm.board?.let(::board)?.let(::now)?.needs ?: 0 }
+      DrawerItem("Tasks", { Ico(Icons.list) }, selected = tab == "tasks",
+        trail = if (taskNeeds > 0) ({ DrawerBadge("$taskNeeds", t.warn, bold = true) }) else null
+      ) {
+        pick { vm.show("tasks") }
+      }
+      DrawerItem("Trajectory", { Ico(Icons.clock) }, selected = tab == "trajectory") { pick { vm.show("trajectory") } }
       DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
     }
     Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp),
-      verticalArrangement = Arrangement.spacedBy(4.dp)
+      verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
       Spacer(Modifier.height(4.dp))
       val w = primaryUsageWindow(vm.usage)
