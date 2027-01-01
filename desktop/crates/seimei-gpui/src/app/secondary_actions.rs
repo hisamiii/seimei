@@ -12,7 +12,7 @@ use seimei_client::format::now_secs;
 use seimei_client::models::{ConfigResponse, EventRecord, SearchHit};
 use serde_json::{Value, json};
 
-use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState, Tab};
+use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState};
 use crate::views::{config_editor, login, secondary};
 
 use super::SeimeiApp;
@@ -430,15 +430,6 @@ impl SeimeiApp {
         );
     }
 
-    /// Downloads `api/export` through the authenticated client into local downloads and opens the folder.
-    pub fn download_export(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.client.clone() else { return };
-        let dest = downloads_dir(&self.data_dir).join(format!("seimei-export-{}.jsonl.gz", now_secs() as u64));
-        let dest_c = dest.clone();
-        self.show_snack("Downloading data export...".into(), None, cx);
-        self.spawn_download(dest, None, "Export failed", async move { c.download_export(&dest_c).await }, cx);
-    }
-
     /// Downloads the Android APK from `api/app/seimei.apk` through the authenticated client.
     pub fn download_android_apk(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
@@ -834,8 +825,7 @@ impl SeimeiApp {
             }
             _ => {
                 let is_traj = hit.lane.as_deref() == Some("t");
-                self.state.lane = if is_traj { ChatLane::Trajectory } else { ChatLane::Chat };
-                self.navigate_tab(Tab::Chat, cx);
+                self.navigate_chat_lane(if is_traj { ChatLane::Trajectory } else { ChatLane::Chat }, cx);
                 if hit.id > 0 {
                     self.jump_to_search_chat_event(hit.id, is_traj, cx);
                 }
@@ -1052,32 +1042,25 @@ impl SeimeiApp {
                 }
             }
             ActiveSheet::DetailInfo => {
-                if let (Some(c), Some(detail)) = (self.client.clone(), self.state.detail.as_ref()) {
-                    let (id, thread) = match &detail.kind {
-                        DetailKind::Thread(id) => (id.clone(), true),
-                        DetailKind::Worker(id) => (id.clone(), false),
-                        _ => (String::new(), false),
-                    };
-                    if !id.is_empty() {
-                        self.spawn_call(
-                            cx,
-                            async move {
-                                (if thread { c.thread_metrics(&id).await } else { c.worker_metrics(&id).await })
-                                    .map_err(|e| e.to_string())
-                            },
-                            move |app, res, cx| {
-                                if app.state.sheet_req_gen != req_gen {
-                                    return;
-                                }
-                                if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
-                                    && !v["metrics"].is_null()
-                                {
-                                    d.metrics = Some(v["metrics"].clone());
-                                    cx.notify();
-                                }
-                            },
-                        );
-                    }
+                if let (Some(c), Some(detail)) = (self.client.clone(), self.state.detail.as_ref())
+                    && let DetailKind::Worker(id) = &detail.kind
+                {
+                    let id = id.clone();
+                    self.spawn_call(
+                        cx,
+                        async move { c.worker_metrics(&id).await.map_err(|e| e.to_string()) },
+                        move |app, res, cx| {
+                            if app.state.sheet_req_gen != req_gen {
+                                return;
+                            }
+                            if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
+                                && !v["metrics"].is_null()
+                            {
+                                d.metrics = Some(v["metrics"].clone());
+                                cx.notify();
+                            }
+                        },
+                    );
                 }
             }
             ActiveSheet::RenameThread { .. } => {

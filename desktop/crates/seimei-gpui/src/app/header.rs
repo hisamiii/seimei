@@ -103,9 +103,18 @@ pub enum HeaderStatus {
     OfflineSince(String),
 }
 
+/// Derives the top app bar title from the active tab and Chat lane.
+pub fn header_title(state: &UiState) -> String {
+    match (state.tab, state.lane) {
+        (Tab::Chat, ChatLane::Tasks) => "Tasks".into(),
+        (Tab::Chat, ChatLane::Trajectory) => "Trajectory".into(),
+        (tab, _) => tab.title(&state.brand),
+    }
+}
+
 /// Computes the exact main header status state machine matching `web/chat.js:2890-2895` and `web/app.js:222-235`.
 pub fn resolve_header_status(state: &UiState) -> HeaderStatus {
-    if state.tab == Tab::Chat {
+    if state.tab == Tab::Chat && state.lane == ChatLane::Chat {
         if !state.online {
             if state.away_since_ms.is_some() { HeaderStatus::Hidden } else { HeaderStatus::Connecting }
         } else if !state.session.connected {
@@ -131,7 +140,8 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
     let t = &app.theme;
     let lifted = app.state.scrolled;
     let bg = if lifted { t.container } else { t.surface };
-    let title = app.state.tab.title(&app.state.brand);
+    let title = header_title(&app.state);
+    let chat_lane = app.state.tab == Tab::Chat && app.state.lane == ChatLane::Chat;
     let status = resolve_header_status(&app.state);
     let reduced = is_reduced_motion();
     let on_call = app.state.voice_call.as_ref().is_some_and(|v| v.active);
@@ -196,18 +206,14 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
 
     inner = inner.child(titles);
 
-    if app.state.tab == Tab::Chat && app.state.voice_enabled && !on_call {
-        inner = inner.child(icon_btn_titled("hdr-voice", Icon::Voice, 22.0, t.text, "Voice call", t).on_click(
-            cx.listener(|app, _, _, cx| {
-                if app.state.lane == ChatLane::Tasks {
-                    app.state.lane = ChatLane::Chat;
-                }
-                app.open_voice_call_confirm(cx);
-            }),
-        ));
+    if chat_lane && app.state.voice_enabled && !on_call {
+        inner = inner.child(
+            icon_btn_titled("hdr-voice", Icon::Voice, 22.0, t.text, "Voice call", t)
+                .on_click(cx.listener(|app, _, _, cx| app.open_voice_call_confirm(cx))),
+        );
     }
 
-    if matches!(app.state.tab, Tab::Chat | Tab::Threads) {
+    if chat_lane || app.state.tab == Tab::Threads {
         inner = inner.child(icon_btn_titled("hdr-new-thread", Icon::Compose, 22.0, t.text, "New project", t).on_click(
             cx.listener(|app, _, _, cx| {
                 app.open_draft_thread(None, cx);
@@ -216,8 +222,7 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
     }
 
     let h = if compact_landscape { 48.0 } else { 64.0 };
-    let border_col =
-        if lifted && app.state.tab != Tab::Chat { t.outline.with_alpha(0.28) } else { t.outline.with_alpha(0.0) };
+    let border_col = if lifted && !chat_lane { t.outline.with_alpha(0.28) } else { t.outline.with_alpha(0.0) };
     let mut bar = div()
         .flex_none()
         .min_h(px(h))
@@ -296,6 +301,22 @@ mod tests {
         // A waiting user session also counts toward asking_agents_count_strict.
         s.sessions.push(UserSessionInfo { pid: 42, name: "S".into(), state: "waiting".into(), ..Default::default() });
         assert_eq!(asking_agents_count_strict(&s), 2);
+    }
+
+    #[test]
+    fn header_titles_derive_from_tab_and_lane() {
+        let mut s = UiState { brand: "seimei".into(), ..Default::default() };
+        assert_eq!(header_title(&s), "seimei");
+        s.lane = ChatLane::Tasks;
+        assert_eq!(header_title(&s), "Tasks");
+        assert_eq!(resolve_header_status(&s), HeaderStatus::Hidden);
+        s.online = false;
+        s.away_since_ms = Some(1_700_000_000_000);
+        assert!(matches!(resolve_header_status(&s), HeaderStatus::OfflineSince(_)));
+        s.lane = ChatLane::Trajectory;
+        assert_eq!(header_title(&s), "Trajectory");
+        s.tab = Tab::Threads;
+        assert_eq!(header_title(&s), "Projects");
     }
 
     #[test]

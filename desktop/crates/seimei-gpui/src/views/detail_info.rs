@@ -189,18 +189,22 @@ fn format_worker_metrics(m: &Value, brand: &str) -> Vec<(&'static str, String)> 
     }
     rows.push(("Reopened", round_parts.join(", ")));
 
-    if let Some(tunes) = m["tunes"].as_array().filter(|a| !a.is_empty()) {
-        let joined: Vec<String> = tunes
-            .iter()
-            .filter_map(|x| {
-                let what = x["what"].as_str()?;
-                let ts = x["t"].as_f64().unwrap_or(0.0);
-                Some(format!("{what} at {}", clock_local(ts)))
-            })
-            .collect();
-        if !joined.is_empty() {
-            rows.push(("Changes", joined.join(", ")));
-        }
+    let joined = m["tunes"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .map(|tunes| {
+            tunes
+                .iter()
+                .filter_map(|x| {
+                    let what = x["what"].as_str()?;
+                    Some(format!("{what} at {}", clock_local(x["t"].as_f64().unwrap_or(0.0))))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    if !joined.is_empty() {
+        rows.push(("Changes", joined));
     }
     rows
 }
@@ -214,30 +218,26 @@ fn segmented_choices(
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let n = choices.len();
-    let mut row = div().w_full().flex().gap(px(2.0));
-    for (i, (val, label)) in choices.into_iter().enumerate() {
+    div().w_full().flex().gap(px(2.0)).children(choices.into_iter().enumerate().map(|(i, (val, label))| {
         let selected = current == val;
         let apply = apply.clone();
-        row = row.child(
-            connected_segmented_button(
-                ElementId::Name(SharedString::from(format!("{id_prefix}-{i}"))),
-                label,
-                i,
-                n,
-                selected,
-                false,
-                t.surface_low,
-                t,
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some(d) = &mut app.state.detail {
-                    apply(d, val.clone());
-                }
-                cx.notify();
-            })),
-        );
-    }
-    row
+        connected_segmented_button(
+            ElementId::Name(SharedString::from(format!("{id_prefix}-{i}"))),
+            label,
+            i,
+            n,
+            selected,
+            false,
+            t.surface_low,
+            t,
+        )
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if let Some(d) = &mut app.state.detail {
+                apply(d, val.clone());
+            }
+            cx.notify();
+        }))
+    }))
 }
 
 fn mode_choices(
@@ -253,8 +253,7 @@ fn mode_choices(
         shown_modes.insert(3, current_mode.to_string());
     }
     let n_modes = shown_modes.len();
-    let mut mlist = div().w_full().flex().flex_col().gap(px(2.0));
-    for (i, m) in shown_modes.into_iter().enumerate() {
+    div().w_full().flex().flex_col().gap(px(2.0)).children(shown_modes.into_iter().enumerate().map(|(i, m)| {
         let selected = selected_mode == m;
         let pick = m.clone();
         let apply = apply.clone();
@@ -262,22 +261,17 @@ fn mode_choices(
         let fg = if selected { t.on_primary_container } else { t.text };
         let sub = if selected { t.on_primary_container.with_alpha(0.8) } else { t.text_3 };
         let note = mode_note(&m);
-        let dot = div()
-            .size(px(18.0))
-            .flex_none()
-            .center_row()
-            .when(selected, |el| el.child(icon(Icon::Check, 16.0, t.primary)));
-        let row = group_radii(
+        let dot = div().size(px(18.0)).flex_none().center_row();
+        let dot = if selected { dot.child(icon(Icon::Check, 16.0, t.primary)) } else { dot };
+        group_radii(
             div()
                 .id(ElementId::Name(SharedString::from(format!("tune-mode-{i}"))))
-                .w_full()
-                .row_box(52.0, 14.0, 8.0)
+                .full_row_box(52.0, 14.0, 8.0)
                 .bg(bg),
             i,
             n_modes,
         )
-        .row_gap(12.0)
-        .cursor_pointer()
+        .row_pointer(12.0)
         .on_click(cx.listener(move |app, _, _, cx| {
             if let Some(d) = &mut app.state.detail {
                 apply(d, pick.clone());
@@ -287,8 +281,7 @@ fn mode_choices(
         .child(dot)
         .child(
             div()
-                .fill()
-                .col()
+                .fill_col_stack()
                 .child(
                     M3Type::BODY_MD
                         .apply(div().font_weight(FontWeight::MEDIUM).text_color(fg))
@@ -297,10 +290,8 @@ fn mode_choices(
                 .when(!note.is_empty(), |el| {
                     el.child(M3Type::BODY_SM.apply(div().text_color(sub)).child(note.to_string()))
                 }),
-        );
-        mlist = mlist.child(row);
-    }
-    mlist
+        )
+    }))
 }
 
 struct ActionDef {
@@ -483,14 +474,12 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                     div()
                         .id(ElementId::Name(SharedString::from(format!("det-tune-row-{idx}"))))
                         .w_full()
-                        .h(px(48.0))
-                        .px(px(16.0))
+                        .size_h_px(48.0, 16.0)
                         .bg(bg),
                     idx,
                     total_rows,
                 )
-                .row_gap(10.0)
-                .cursor_pointer()
+                .row_pointer(10.0)
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|app, _, _, cx| app.open_tune_sheet(cx)))
                 .child(M3Type::BODY_MD.apply(div().text_color(t.text_2)).child(k))
@@ -570,15 +559,21 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                 push_fact("Wakeups", if quiet { "Muted".into() } else { "On".into() }, false);
             }
         }
-        if let Some(cap) = detail.meta["context_cap"].as_str().filter(|s| !s.is_empty()) {
-            push_fact("Compacts at", cap.to_string(), false);
-        } else if let Some(cap) = detail.meta["context_cap"].as_u64() {
-            push_fact("Compacts at", format!("{cap}%"), false);
+        let cap = detail.meta["context_cap"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| detail.meta["context_cap"].as_u64().map(|c| format!("{c}%")));
+        if let Some(cap) = cap {
+            push_fact("Compacts at", cap, false);
         }
-        if let Some(subs) = detail.meta["subagents"].as_u64().filter(|&n| n > 0) {
-            push_fact("Subagents", subs.to_string(), false);
-        } else if let Some(subs) = detail.meta["subagents"].as_str().filter(|s| !s.is_empty()) {
-            push_fact("Subagents", subs.to_string(), false);
+        let subs = detail.meta["subagents"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(|n| n.to_string())
+            .or_else(|| detail.meta["subagents"].as_str().filter(|s| !s.is_empty()).map(String::from));
+        if let Some(subs) = subs {
+            push_fact("Subagents", subs, false);
         }
         let channels = detail.meta["channels"]
             .as_array()
@@ -617,18 +612,16 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
         }
 
         // Full-width 48px stacked icon action buttons
-        let mut acts = div().w_full().flex().flex_col().gap(px(8.0)).mt(px(4.0));
-        let mut has_acts = false;
+        let mut acts: Vec<gpui::Stateful<Div>> = Vec::new();
         if let DetailKind::Worker(id) = &detail.kind {
             let is_active = matches!(state, "starting" | "running" | "asking");
             let can_laptop = !matches!(state, "laptop" | "released") && detail.meta["started"] != Value::Bool(false);
             if can_laptop {
-                has_acts = true;
                 let wid_term = id.clone();
                 let armed = detail.laptop_confirm_pending && is_active;
                 let lbl = if armed { "Stop and open in terminal" } else { "Open in terminal" };
                 let tone = if armed { ActionBtnTone::Danger } else { ActionBtnTone::Tonal };
-                acts = acts.child(action_btn(
+                acts.push(action_btn(
                     ActionDef::new("det-term", Icon::Laptop, lbl, tone),
                     t,
                     move |app, cx| {
@@ -645,9 +638,8 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                 ));
             }
             if is_active {
-                has_acts = true;
                 let wid_stop = id.clone();
-                acts = acts.child(action_btn(
+                acts.push(action_btn(
                     ActionDef::new("det-stop", Icon::StopSquare, format!("Stop {name}"), ActionBtnTone::Danger),
                     t,
                     move |app, cx| {
@@ -664,70 +656,32 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                 ));
             }
             if worker_can_archive(state) {
-                has_acts = true;
-                acts = acts.child(archive_btn(archived, t, cx));
+                acts.push(archive_btn(archived, t, cx));
             }
         } else if let DetailKind::Thread(id) = &detail.kind {
-            has_acts = true;
-            let tid_cmp = id.clone();
             let tid_ren = id.clone();
             let tid_shiki = id.clone();
-            let tid_del = id.clone();
-            let del_name = name.clone();
             if shiki.is_empty() {
-                let compact_disabled = matches!(state, "running" | "starting");
-                let mut cmp_btn = action_stack_btn(
-                    "det-compact",
-                    Icon::Expand,
-                    "Compact context".into(),
-                    ActionBtnTone::Tonal,
-                    compact_disabled,
+                acts.push(action_btn(
+                    ActionDef::new("det-rename", Icon::Compose, "Rename", ActionBtnTone::Tonal),
                     t,
-                );
-                if !compact_disabled {
-                    cmp_btn = cmp_btn.on_click(cx.listener(move |app, _, _, cx| {
-                        app.compact_thread(tid_cmp.clone(), cx);
-                    }));
-                }
-                acts = acts
-                    .child(cmp_btn)
-                    .child(action_btn(
-                        ActionDef::new("det-rename", Icon::Compose, "Rename", ActionBtnTone::Tonal),
-                        t,
-                        move |app, cx| {
-                            app.state.summary_error = None;
-                            app.open_sheet(ActiveSheet::RenameThread { thread_id: tid_ren.clone() }, cx);
-                        },
-                        cx,
-                    ))
-                    .child(action_btn(
-                        ActionDef::new("det-make-shiki", Icon::Groups, "Make this a shikigami", ActionBtnTone::Neutral),
-                        t,
-                        move |app, cx| {
-                            app.open_make_shikigami_sheet(tid_shiki.clone(), cx);
-                        },
-                        cx,
-                    ));
+                    move |app, cx| {
+                        app.state.summary_error = None;
+                        app.open_sheet(ActiveSheet::RenameThread { thread_id: tid_ren.clone() }, cx);
+                    },
+                    cx,
+                ));
+                acts.push(action_btn(
+                    ActionDef::new("det-make-shiki", Icon::Groups, "Make this a shikigami", ActionBtnTone::Neutral),
+                    t,
+                    move |app, cx| app.open_make_shikigami_sheet(tid_shiki.clone(), cx),
+                    cx,
+                ));
             }
-            acts = acts.child(archive_btn(archived, t, cx)).child(action_btn(
-                ActionDef::new("det-del-thread", Icon::Close, "Delete thread", ActionBtnTone::Danger),
-                t,
-                move |app, cx| {
-                    app.state.confirm = Some(ConfirmDialog {
-                        headline: format!("Delete {del_name}?"),
-                        body: "Removes this project and its log permanently.".into(),
-                        confirm_label: "Delete".into(),
-                        danger: true,
-                        action: ConfirmAction::DeleteThread(tid_del.clone()),
-                    });
-                    cx.notify();
-                },
-                cx,
-            ));
+            acts.push(archive_btn(archived, t, cx));
         } else if let DetailKind::Session(pid) = detail.kind {
             if session_stoppable(&detail.meta) {
-                has_acts = true;
-                acts = acts.child(action_btn(
+                acts.push(action_btn(
                     ActionDef::new("det-stop-sess", Icon::StopSquare, format!("Stop {name}"), ActionBtnTone::Danger),
                     t,
                     move |app, cx| app.stop_detail_session(pid, cx),
@@ -736,12 +690,11 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
             }
             let can_archive_session = archived || !matches!(state, "busy" | "running" | "waiting");
             if can_archive_session {
-                has_acts = true;
-                acts = acts.child(archive_btn(archived, t, cx));
+                acts.push(archive_btn(archived, t, cx));
             }
         }
-        if has_acts {
-            box_el = box_el.child(acts);
+        if !acts.is_empty() {
+            box_el = box_el.child(v_stack(8.0).mt(px(4.0)).children(acts));
         }
 
         // Collapsible Task / "Now on <id>" card for workers
@@ -829,7 +782,7 @@ pub fn render_tune_sheet(app: &SeimeiApp, kind: &DetailKind, cx: &mut Context<Se
 
         body = body.child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child(format!("Change {name}")));
 
-        if !efforts.is_empty() {
+        if !is_thread && !efforts.is_empty() {
             let choices = efforts.into_iter().map(|e| (e.clone(), human_effort(&e))).collect();
             let row = segmented_choices("tune-ef", choices, &detail.tune_effort, t, |d, p| d.tune_effort = p, cx);
             body = body.child(field_label("Effort", t)).child(row);
@@ -848,10 +801,12 @@ pub fn render_tune_sheet(app: &SeimeiApp, kind: &DetailKind, cx: &mut Context<Se
         };
         body = body.child(M3Type::BODY_SM.apply(div().text_color(t.text_3)).child(hint));
 
-        let cur_mode = detail.meta["mode"].as_str().unwrap_or("default");
-        // Permissions radio list preserving extra/unknown modes (`auto`, `dontAsk`).
-        let mlist = mode_choices(cur_mode, &detail.tune_mode, t, |d, p| d.tune_mode = p, cx);
-        body = body.child(field_label("Permissions", t)).child(mlist);
+        if !is_thread {
+            let cur_mode = detail.meta["mode"].as_str().unwrap_or("default");
+            // Permissions radio list preserving extra/unknown modes (`auto`, `dontAsk`).
+            let mlist = mode_choices(cur_mode, &detail.tune_mode, t, |d, p| d.tune_mode = p, cx);
+            body = body.child(field_label("Permissions", t)).child(mlist);
+        }
 
         body = with_summary_error(body, app, t);
 
@@ -961,8 +916,7 @@ pub fn render_send_thread_summary_sheet(
 
     let editor = if loading {
         div()
-            .w_full()
-            .min_h(px(112.0))
+            .full_min_h(112.0)
             .p(px(14.0))
             .rounded_bg(M3Shape::MD, t.surface_lowest)
             .border_1()
@@ -1018,13 +972,7 @@ mod tests {
 
     #[test]
     fn harness_options_uses_v1_canonical_items_and_capabilities() {
-        let h = json!({
-            "default": "claude",
-            "items": [
-                {"id": "claude", "label": "Claude", "models": ["opus", "sonnet"], "efforts": ["low", "medium", "high", "xhigh", "max"], "capabilities": {"effort": true, "steer": true, "compact": true, "usage": true, "account": false, "resume": true}},
-                {"id": "acp:codex", "label": "Codex", "models": ["gpt-5"], "efforts": [], "capabilities": {"effort": false, "steer": true, "compact": false, "usage": true, "account": false, "resume": true}}
-            ]
-        });
+        let h = json!({ "default": "claude", "items": [{"id": "claude", "label": "Claude", "models": ["opus", "sonnet"], "efforts": ["low", "medium", "high", "xhigh", "max"], "capabilities": {"effort": true, "steer": true, "compact": true, "usage": true, "account": false, "resume": true}}, {"id": "acp:codex", "label": "Codex", "models": ["gpt-5"], "efforts": [], "capabilities": {"effort": false, "steer": true, "compact": false, "usage": true, "account": false, "resume": true}}] });
         let row_codex = json!({ "harness": "codex", "model": "gpt-5" });
         let (m, e) = harness_options(Some(&h), &row_codex, false, None);
         assert_eq!(m, vec!["gpt-5"]);
@@ -1044,13 +992,7 @@ mod tests {
 
     #[test]
     fn format_worker_metrics_includes_cache_write_time_reopened_and_tunes() {
-        let m = json!({
-            "usd": 1.25, "adopted": true,
-            "tokens": { "input": 1200, "cache_read": 50000, "cache_write": 3000, "output": 900 },
-            "wall": 120.0, "busy": 45.0, "followups": 2,
-            "followups_by": { "seimei": 1, "user": 1 }, "asks": 1,
-            "tunes": [{ "what": "opus", "t": 1700000000.0 }]
-        });
+        let m = json!({ "usd": 1.25, "adopted": true, "tokens": { "input": 1200, "cache_read": 50000, "cache_write": 3000, "output": 900 }, "wall": 120.0, "busy": 45.0, "followups": 2, "followups_by": { "seimei": 1, "user": 1 }, "asks": 1, "tunes": [{ "what": "opus", "t": 1700000000.0 }] });
         let rows = format_worker_metrics(&m, "seimei");
         assert_eq!(rows.len(), 5);
         assert!(rows[0].1.contains("with its time as your session"));

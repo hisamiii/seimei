@@ -1585,6 +1585,10 @@ impl SeimeiApp {
         }
         self.state.drawer_open = false;
         self.state.tab = tab;
+        if tab == Tab::Chat && self.state.lane != ChatLane::Chat {
+            self.state.lane = ChatLane::Chat;
+            self.on_chat_lane_changed(ChatLane::Chat, cx);
+        }
         crate::smooth_scroll::cancel(crate::smooth_scroll::PAGE);
         self.page_scroll.set_offset(point(px(0.0), px(0.0)));
         if tab == Tab::Chat {
@@ -1602,6 +1606,23 @@ impl SeimeiApp {
             self.pending_search_focus = true;
         }
         self.on_tab_entered(tab, cx);
+        self.update_presence(None);
+        cx.notify();
+    }
+
+    /// Opens a Chat lane as a top-level destination, closing any detail page first.
+    pub fn navigate_chat_lane(&mut self, lane: ChatLane, cx: &mut Context<Self>) {
+        if self.state.detail.is_some() {
+            self.close_detail(cx);
+        }
+        self.state.drawer_open = false;
+        if self.state.tab == Tab::Chat && self.state.lane == lane {
+            crate::app::drawer::scroll_active_tab_to_rest(self, cx);
+            return;
+        }
+        self.state.tab = Tab::Chat;
+        self.state.unread = 0;
+        self.set_lane(lane, cx);
         self.update_presence(None);
         cx.notify();
     }
@@ -1830,24 +1851,6 @@ impl SeimeiApp {
                     if let Err(e) = res {
                         app.show_snack(e, None, cx);
                     }
-                });
-            }
-            ConfirmAction::DeleteThread(id) => {
-                let tid = id.clone();
-                let rx = self.runtime.dispatch(async move { c.thread_delete(&tid).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| match res {
-                    Ok(_) => {
-                        app.state.threads.retain(|t| t.id != id);
-                        app.state.threads_all.retain(|t| t.id != id);
-                        app.state.sheet = None;
-                        if matches!(app.state.detail.as_ref().map(|d| &d.kind), Some(DetailKind::Thread(d)) if d == &id)
-                        {
-                            app.close_detail(cx);
-                        }
-                        app.show_snack("Deleted thread".into(), None, cx);
-                        cx.notify();
-                    }
-                    Err(e) => app.show_snack(e, None, cx),
                 });
             }
         }
@@ -2299,7 +2302,7 @@ pub(super) fn collect_event_images(events: &[EventRecord]) -> Vec<String> {
                     && let Some(p) = a["path"].as_str()
                     && !p.is_empty()
                 {
-                    imgs.push(local_image_api_path(p));
+                    imgs.push(local_image_thumb_api_path(p));
                 }
             }
         }
@@ -2999,20 +3002,21 @@ mod tests {
             app.state.events_rev = 1;
             app.chat_scroll.scroll_to_bottom();
         });
+        let chat_y = |win: &mut gpui::TestAppWindow<SeimeiApp>| -> (f32, f32) {
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)))
+        };
         win.draw();
         win.draw();
-        let (max_before, off_before) =
-            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        let (max_before, off_before) = chat_y(&mut win);
         assert!((max_before + off_before).abs() <= 2.0, "expected chat at bottom before expand");
         win.update(|app, _, cx| {
             app.state.expanded_activities.insert(61);
             cx.notify();
         });
         win.draw();
-        let max_after_expand: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
+        let max_after_expand: f32 = chat_y(&mut win).0;
         assert!(max_after_expand > max_before + 300.0, "thinking height before={max_before} after={max_after_expand}");
-        let mut prev_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
-        let mut prev_max_y: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
+        let (mut prev_max_y, mut prev_off_y) = chat_y(&mut win);
         let mut next_ev_id = 82u64;
         for step in 0..24 {
             win.simulate_event(wheel(600.0, 400.0, -3.0));
@@ -3054,28 +3058,24 @@ mod tests {
             }
             for _ in 0..3 {
                 scroll_tick(&mut win, &mut cx, &clock);
-                let (cur_max_y, cur_off_y) = win.update(|app, _, _| {
-                    (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y))
-                });
+                let (cur_max_y, cur_off_y) = chat_y(&mut win);
                 let at_bottom = (cur_max_y + cur_off_y).abs() <= 2.0;
                 let shrink = (prev_max_y - cur_max_y).max(0.0);
                 assert!(cur_off_y <= prev_off_y + shrink + 2.0 || at_bottom, "bounce at step={step}");
-                prev_off_y = cur_off_y;
-                prev_max_y = cur_max_y;
+                (prev_max_y, prev_off_y) = (cur_max_y, cur_off_y);
             }
         }
         for _ in 0..40 {
             scroll_tick(&mut win, &mut cx, &clock);
-            let cur_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+            let cur_off_y = chat_y(&mut win).1;
             assert!(cur_off_y <= prev_off_y + 2.0, "settle bounce at {cur_off_y}");
             prev_off_y = cur_off_y;
             if !crate::smooth_scroll::has_active() {
                 break;
             }
         }
-        let (max_end, off_end, pinned_end) = win.update(|app, _, _| {
-            (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y), app.state.chat_pinned)
-        });
+        let (max_end, off_end) = chat_y(&mut win);
+        let pinned_end = win.read(|app, _| app.state.chat_pinned);
         assert!(
             (max_end + off_end).abs() <= 4.0 && pinned_end,
             "expected expanded thinking live-scroll to reach and stay at bottom: max={max_end}, off={off_end}, pinned={pinned_end}"
@@ -3101,7 +3101,12 @@ mod tests {
             cx.notify();
         });
         win.draw();
-        let mut prev_det_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+        let detail_y = |win: &mut gpui::TestAppWindow<SeimeiApp>| -> (f32, f32) {
+            win.update(|app, _, _| {
+                (f32::from(app.detail_scroll.max_offset().y), f32::from(app.detail_scroll.offset().y))
+            })
+        };
+        let mut prev_det_y = detail_y(&mut win).1;
         for step in 0..20 {
             win.simulate_event(wheel(600.0, 400.0, -3.0));
             win.update(|app, _, cx| {
@@ -3110,14 +3115,13 @@ mod tests {
             });
             for _ in 0..3 {
                 scroll_tick(&mut win, &mut cx, &clock);
-                let cur_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+                let cur_y = detail_y(&mut win).1;
                 assert!(cur_y <= prev_det_y + 2.0, "detail bounce at step={step}");
                 prev_det_y = cur_y;
             }
         }
         settle_scroll(&mut win, &mut cx, &clock, 40);
-        let (det_max, det_off) = win
-            .update(|app, _, _| (f32::from(app.detail_scroll.max_offset().y), f32::from(app.detail_scroll.offset().y)));
+        let (det_max, det_off) = detail_y(&mut win);
         assert!((det_max + det_off).abs() <= 4.0, "detail settle max={det_max} off={det_off}");
     }
 
@@ -3424,6 +3428,24 @@ mod tests {
             }
             assert_eq!(app.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).min(), Some(100));
             assert!(app.state.chat_has_more, "first replayed id > 1 must keep Load earlier reachable");
+        });
+        win.draw();
+    }
+
+    #[test]
+    fn nav_chat_returns_to_chat_lane_from_tasks_and_other_tabs() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = TempDir::new("nav-lane");
+        let mut win = open_app(&mut cx, tmp.as_path(), true, |app, _, cx| {
+            ready_chat(app);
+            for lane in [ChatLane::Tasks, ChatLane::Trajectory] {
+                app.navigate_chat_lane(lane, cx);
+                assert_eq!((app.state.tab, app.state.lane), (Tab::Chat, lane));
+                app.navigate_tab(Tab::Agents, cx);
+                app.navigate_tab(Tab::Chat, cx);
+                assert_eq!((app.state.tab, app.state.lane), (Tab::Chat, ChatLane::Chat));
+            }
         });
         win.draw();
     }

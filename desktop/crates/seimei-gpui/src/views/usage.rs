@@ -151,11 +151,7 @@ fn ugrp_toggle_shell(
     if interactive {
         let hover = state_layer_hover(t.text, t.container);
         let press = state_layer_press(t.text, t.container);
-        btn = btn
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press));
+        btn = btn.cursor_pointer().focus_visible(|s| focus_ring_style(s, t)).hover_press(hover, press);
         if !is_reduced_motion() {
             btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
         }
@@ -174,12 +170,7 @@ fn ugrp_toggle_row(
 }
 
 fn ugrp_toggle_bar(id: impl Into<String>, idx: usize, open_flags: &[bool], t: &SeimeiTheme) -> gpui::Stateful<Div> {
-    ugrp_toggle_row(id, idx, open_flags, true, t)
-        .min_h(px(56.0))
-        .pl(px(20.0))
-        .pr(px(16.0))
-        .py(px(12.0))
-        .justify_between()
+    ugrp_toggle_row(id, idx, open_flags, true, t).min_h_pl_pr(56.0, 20.0, 16.0).py(px(12.0)).justify_between()
 }
 
 fn ugrp_seg_shell(id: impl Into<String>, idx: usize, open_flags: &[bool], t: &SeimeiTheme) -> gpui::Stateful<Div> {
@@ -204,13 +195,8 @@ fn stat_col(label: impl Into<String>, value: Div, align_end: bool, t: &SeimeiThe
 }
 
 fn hero_foot(left: Div, right: Option<Div>, t: &SeimeiTheme) -> Div {
-    let mut foot = div()
-        .w_full()
-        .pt(px(10.0))
-        .border_t_1()
-        .border_color(t.outline.with_alpha(0.22))
-        .baseline_between(12.0)
-        .child(left);
+    let mut foot =
+        div().w_full().pt(px(10.0)).border_top(t.outline.with_alpha(0.22)).baseline_between(12.0).child(left);
     if let Some(right) = right {
         foot = foot.child(right);
     }
@@ -481,8 +467,7 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
     let mut refresh_btn = div()
         .id("usage-refresh")
         .pad_xy(8.0, 4.0)
-        .rounded_full()
-        .bg(t.primary.with_alpha(0.0))
+        .full_bg(t.primary.with_alpha(0.0))
         .text_color(if refreshing { t.text_3 } else { t.primary })
         .font_weight(FontWeight::MEDIUM)
         .child(if refreshing { "Refreshing\u{2026}" } else { "Refresh" });
@@ -492,8 +477,7 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
         refresh_btn = refresh_btn
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(press_bg))
+            .hover_press(hover_bg, press_bg)
             .on_click(cx.listener(|app, _, _, cx| app.load_usage(true, cx)));
         if !reduced {
             refresh_btn = refresh_btn.transitions(|tr| tr.bg(effects_fast()));
@@ -688,24 +672,21 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
     let ctx = s["context"].as_str().filter(|v| !v.is_empty()).map(|c| format!("{c} ctx"));
     let cfg = [effort.map(String::from), ctx].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let mut facts: Vec<(&'static str, String, bool)> = Vec::new();
-    if !cfg.is_empty() {
-        facts.push(("Config", cfg, false));
-    }
-    if let Some(v) = s["share_text"].as_str().filter(|x| !x.is_empty()) {
-        facts.push(("Share", v.to_string(), false));
-    }
-    if let Some(v) = s["time_text"].as_str().filter(|x| !x.is_empty()) {
-        facts.push(("Time", v.to_string(), false));
-    }
-    if let Some(v) = s["reopened_text"].as_str().filter(|x| !x.is_empty()) {
-        facts.push(("Reopened", v.replace(" seimei", &format!(" {}", app.state.brand)), false));
-    }
-    if let Some(v) = s["source"].as_str().filter(|x| !x.is_empty()) {
-        facts.push(("Source", v.to_string(), false));
-    }
-    if let Some(v) = s["cwd"].as_str().filter(|x| !x.is_empty()) {
-        facts.push(("Folder", home_path(v), true));
-    }
+    let mut fact = |k: &'static str, v: String, mono: bool| {
+        if !v.is_empty() {
+            facts.push((k, v, mono));
+        }
+    };
+    fact("Config", cfg, false);
+    fact("Share", s["share_text"].as_str().unwrap_or("").to_string(), false);
+    fact("Time", s["time_text"].as_str().unwrap_or("").to_string(), false);
+    fact(
+        "Reopened",
+        s["reopened_text"].as_str().unwrap_or("").replace(" seimei", &format!(" {}", app.state.brand)),
+        false,
+    );
+    fact("Source", s["source"].as_str().unwrap_or("").to_string(), false);
+    fact("Folder", home_path(s["cwd"].as_str().unwrap_or("")), true);
 
     let kv = v_stack(6.0).children(facts.into_iter().map(|(k, v, is_mono)| {
         let mut val_div = div().flex_1().min_w_0().text_color(t.text).truncate();
@@ -726,20 +707,16 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
     let thread_id = s["thread_id"].as_str().filter(|v| !v.is_empty()).map(String::from);
     let sid = s["id"].as_str().unwrap_or("row").to_string();
 
-    let action_btn = if who == "seimei" {
-        Some(("Open chat", Some(Tab::Chat), None, None))
-    } else if who == "thread" && thread_id.is_some() {
-        Some(("Open thread", None, thread_id, None))
-    } else if who == "shikigami" && worker_id.is_some() {
-        Some(("Open agent", None, None, worker_id))
-    } else {
-        None
+    let action_btn = match (who, thread_id, worker_id) {
+        ("seimei", _, _) => Some(("Open chat", Some(Tab::Chat), None, None)),
+        ("thread", Some(tid), _) => Some(("Open thread", None, Some(tid), None)),
+        ("shikigami", _, Some(wid)) => Some(("Open agent", None, None, Some(wid))),
+        _ => None,
     };
 
     let mut body = div()
         .w_full()
-        .border_t_1()
-        .border_color(t.outline.with_alpha(0.18))
+        .border_top(t.outline.with_alpha(0.18))
         .pad_xy(16.0, 14.0)
         .col_gap(12.0)
         .child(cache_row)
@@ -752,14 +729,12 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
         let reduced = is_reduced_motion();
         let mut open_btn = div()
             .id(ElementId::Name(SharedString::from(format!("us-open-{sid}"))))
-            .h(px(36.0))
-            .px(px(16.0))
+            .size_h_px(36.0, 16.0)
             .rounded_bg(18.0, t.tonal)
             .text_color(t.on_tonal)
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .row_gap(6.0)
-            .cursor_pointer()
+            .row_pointer(6.0)
             .hover(move |s| s.bg(hover))
             .active(move |s| {
                 let s = s.bg(press);
@@ -861,8 +836,7 @@ fn render_agents_sessions_section(
     };
     sec = sec.child(
         div()
-            .w_full()
-            .px(px(16.0))
+            .full_px(16.0)
             .between()
             .caption(t.text_3)
             .child(split_side("yours", yours_usd))
@@ -956,8 +930,7 @@ fn render_agents_sessions_section(
             .child(render_session_tile(app, s))
             .child(
                 div()
-                    .fill()
-                    .col_gap(2.0)
+                    .fill_gap(2.0)
                     .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
                     .child(sub_row),
             )
@@ -1087,14 +1060,7 @@ fn extract_model_list(p: &Value) -> Vec<ModelRow> {
 
 fn render_model_breakdown(p: &Value, t: &SeimeiTheme) -> Div {
     let rows = extract_model_list(p);
-    let mut mlist = div()
-        .w_full()
-        .px(px(20.0))
-        .pb(px(14.0))
-        .pt(px(10.0))
-        .border_t_1()
-        .border_color(t.outline.with_alpha(0.22))
-        .col();
+    let mut mlist = div().full_px(20.0).pb(px(14.0)).pt(px(10.0)).border_top(t.outline.with_alpha(0.22)).col();
     for (i, m) in rows.iter().enumerate() {
         let mut sub = tabular_small(div().flex().flex_wrap().items_baseline().gap(px(10.0)))
             .text_color(t.text_3)
@@ -1109,8 +1075,7 @@ fn render_model_breakdown(p: &Value, t: &SeimeiTheme) -> Div {
         }
 
         let row = div()
-            .w_full()
-            .py(px(8.0))
+            .full_py(8.0)
             .when(i > 0, |el| el.border_t_1().border_color(t.outline.with_alpha(0.14)))
             .col_gap(2.0)
             .child(
@@ -1204,8 +1169,7 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
         .col_gap(12.0)
         .child(
             div()
-                .w_full()
-                .end_between_gap(12.0)
+                .full_end_between(12.0)
                 .child(stat_col(
                     week_label.to_string(),
                     tabular_text(
@@ -1257,37 +1221,21 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
 
     let day_since = since_day_local(hc["day_start"].as_f64().unwrap_or(0.0), now);
     let all_since = since_date_local(hc["first_ts"].as_f64().unwrap_or(0.0));
-
-    let day_seg = render_period_seg(
-        "api-day",
-        "Today",
-        day_since,
-        today,
-        1,
-        day_expandable,
-        &open_flags,
-        app.freeze_motion,
-        t,
-        cx,
-        |app| {
-            app.state.usage_open_today_models = !app.state.usage_open_today_models;
-        },
-    );
-    let all_seg = render_period_seg(
-        "api-all",
-        "All time",
-        all_since,
-        all,
-        2,
-        all_expandable,
-        &open_flags,
-        app.freeze_motion,
-        t,
-        cx,
-        |app| {
-            app.state.usage_open_all_models = !app.state.usage_open_all_models;
-        },
-    );
+    let mut period = |id: &'static str,
+                      title: &'static str,
+                      since: String,
+                      obj: &Value,
+                      idx: usize,
+                      expandable: bool,
+                      toggle: fn(&mut SeimeiApp)| {
+        render_period_seg(id, title, since, obj, idx, expandable, &open_flags, app.freeze_motion, t, cx, toggle)
+    };
+    let day_seg = period("api-day", "Today", day_since, today, 1, day_expandable, |app| {
+        app.state.usage_open_today_models = !app.state.usage_open_today_models;
+    });
+    let all_seg = period("api-all", "All time", all_since, all, 2, all_expandable, |app| {
+        app.state.usage_open_all_models = !app.state.usage_open_all_models;
+    });
 
     let foot_provenance = if hc["estimated"].as_bool() == Some(true) {
         "Estimated at published API rates".to_string()
@@ -1310,8 +1258,7 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
         .child(v_stack(2.0).child(hero_seg).child(day_seg).child(all_seg))
         .child(
             div()
-                .w_full()
-                .mt(px(2.0))
+                .full_mt(2.0)
                 .px(px(16.0))
                 .between_gap(12.0)
                 .caption(t.text_3)
@@ -1431,8 +1378,7 @@ fn render_cache_section(
     )
     .child(
         div()
-            .w_full()
-            .end_between_gap(12.0)
+            .full_end_between(12.0)
             .child(stat_col(
                 "Hit rate",
                 tabular_text(hit_txt, 36.0, Some(44.0), tone_text(cache_tone, t.text, t), FontWeight::SEMIBOLD),
@@ -1494,8 +1440,7 @@ fn render_cache_section(
     if inv_open {
         let grid = div()
             .w_full()
-            .border_t_1()
-            .border_color(t.outline.with_alpha(0.18))
+            .border_top(t.outline.with_alpha(0.18))
             .pad_xy(20.0, 14.0)
             .grid()
             .gap(px(8.0))
@@ -1553,13 +1498,8 @@ fn render_cache_section(
         if flag_open {
             let fhover = state_layer_hover(t.text, t.container_high);
             let fpress = state_layer_press(t.text, t.container_high);
-            let body = div()
-                .w_full()
-                .border_t_1()
-                .border_color(t.outline.with_alpha(0.18))
-                .pad_xy(16.0, 12.0)
-                .col_gap(6.0)
-                .children(flagged.iter().enumerate().map(|(fi, f)| {
+            let body = div().w_full().border_top(t.outline.with_alpha(0.18)).pad_xy(16.0, 12.0).col_gap(6.0).children(
+                flagged.iter().enumerate().map(|(fi, f)| {
                     let fid = f["id"].as_str().unwrap_or("").to_string();
                     let fname = f["name"].as_str().unwrap_or("session").to_string();
                     let fmodel = f["display_model"].as_str().unwrap_or("").to_string();
@@ -1568,8 +1508,7 @@ fn render_cache_section(
                     let h_owned = harness.to_string();
                     let mut frow = div()
                         .id(ElementId::Name(SharedString::from(format!("ucflag-{fi}-{fid}"))))
-                        .w_full()
-                        .row_box(48.0, 14.0, 8.0)
+                        .full_row_box(48.0, 14.0, 8.0)
                         .rounded_bg(M3Shape::MD, t.container_high)
                         .between_gap(12.0)
                         .pointer_hover_press(fhover, fpress)
@@ -1590,8 +1529,7 @@ fn render_cache_section(
                         }))
                         .child(
                             div()
-                                .fill()
-                                .col()
+                                .fill_col_stack()
                                 .child(div().type_style(14.0, FontWeight::SEMIBOLD, t.text).truncate().child(fname))
                                 .when(!fmodel.is_empty(), |el| {
                                     el.child(div().text_size(px(12.0)).text_color(t.text_3).truncate().child(fmodel))
@@ -1614,7 +1552,8 @@ fn render_cache_section(
                         frow = frow.transitions(|tr| tr.bg(effects_fast()));
                     }
                     frow
-                }));
+                }),
+            );
             flag_seg = flag_seg.child(body);
         }
 
@@ -1643,22 +1582,13 @@ mod tests {
 
     #[test]
     fn harness_order_preserves_server_order_and_selects_primary() {
-        let usage = json!({
-            "type": "usage", "harness": "claude",
-            "by_harness": { "claude": { "title": "Claude", "windows": {} }, "agy": { "title": "Antigravity", "windows": {} } }
-        });
-        let cost =
-            json!({ "harness": "claude", "by_harness": { "codex": { "title": "Codex", "all": { "messages": 3 } } } });
+        let usage = json!({ "type": "usage", "harness": "claude", "by_harness": { "claude": { "title": "Claude", "windows": {} }, "agy": { "title": "Antigravity", "windows": {} } } });
+        let cost = json!({"harness":"claude","by_harness":{"codex":{"title":"Codex","all":{"messages":3}}}});
 
         let harnesses = collect_harnesses(Some(&usage), None, Some(&cost));
-        assert_eq!(
-            harnesses,
-            vec![
-                ("claude".to_string(), "Claude".to_string()),
-                ("agy".to_string(), "Antigravity".to_string()),
-                ("codex".to_string(), "Codex".to_string()),
-            ]
-        );
+        let expected = [("claude", "Claude"), ("agy", "Antigravity"), ("codex", "Codex")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(harnesses, expected);
 
         assert_eq!(select_active_harness(&harnesses, "", Some(&usage)), "claude");
         assert_eq!(select_active_harness(&harnesses, "agy", Some(&usage)), "agy");
@@ -1668,23 +1598,8 @@ mod tests {
 
     #[test]
     fn quota_and_cost_info_never_leak_primary_harness_and_week_label_resolves() {
-        let usage = json!({
-            "type": "usage", "harness": "claude",
-            "windows": { "five_hour": { "utilization": 0.42 } },
-            "by_harness": {
-                "claude": { "title": "Claude", "week_label": "Quota week", "windows": { "five_hour": { "utilization": 0.42 } } }
-            }
-        });
-        let cost_root = json!({
-            "harness": "claude", "all": { "messages": 10, "usd": 12.34 },
-            "cache": { "day": { "hit_pct": "95%" } },
-            "by_harness": {
-                "claude": {
-                    "week_label": "Quota week", "all": { "messages": 10, "usd": 12.34 }, "cache": { "day": { "hit_pct": "95%" } }
-                },
-                "agy": { "week_label": "7 days", "all": { "messages": 2, "usd": 1.20 } }
-            }
-        });
+        let usage = json!({ "type": "usage", "harness": "claude", "windows": { "five_hour": { "utilization": 0.42 } }, "by_harness": { "claude": { "title": "Claude", "week_label": "Quota week", "windows": { "five_hour": { "utilization": 0.42 } } } } });
+        let cost_root = json!({ "harness": "claude", "all": { "messages": 10, "usd": 12.34 }, "cache": { "day": { "hit_pct": "95%" } }, "by_harness": { "claude": { "week_label": "Quota week", "all": { "messages": 10, "usd": 12.34 }, "cache": { "day": { "hit_pct": "95%" } } }, "agy": { "week_label": "7 days", "all": { "messages": 2, "usd": 1.20 } } } });
 
         assert!(quota_info_for(&usage, "claude").is_some());
         assert!(quota_info_for(&usage, "codex").is_none());
@@ -1697,21 +1612,13 @@ mod tests {
 
     #[test]
     fn model_list_extraction_prefers_enriched_and_sorts_fallback() {
-        let enriched = json!({
-            "model_list": [
-                { "display_model": "Opus 4.7", "share_pct": 72, "usd": 18.0, "total_tokens": 500000, "output": 10000, "input": 20000, "cache_read": 470000, "cache_write": 0 },
-                { "display_model": "Sonnet", "share_pct": 28, "usd": 7.0, "total_tokens": 200000, "output": 5000, "input": 10000, "cache_read": 185000, "cache_write": 0 }
-            ]
-        });
+        let enriched = json!({ "model_list": [{ "display_model": "Opus 4.7", "share_pct": 72, "usd": 18.0, "total_tokens": 500000, "output": 10000, "input": 20000, "cache_read": 470000, "cache_write": 0 }, { "display_model": "Sonnet", "share_pct": 28, "usd": 7.0, "total_tokens": 200000, "output": 5000, "input": 10000, "cache_read": 185000, "cache_write": 0 }] });
         let rows = extract_model_list(&enriched);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].display_model, "Opus 4.7");
         assert_eq!(rows[0].share_pct, 72);
 
-        let fallback = json!({ "models": {
-            "sonnet": { "usd": 3.0, "input": 100, "output": 50, "cache_read": 0, "cache_write": 0 },
-            "opus": { "usd": 9.0, "input": 200, "output": 100, "cache_read": 0, "cache_write": 0 }
-        } });
+        let fallback = json!({ "models": { "sonnet": { "usd": 3.0, "input": 100, "output": 50, "cache_read": 0, "cache_write": 0 }, "opus": { "usd": 9.0, "input": 200, "output": 100, "cache_read": 0, "cache_write": 0 } } });
         let frows = extract_model_list(&fallback);
         assert_eq!(frows.len(), 2);
         assert_eq!(frows[0].display_model, "Opus");

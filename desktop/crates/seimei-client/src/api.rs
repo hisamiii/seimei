@@ -557,11 +557,6 @@ impl SeimeiClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
-    pub async fn delete_value(&self, path: &str) -> Result<Value, ApiError> {
-        let bytes = self.request_bytes(Method::DELETE, path, None).await?;
-        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
     async fn post_raw_bytes(
         &self,
         path: &str,
@@ -704,7 +699,6 @@ impl SeimeiClient {
     }
 
     endpoint!(post_id_empty worker_stop, "api/workers", "stop");
-    endpoint!(post_id_empty worker_settle, "api/workers", "settle");
     endpoint!(post_id_empty worker_release, "api/workers", "release");
     endpoint!(post_id_empty worker_laptop, "api/workers", "laptop");
     endpoint!(post_id_body worker_tune, "api/workers", "tune");
@@ -785,17 +779,7 @@ impl SeimeiClient {
 
     endpoint!(post_id_body thread_tune, "api/threads", "tune");
 
-    endpoint!(post_id_field thread_mode, "api/threads", "mode", "mode", &str);
-
-    endpoint!(post_id_empty thread_compact, "api/threads", "compact");
-    endpoint!(get_id thread_metrics, "api/threads", "metrics");
-
     endpoint!(post_id_field thread_rename, "api/threads", "rename", "name", &str);
-
-    pub async fn thread_delete(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.delete_value(&format!("api/threads/{enc}")).await
-    }
 
     endpoint!(post_id_field thread_archive, "api/threads", "archive", "archived", bool);
 
@@ -866,10 +850,6 @@ impl SeimeiClient {
     pub async fn local_download(&self, path: &str, dest_path: &Path) -> Result<u64, ApiError> {
         let enc = form_enc(path);
         self.download_to_file(&format!("api/local?download=1&path={enc}"), dest_path).await
-    }
-
-    pub async fn download_export(&self, dest_path: &Path) -> Result<u64, ApiError> {
-        self.download_to_file("api/export", dest_path).await
     }
 
     pub async fn upload_bytes(&self, id: &str, range: Option<&str>) -> Result<Vec<u8>, ApiError> {
@@ -1014,7 +994,7 @@ mod tests {
         let client = SeimeiClient::new(base, AuthMode::cookie("seimei=tok123".into()));
         let dir = std::env::temp_dir().join(format!("seimei-client-dl-test-{}", std::process::id()));
         let dest = dir.join("out.bin");
-        let n = client.download_to_file("api/export", &dest).await.expect("download succeeds");
+        let n = client.download_to_file("api/files/export.bin", &dest).await.expect("download succeeds");
         assert_eq!(n, payload.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let raw_req = req_handle.await.unwrap();

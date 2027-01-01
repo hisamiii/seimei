@@ -3080,6 +3080,43 @@ fn worker_model_label(ev: &EventRecord) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ask_footer_btn(
+    id: String,
+    label: &'static str,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    left: bool,
+    strong: bool,
+    on_click: impl Fn(&mut SeimeiApp, &mut Window, &mut Context<SeimeiApp>) + 'static,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let (tl, tr, bl, br) = if left {
+        (M3Shape::LG, M3Shape::XS, M3Shape::LG, M3Shape::XS)
+    } else {
+        (M3Shape::XS, M3Shape::LG, M3Shape::XS, M3Shape::LG)
+    };
+    let (hover, press) = (state_layer_hover(fg, bg), state_layer_press(fg, bg));
+    let el = div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .flex_1()
+        .h(px(48.0))
+        .rounded_tl(px(tl))
+        .rounded_tr(px(tr))
+        .rounded_bl(px(bl))
+        .rounded_br(px(br))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(14.0))
+        .flex_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .on_click(cx.listener(move |app, _, window, cx| on_click(app, window, cx)))
+        .child(label);
+    if strong { el.font_weight(FontWeight::SEMIBOLD) } else { el }
+}
+
 fn render_worker_card(
     app: &SeimeiApp,
     ev: &EventRecord,
@@ -3140,40 +3177,16 @@ fn render_worker_card(
 
         let wid_open = wid.clone();
         let wid_ans = wid.clone();
-        let wid_settle = wid.clone();
         let mut card = div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(t.warn_container).col(12.0).child(
-            div()
-                .row(12.0)
-                .child(question_badge(name, 20.0, t, app.freeze_motion))
-                .child(
-                    div().flex_1().flex().flex_wrap().items_center().gap(px(6.0)).child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.on_warn_container)
-                            .child(name.to_string()),
-                    ),
-                )
-                .child(
+            div().row(12.0).child(question_badge(name, 20.0, t, app.freeze_motion)).child(
+                div().flex_1().flex().flex_wrap().items_center().gap(px(6.0)).child(
                     div()
-                        .id(ElementId::Name(SharedString::from(format!("wc-settle-{}", ev.id))))
-                        .h(px(36.0))
-                        .px(px(12.0))
-                        .rounded_full()
-                        .bg(t.surface.with_alpha(0.55))
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(t.on_warn_container)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .row(5.0)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !wid_settle.is_empty() {
-                                app.settle_worker_card(wid_settle.clone(), cx);
-                            }
-                        }))
-                        .child(icon(Icon::Check, 15.0, t.on_warn_container))
-                        .child("Mark done"),
+                        .child(name.to_string()),
                 ),
+            ),
         );
         if !shown_body.is_empty() {
             card = card.child(render_markdown(&shown_body, false, &format!("wask-{}", ev.id), t, &app.media, cx));
@@ -3189,41 +3202,35 @@ fn render_worker_card(
                 ));
             }
         }
-        return card
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.0))
-                    .child(
-                        tonal_pill(ElementId::Name(SharedString::from(format!("wc-open-{}", ev.id))), "Open", t)
-                            .flex_1()
-                            .h(px(48.0))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if !wid_open.is_empty() {
-                                    app.open_worker_and_focus(wid_open.clone(), false, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!("wc-ans-{}", ev.id))))
-                            .flex_1()
-                            .h(px(48.0))
-                            .surface(24.0, t.warn)
-                            .text_color(t.on_warn)
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if !wid_ans.is_empty() {
-                                    app.open_worker_and_focus(wid_ans.clone(), true, window, cx);
-                                }
-                            }))
-                            .child("Answer"),
-                    ),
-            )
-            .into_any_element();
+        let open = ask_footer_btn(
+            format!("wc-open-{}", ev.id),
+            "Open",
+            t.tonal,
+            t.on_tonal,
+            true,
+            false,
+            move |app, window, cx| {
+                if !wid_open.is_empty() {
+                    app.open_worker_and_focus(wid_open.clone(), false, window, cx);
+                }
+            },
+            cx,
+        );
+        let answer = ask_footer_btn(
+            format!("wc-ans-{}", ev.id),
+            "Answer",
+            t.warn,
+            t.on_warn,
+            false,
+            true,
+            move |app, window, cx| {
+                if !wid_ans.is_empty() {
+                    app.open_worker_and_focus(wid_ans.clone(), true, window, cx);
+                }
+            },
+            cx,
+        );
+        return card.child(div().flex().gap(px(2.0)).child(open).child(answer)).into_any_element();
     }
 
     // Compact `.evline` for `summoned` showing model/effort (web/chat.js:638,663 + web/style.css:1569).

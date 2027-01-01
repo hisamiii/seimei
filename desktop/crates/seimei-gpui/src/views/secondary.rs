@@ -1046,14 +1046,6 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
                     ),
             )
         })
-        // Data
-        .child(div().flex().flex_col().gap(px(2.0)).child(group_header("Data")).child(
-            settings_row("set-export", Icon::Download, "Export data", false, false, 0, 1, t).on_click(cx.listener(
-                |app, _, _, cx| {
-                    app.download_export(cx);
-                },
-            )),
-        ))
         // Unheaded danger Log out row (only when auth is enabled)
         .when(auth, |el| {
             el.child(settings_row("set-logout", Icon::Logout, "Log out", false, true, 0, 1, t).on_click(cx.listener(

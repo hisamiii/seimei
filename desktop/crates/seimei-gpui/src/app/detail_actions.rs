@@ -342,7 +342,6 @@ fn tune_changes(
     next_model: &str,
     next_effort: &str,
     next_mode: &str,
-    include_mode: bool,
 ) -> serde_json::Map<String, Value> {
     let mut body = serde_json::Map::new();
     if !next_model.is_empty() && next_model != cur_model {
@@ -351,7 +350,7 @@ fn tune_changes(
     if !next_effort.is_empty() && next_effort != cur_effort {
         body.insert("effort".into(), json!(next_effort));
     }
-    if include_mode && !next_mode.is_empty() && next_mode != cur_mode {
+    if !next_mode.is_empty() && next_mode != cur_mode {
         body.insert("mode".into(), json!(next_mode));
     }
     body
@@ -1792,9 +1791,16 @@ impl SeimeiApp {
             DetailKind::Thread(id) => (id, true),
             _ => return,
         };
-        let body = tune_changes(&cur_model, &cur_effort, &cur_mode, &next_model, &next_effort, &next_mode, !thread);
-        let mode_changed = thread && !next_mode.is_empty() && next_mode != cur_mode;
-        if body.is_empty() && !mode_changed {
+        let body = if thread {
+            let mut body = serde_json::Map::new();
+            if !next_model.is_empty() && next_model != cur_model {
+                body.insert("model".into(), json!(next_model));
+            }
+            body
+        } else {
+            tune_changes(&cur_model, &cur_effort, &cur_mode, &next_model, &next_effort, &next_mode)
+        };
+        if body.is_empty() {
             self.close_tune_sheet(cx);
             return;
         }
@@ -1802,19 +1808,11 @@ impl SeimeiApp {
         self.spawn_call(
             cx,
             async move {
-                if !thread {
-                    return c.worker_tune(&tid, Value::Object(body)).await.map_err(|e| e.to_string());
+                if thread {
+                    c.thread_tune(&tid, Value::Object(body)).await.map_err(|e| e.to_string())
+                } else {
+                    c.worker_tune(&tid, Value::Object(body)).await.map_err(|e| e.to_string())
                 }
-                let mut merged = json!({});
-                if !body.is_empty() {
-                    let r = c.thread_tune(&tid, Value::Object(body)).await.map_err(|e| e.to_string())?;
-                    merge_json_object(&mut merged, r);
-                }
-                if mode_changed {
-                    let r = c.thread_mode(&tid, &next_mode).await.map_err(|e| e.to_string())?;
-                    merge_json_object(&mut merged, r);
-                }
-                Ok::<_, String>(merged)
             },
             move |app, res, cx| app.apply_tune_result(res, &id, thread, cx),
         );
@@ -1968,18 +1966,6 @@ impl SeimeiApp {
                     app.show_summary_error(e, cx);
                 }
             }
-        });
-    }
-
-    pub fn compact_thread(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(c) = self.client.clone() else { return };
-        self.spawn_call(cx, async move { c.thread_compact(&id).await }, move |app, res, cx| match res {
-            Ok(v) => {
-                app.state.sheet = None;
-                let msg = v["text"].as_str().unwrap_or("Compacting context now.").to_string();
-                app.show_snack(msg, None, cx);
-            }
-            Err(e) => app.show_snack(e, None, cx),
         });
     }
 

@@ -661,15 +661,6 @@ impl SeimeiApp {
         }
     }
 
-    /// Settles an open shikigami asking card via `POST /api/workers/<id>/settle`
-    pub(crate) fn settle_worker_card(&mut self, wid: String, cx: &mut Context<Self>) {
-        let Some(c) = self.client.clone() else { return };
-        self.spawn_call(cx, async move { c.worker_settle(&wid).await }, |app, res, cx| match res {
-            Ok(_) => app.show_snack("Marked done".into(), None, cx),
-            Err(e) => app.show_snack(format!("Couldn't mark done: {e}"), None, cx),
-        });
-    }
-
     // -----------------------------------------------------------------------
     // Slash commands
     // -----------------------------------------------------------------------

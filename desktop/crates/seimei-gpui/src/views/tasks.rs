@@ -410,7 +410,7 @@ fn tasks_view_seg(
         move |app, _, _, cx| {
             app.state.tasks_view = view.into();
             app.prefs.tasks_view = view.into();
-            seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+            app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
             if view == "watches" {
                 app.refresh_watches(cx);
             }
@@ -435,8 +435,7 @@ fn tasks_placeholder(switcher: Div, title: &str, subtitle: &str, t: &SeimeiTheme
 
 fn centered_status(msg: &str, py: f32, t: &SeimeiTheme) -> Div {
     div()
-        .w_full()
-        .py(px(py))
+        .full_py(py)
         .flex()
         .justify_center()
         .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg.to_string()))
@@ -507,8 +506,7 @@ fn board_nav_card(
     let press = state_layer_press(t.text, t.container);
     let mut card = div()
         .id(id)
-        .w_full()
-        .mt(px(16.0))
+        .full_mt(16.0)
         .row_box(64.0, 16.0, 12.0)
         .rounded_tl(px(M3Shape::LG_INC))
         .rounded_tr(px(M3Shape::LG_INC))
@@ -523,8 +521,7 @@ fn board_nav_card(
     }
     card.child(
         div()
-            .fill()
-            .col_gap(2.0)
+            .fill_gap(2.0)
             .child(title)
             .child(M3Type::BODY_MD.apply(div().text_color(t.text_3).truncate()).child(subtitle)),
     )
@@ -566,14 +563,19 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
             {
                 div()
                     .w_full()
-                    .py(px(48.0))
-                    .px(px(24.0))
-                    .col_center_gap(12.0)
-                    .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
-                    .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                    .col()
+                    .child(switcher)
                     .child(
-                        tonal_pill("tasks-retry", "Retry", t)
-                            .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
+                        div()
+                            .full_py(48.0)
+                            .px(px(24.0))
+                            .col_center_gap(12.0)
+                            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
+                            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                            .child(
+                                tonal_pill("tasks-retry", "Retry", t)
+                                    .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -660,8 +662,7 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
         );
         col = col.child(
             div()
-                .w_full()
-                .mt(px(16.0))
+                .full_mt(16.0)
                 .pad_xy(16.0, 12.0)
                 .min_h(px(68.0))
                 .rounded_bg(M3Shape::XL, t.ok_container)
@@ -925,10 +926,8 @@ fn flatten_board_rows<'a>(
 fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let total = rows.len();
-    let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
     let reduced = is_reduced_motion();
-
-    for (idx, row_item) in rows.into_iter().enumerate() {
+    div().w_full().flex().flex_col().gap(px(2.0)).children(rows.into_iter().enumerate().map(|(idx, row_item)| {
         match row_item {
             BoardRowItem::ProjectHeader { name, live_len, summary_parts, open, idx_tag } => {
                 let name_click = name.clone();
@@ -941,8 +940,7 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
                     }))
                     .child(
                         div()
-                            .fill()
-                            .col_gap(2.0)
+                            .fill_gap(2.0)
                             .child(
                                 M3Type::TITLE_MD
                                     .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate())
@@ -958,10 +956,8 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
                         div()
                             .flex_none()
                             .min_w(px(24.0))
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded_full()
-                            .bg(t.container_highest)
+                            .size_h_px(24.0, 8.0)
+                            .full_bg(t.container_highest)
                             .font(tabular_font())
                             .text_color(t.text_2)
                             .text_size(px(12.0))
@@ -981,15 +977,13 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
                 if !reduced {
                     hdr = hdr.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                 }
-                grp = grp.child(hdr);
+                hdr
             }
             BoardRowItem::DoneFold { name, done_count, shown, idx_tag } => {
                 let done_name = name.clone();
                 let label = if shown { "Hide done".to_string() } else { format!("{done_count} done") };
                 let mut fold = group_card(format!("tfold-{idx_tag}"), idx, total, t.container_high, t)
-                    .min_h(px(48.0))
-                    .pl(px(24.0))
-                    .pr(px(16.0))
+                    .min_h_pl_pr(48.0, 24.0, 16.0)
                     .py(px(10.0))
                     .row_gap(16.0)
                     .text_size(px(14.0))
@@ -1006,14 +1000,13 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
                 if !reduced {
                     fold = fold.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                 }
-                grp = grp.child(fold);
+                fold
             }
             BoardRowItem::Task { item, kind, parts, run, key_prefix } => {
-                grp = grp.child(render_task_row(app, item, kind, parts, &key_prefix, idx, total, true, run, "", cx));
+                render_task_row(app, item, kind, parts, &key_prefix, idx, total, true, run, "", cx)
             }
         }
-    }
-    grp
+    }))
 }
 
 fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
@@ -1101,15 +1094,13 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let back_base_bg = t.text.with_alpha(0.0);
     let back_hover = state_layer_hover(t.text, back_base_bg);
     let header = div()
-        .w_full()
-        .min_h(px(48.0))
+        .full_min_h(48.0)
         .row_gap(8.0)
         .child(
             div()
                 .id("tarch-back")
                 .size(px(40.0))
-                .rounded_full()
-                .bg(back_base_bg)
+                .full_bg(back_base_bg)
                 .center_row()
                 .cursor_pointer()
                 .hover(move |s| s.bg(back_hover))
@@ -1129,12 +1120,10 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         );
 
     let mut search_bar = div()
-        .w_full()
-        .mt(px(8.0))
+        .full_mt(8.0)
         .min_h(px(44.0))
         .px(px(14.0))
-        .rounded_full()
-        .bg(t.container)
+        .full_bg(t.container)
         .row_gap(10.0)
         .child(icon(Icon::Search, 18.0, t.text_3))
         .child(div().flex_1().min_w_0().child(app.tasks_archive_input.clone()));
@@ -1240,8 +1229,7 @@ fn render_needs_row(
     .child(leading)
     .child(
         div()
-            .fill()
-            .col_gap(2.0)
+            .fill_gap(2.0)
             .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_warn_container).line_clamp(2)).child(title))
             .child(render_sub_parts(&parts, Some(item), false, t.on_warn_container.with_alpha(0.85), true, t)),
     );
@@ -1284,11 +1272,7 @@ fn render_running_row(
     let hover = state_layer_hover(t.text, bg);
     let reduced = is_reduced_motion();
     let mut row = group_radii(
-        div()
-            .id(ElementId::Name(SharedString::from(format!("trun-{id}-{idx}"))))
-            .w_full()
-            .row_box(64.0, 16.0, 12.0)
-            .bg(bg),
+        div().id(ElementId::Name(SharedString::from(format!("trun-{id}-{idx}")))).full_row_box(64.0, 16.0, 12.0).bg(bg),
         idx,
         total,
     )
@@ -1398,8 +1382,7 @@ fn render_task_row(
     let mut inner = group_radii(
         div()
             .id(ElementId::Name(SharedString::from(format!("trow-in-{key_prefix}-{id}-{idx}"))))
-            .w_full()
-            .row_box(if in_project { 56.0 } else { 64.0 }, 16.0, 10.0)
+            .full_row_box(if in_project { 56.0 } else { 64.0 }, 16.0, 10.0)
             .ml(px(swipe_dx))
             .bg(base_bg),
         idx,
@@ -1540,14 +1523,10 @@ mod tests {
 
     #[test]
     fn task_nav_target_links_worker() {
-        let linked = json!({ "worker": "w1", "state": "running" });
-        assert_eq!(task_nav_target(&linked), Some(TaskNavTarget::Worker("w1".into())));
-
-        let done_worker = json!({ "worker": "w1", "state": "done" });
-        assert_eq!(task_nav_target(&done_worker), Some(TaskNavTarget::Worker("w1".into())));
-
-        let unlinked = json!({ "owner": "you", "state": "open" });
-        assert_eq!(task_nav_target(&unlinked), None);
+        let nav = |v: Value| task_nav_target(&v);
+        assert_eq!(nav(json!({ "worker": "w1", "state": "running" })), Some(TaskNavTarget::Worker("w1".into())));
+        assert_eq!(nav(json!({ "worker": "w1", "state": "done" })), Some(TaskNavTarget::Worker("w1".into())));
+        assert_eq!(nav(json!({ "owner": "you", "state": "open" })), None);
     }
 
     #[test]
@@ -1562,30 +1541,13 @@ mod tests {
 
     #[test]
     fn project_partitioning_ranking_and_archive_merge_match_web() {
-        let board = json!({
-            "projects": [
-                { "name": "quiet", "paused": false }, { "name": "urgent", "paused": false },
-                { "name": "held", "paused": true }, { "name": "finished", "paused": false }
-            ],
-            "tasks": [
-                { "id": "#1", "project": "quiet", "owner": "w1", "state": "open", "pos": 1 },
-                { "id": "#2", "project": "urgent", "owner": "w2", "state": "asks", "pos": 1 },
-                { "id": "#3", "project": "held", "owner": "w3", "state": "open", "pos": 1 },
-                { "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 }
-            ],
-            "archived": 1
-        });
+        let board = json!({ "projects": [{ "name": "quiet", "paused": false }, { "name": "urgent", "paused": false }, { "name": "held", "paused": true }, { "name": "finished", "paused": false }], "tasks": [{ "id": "#1", "project": "quiet", "owner": "w1", "state": "open", "pos": 1 }, { "id": "#2", "project": "urgent", "owner": "w2", "state": "asks", "pos": 1 }, { "id": "#3", "project": "held", "owner": "w3", "state": "open", "pos": 1 }, { "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 }], "archived": 1 });
         let (active, held, gone) = build_project_buckets(&board);
         assert_eq!(active.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["urgent", "quiet"]);
         assert_eq!(held.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["held"]);
         assert_eq!(gone, vec!["finished"]);
 
-        let archive = json!({
-            "tasks": [
-                { "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 },
-                { "id": "#5", "project": "old", "owner": "w1", "state": "done", "done_at": 100.0 }
-            ]
-        });
+        let archive = json!({ "tasks": [{ "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 }, { "id": "#5", "project": "old", "owner": "w1", "state": "done", "done_at": 100.0 }] });
         let merged = merge_archive_tasks(Some(&board), Some(&archive));
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0]["id"], "#4");

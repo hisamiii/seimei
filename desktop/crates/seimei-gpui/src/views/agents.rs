@@ -536,7 +536,7 @@ fn render_agent_row(
     .cursor_pointer()
     .hover(move |s| {
         let s = s.bg(hover_bg);
-        if reduced { s } else { s.rounded(px(M3Shape::LG)) }
+        if reduced { s } else { s.rounded(px(M3Shape::MD)) }
     })
     .active(move |s| s.bg(press_bg))
     .on_click(cx.listener(move |app, _, _, cx| {
@@ -937,9 +937,7 @@ fn build_detail_timeline(events: &[EventRecord], now: f64) -> Vec<DetailTimeline
         }
         // `update` and `reasoning` both fold into the collapsible Activity block as
         // thought steps, matching web/chat.js Renderer.add() which treats them
-        // identically (`ev.type === 'update' || ev.type === 'reasoning'`). Without
-        // `update` here, acp:vibe worker JSONL `{"type":"update","text":...}` blocks
-        // rendered as normal message rows instead of hiding in the dropdown.
+        // identically (`ev.type === 'update' || ev.type === 'reasoning'`).
         if matches!(ev.kind.as_str(), "tool" | "tool_use" | "reasoning" | "update") {
             if pending_key.is_empty() {
                 pending_key = format!("act-{}", event_stable_key(ev, idx));
@@ -2559,8 +2557,7 @@ mod tests {
 
     #[test]
     fn build_detail_timeline_folds_update_events_into_activity_thoughts() {
-        // acp:vibe worker JSONL emits {"type":"update","text":...} thinking blocks.
-        // These must fold into the collapsible Activity group, not render as messages.
+        // Update events fold into the collapsible Activity group instead of rendering as messages.
         let events = vec![
             ev(json!({"id": 1, "t": 100.0, "type": "user", "text": "do the thing"})),
             ev(json!({"id": 2, "t": 101.0, "type": "update", "text": "reading files"})),

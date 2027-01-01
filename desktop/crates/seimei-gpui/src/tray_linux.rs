@@ -12,7 +12,7 @@ use zbus::fdo::DBusProxy;
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::host_daemon::{GpuiHost, HostSettings, TRAY_ICON_PNG};
+use crate::host_daemon::{GpuiHost, TRAY_ICON_PNG};
 use crate::runtime::AppRuntime;
 
 const SNI_PATH: &str = "/StatusNotifierItem";
@@ -25,8 +25,6 @@ const ID_ROOT: i32 = 0;
 const ID_STATE: i32 = 1;
 const ID_OPEN: i32 = 2;
 const ID_SEP1: i32 = 3;
-const ID_CONTROL: i32 = 4;
-const ID_COMMANDS: i32 = 5;
 const ID_LOGIN: i32 = 6;
 const ID_SEP2: i32 = 7;
 const ID_STOP: i32 = 8;
@@ -109,8 +107,6 @@ fn item_props(id: i32, host: &GpuiHost) -> Option<MenuProps> {
             m.insert("type".into(), owned_str("separator"));
             m
         }
-        ID_CONTROL => toggle_item("Allow control", host.settings().control),
-        ID_COMMANDS => toggle_item("Allow commands", host.settings().commands),
         ID_LOGIN => toggle_item("Start at login", host.autostart()),
         ID_STOP => menu_item("Stop the agent", true),
         ID_UNPAIR => menu_item("Unpair", true),
@@ -124,8 +120,7 @@ fn build_layout(parent_id: i32, recursion_depth: i32, property_names: &[String],
     if parent_id != ID_ROOT || recursion_depth == 0 {
         return (parent_id, props, Vec::new());
     }
-    let child_ids =
-        [ID_STATE, ID_OPEN, ID_SEP1, ID_CONTROL, ID_COMMANDS, ID_LOGIN, ID_SEP2, ID_STOP, ID_UNPAIR, ID_QUIT];
+    let child_ids = [ID_STATE, ID_OPEN, ID_SEP1, ID_LOGIN, ID_SEP2, ID_STOP, ID_UNPAIR, ID_QUIT];
     let children = child_ids
         .into_iter()
         .filter_map(|cid| {
@@ -142,16 +137,6 @@ fn dispatch_menu_click(id: i32, host: &Arc<GpuiHost>, rt: &Arc<AppRuntime>) -> b
         ID_OPEN => {
             host.request_show();
             false
-        }
-        ID_CONTROL => {
-            let next = !host.settings().control;
-            host.set_control(next);
-            true
-        }
-        ID_COMMANDS => {
-            let next = !host.settings().commands;
-            host.set_commands(next);
-            true
         }
         ID_LOGIN => {
             let next = !host.autostart();
@@ -440,7 +425,6 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
 
         let mut last_brand = host.brand();
         let mut last_text = host.indicator_text();
-        let mut last_settings: HostSettings = host.settings();
         let mut last_autostart = host.autostart();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -453,11 +437,10 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
                     }
                     let brand = host.brand();
                     let text = host.indicator_text();
-                    let settings = host.settings();
                     let autostart = host.autostart();
                     let brand_changed = brand != last_brand;
                     let text_changed = text != last_text;
-                    let toggles_changed = settings != last_settings || autostart != last_autostart;
+                    let toggles_changed = autostart != last_autostart;
 
                     if (brand_changed || text_changed)
                         && let Ok(iface) = conn.object_server().interface::<_, StatusNotifierItem>(SNI_PATH).await
@@ -472,7 +455,6 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
                     if brand_changed || text_changed || toggles_changed {
                         last_brand = brand;
                         last_text = text;
-                        last_settings = settings;
                         last_autostart = autostart;
                         let rev = revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                         if let Ok(iface) = conn.object_server().interface::<_, DbusMenu>(MENU_PATH).await {
@@ -531,34 +513,27 @@ mod tests {
         let (id, props, children) = build_layout(ID_ROOT, -1, &[], &host);
         assert_eq!(id, ID_ROOT);
         assert!(props.contains_key("children-display"));
-        assert_eq!(children.len(), 10);
+        assert_eq!(children.len(), 8);
         let state = item_props(ID_STATE, &host).unwrap();
         assert_eq!(state.get("enabled"), Some(&owned_bool(false)));
         assert_eq!(state.get("label"), Some(&owned_str("kuro: not paired")));
         let open = item_props(ID_OPEN, &host).unwrap();
         assert_eq!(open.get("label"), Some(&owned_str("Open kuro")));
-        let control = item_props(ID_CONTROL, &host).unwrap();
-        assert_eq!(control.get("toggle-type"), Some(&owned_str("checkmark")));
-        assert_eq!(control.get("toggle-state"), Some(&owned_i32(1)));
-        let commands = item_props(ID_COMMANDS, &host).unwrap();
-        assert_eq!(commands.get("toggle-state"), Some(&owned_i32(0)));
+        let login = item_props(ID_LOGIN, &host).unwrap();
+        assert_eq!(login.get("toggle-type"), Some(&owned_str("checkmark")));
         let sep = item_props(ID_SEP1, &host).unwrap();
         assert_eq!(sep.get("type"), Some(&owned_str("separator")));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn menu_clicks_toggle_host_settings_and_emit_events() {
+    fn menu_clicks_emit_events_and_toggle_autostart() {
         let dir = temp_dir("clicks");
         let host = GpuiHost::new_isolated(dir.clone());
         let rt = Arc::new(AppRuntime::boot(dir.join("media")));
         let mut rx = host.subscribe();
-        assert!(host.settings().control);
-        assert!(dispatch_menu_click(ID_CONTROL, &host, &rt));
-        assert!(!host.settings().control);
-        assert!(!host.settings().commands);
-        assert!(dispatch_menu_click(ID_COMMANDS, &host, &rt));
-        assert!(host.settings().commands);
+        assert!(dispatch_menu_click(ID_LOGIN, &host, &rt));
+        assert!(dispatch_menu_click(ID_LOGIN, &host, &rt));
         assert!(!dispatch_menu_click(ID_OPEN, &host, &rt));
         assert!(!dispatch_menu_click(ID_QUIT, &host, &rt));
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();

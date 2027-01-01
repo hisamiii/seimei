@@ -68,12 +68,8 @@ pub fn icon_tile_round(ic: Icon, icon_size: f32, tile_size: f32, bg: Hsla, fg: H
 /// Key-value fact row: fixed-width label column + flexible value (mono or tabular).
 /// Matches `dl.kv` rows in detail_info and the facts list in usage session detail.
 pub fn kv_row(label: &'static str, value: String, is_mono: bool, t: &SeimeiTheme) -> Div {
-    let mut val_el = M3Type::BODY_MD.apply(div().flex_1().min_w_0().text_color(t.text)).child(value);
-    if is_mono {
-        val_el = val_el.font(mono_font()).text_size(px(12.5));
-    } else {
-        val_el = val_el.font(tabular_font());
-    }
+    let val_el = M3Type::BODY_MD.apply(div().fill().text_color(t.text)).child(value);
+    let val_el = if is_mono { val_el.font(mono_font()).text_size(px(12.5)) } else { val_el.font(tabular_font()) };
     div()
         .w_full()
         .flex()
@@ -103,26 +99,17 @@ pub fn group_radii(el: gpui::Stateful<Div>, index: usize, count: usize) -> gpui:
 pub fn disabled_pill(id: &'static str, label: impl Into<String>, t: &SeimeiTheme) -> gpui::Stateful<Div> {
     div()
         .id(id)
-        .h(px(40.0))
-        .px(px(24.0))
+        .size_h_px(40.0, 24.0)
         .rounded(px(20.0))
         .bg(t.text.with_alpha(0.12))
-        .text_color(t.text.with_alpha(0.38))
-        .text_size(px(14.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .type_style(14.0, FontWeight::SEMIBOLD, t.text.with_alpha(0.38))
         .center_row()
         .child(label.into())
 }
 
 /// Form text-input wrapper: rounded MD box with surface_lowest bg, outline border, centered content.
 fn form_field_shell(min_h: f32, t: &SeimeiTheme) -> Div {
-    div()
-        .w_full()
-        .min_h(px(min_h))
-        .rounded(px(M3Shape::MD))
-        .bg(t.surface_lowest)
-        .border_1()
-        .border_color(t.outline_variant)
+    div().w_full().min_h(px(min_h)).rounded_bg(M3Shape::MD, t.surface_lowest).border_1().border_color(t.outline_variant)
 }
 
 pub fn form_field(content: impl IntoElement, min_h: f32, t: &SeimeiTheme) -> Div {
@@ -190,64 +177,53 @@ pub fn v_stack(gap: f32) -> Div {
     div().w_full().flex().flex_col().gap(px(gap))
 }
 
+macro_rules! layout_methods {
+    ($($name:ident($($arg:ident: $ty:ty),*) => [$($m:ident($($a:expr),*)),*];)+) => {
+        $(fn $name(self $(, $arg: $ty)*) -> Self { self$(.$m($($a),*))* })+
+    };
+}
+
 /// Common flex layout combinations shared by view rows and stacks.
 pub trait LayoutExt: Styled + Sized {
-    fn col(self) -> Self {
-        self.flex().flex_col()
+    layout_methods! {
+        col() => [flex(), flex_col()];
+        col_gap(gap: f32) => [col(), gap(px(gap))];
+        col_items_end() => [col(), items_end()];
+        col_center_gap(gap: f32) => [col(), items_center(), gap(px(gap))];
+        row() => [flex(), items_center()];
+        row_gap(gap: f32) => [row(), gap(px(gap))];
+        center_row() => [row(), justify_center()];
+        between() => [row(), justify_between()];
+        between_gap(gap: f32) => [between(), gap(px(gap))];
+        baseline_gap(gap: f32) => [flex(), items_baseline(), gap(px(gap))];
+        baseline_between(gap: f32) => [flex(), items_baseline(), justify_between(), gap(px(gap))];
+        end_between_gap(gap: f32) => [flex(), items_end(), justify_between(), gap(px(gap))];
+        fill() => [flex_1(), min_w_0()];
+        pad_xy(x: f32, y: f32) => [px(px(x)), py(px(y))];
+        row_box(min_h: f32, x: f32, y: f32) => [min_h(px(min_h)), pad_xy(x, y)];
+        card_box(x: f32, y: f32, radius: f32, bg: Hsla) => [pad_xy(x, y), rounded(px(radius)), bg(bg)];
+        rounded_bg(radius: f32, bg: Hsla) => [rounded(px(radius)), bg(bg)];
+        caption(color: Hsla) => [text_size(px(12.0)), line_height(px(16.0)), text_color(color)];
+        type_style(size: f32, weight: FontWeight, color: Hsla) => [text_size(px(size)), font_weight(weight), text_color(color)];
+        full_py(y: f32) => [w_full(), py(px(y))];
+        full_mt(mt: f32) => [w_full(), mt(px(mt))];
+        full_px(x: f32) => [w_full(), px(px(x))];
+        full_min_h(h: f32) => [w_full(), min_h(px(h))];
+        full_bg(bg: Hsla) => [rounded_full(), bg(bg)];
+        fill_gap(gap: f32) => [fill(), col_gap(gap)];
+        fill_col_stack() => [fill(), col()];
+        min_h_pl_pr(h: f32, pl: f32, pr: f32) => [min_h(px(h)), pl(px(pl)), pr(px(pr))];
+        border_top(color: Hsla) => [border_t_1(), border_color(color)];
+        full_end_between(gap: f32) => [w_full(), end_between_gap(gap)];
+        full_row_box(min_h: f32, x: f32, y: f32) => [w_full(), row_box(min_h, x, y)];
+        row_pointer(gap: f32) => [row_gap(gap), cursor_pointer()];
+        size_h_px(h: f32, x: f32) => [h(px(h)), px(px(x))];
     }
-    fn col_gap(self, gap: f32) -> Self {
-        self.col().gap(px(gap))
-    }
-    fn col_items_end(self) -> Self {
-        self.col().items_end()
-    }
-    fn col_center_gap(self, gap: f32) -> Self {
-        self.col().items_center().gap(px(gap))
-    }
-    fn row(self) -> Self {
-        self.flex().items_center()
-    }
-    fn row_gap(self, gap: f32) -> Self {
-        self.row().gap(px(gap))
-    }
-    fn center_row(self) -> Self {
-        self.row().justify_center()
-    }
-    fn between(self) -> Self {
-        self.row().justify_between()
-    }
-    fn between_gap(self, gap: f32) -> Self {
-        self.between().gap(px(gap))
-    }
-    fn baseline_gap(self, gap: f32) -> Self {
-        self.flex().items_baseline().gap(px(gap))
-    }
-    fn baseline_between(self, gap: f32) -> Self {
-        self.flex().items_baseline().justify_between().gap(px(gap))
-    }
-    fn end_between_gap(self, gap: f32) -> Self {
-        self.flex().items_end().justify_between().gap(px(gap))
-    }
-    fn fill(self) -> Self {
-        self.flex_1().min_w_0()
-    }
-    fn pad_xy(self, x: f32, y: f32) -> Self {
-        self.px(px(x)).py(px(y))
-    }
-    fn row_box(self, min_h: f32, x: f32, y: f32) -> Self {
-        self.min_h(px(min_h)).pad_xy(x, y)
-    }
-    fn card_box(self, x: f32, y: f32, radius: f32, bg: Hsla) -> Self {
-        self.pad_xy(x, y).rounded(px(radius)).bg(bg)
-    }
-    fn rounded_bg(self, radius: f32, bg: Hsla) -> Self {
-        self.rounded(px(radius)).bg(bg)
-    }
-    fn caption(self, color: Hsla) -> Self {
-        self.text_size(px(12.0)).line_height(px(16.0)).text_color(color)
-    }
-    fn type_style(self, size: f32, weight: FontWeight, color: Hsla) -> Self {
-        self.text_size(px(size)).font_weight(weight).text_color(color)
+    fn hover_press(self, hover: Hsla, press: Hsla) -> Self
+    where
+        Self: InteractiveElement + StatefulInteractiveElement,
+    {
+        self.hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
     }
     fn pointer_hover_press(self, hover: Hsla, press: Hsla) -> Self
     where
@@ -324,8 +300,7 @@ pub fn settings_row(
     let reduced = crate::motion::is_reduced_motion();
     let mut row =
         group_radii(div().id(id).w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container), idx, total)
-            .row_gap(14.0)
-            .cursor_pointer()
+            .row_pointer(14.0)
             .hover(move |s| s.bg(hover))
             .child(icon(ic, 22.0, ic_col))
             .child(div().flex_1().text_size(px(16.0)).text_color(fg).child(label));
@@ -372,8 +347,7 @@ pub fn action_stack_btn(
             div()
                 .id(id)
                 .w_full()
-                .h(px(48.0))
-                .px(px(18.0))
+                .size_h_px(48.0, 18.0)
                 .rounded(px(24.0))
                 .bg(bg)
                 .text_color(fg)
@@ -834,8 +808,7 @@ mod tests {
         s.sheet = Some(ActiveSheet::ThemePicker);
         assert_eq!(topmost_overlay(&s, false), TopOverlay::Sheet);
 
-        s.sheet =
-            Some(ActiveSheet::ArtifactModal { id: "a1".into(), title: "Doc".into(), kind: "html".into(), size: 10 });
+        s.sheet = Some(ActiveSheet::ArtifactModal { id: "a".into(), title: "D".into(), kind: "h".into(), size: 0 });
         assert_eq!(topmost_overlay(&s, false), TopOverlay::Artifact);
 
         s.lightbox = Some(LightboxState::new("a.png".into(), None, "a.png".into()));
@@ -845,13 +818,14 @@ mod tests {
             Some(ActiveSheet::TableOverlay { headers: Default::default(), rows: Default::default(), zoom_pct: 100 });
         assert_eq!(topmost_overlay(&s, false), TopOverlay::TableOrChart);
 
-        s.confirm = Some(ConfirmDialog {
+        let dialog = ConfirmDialog {
             headline: "h".into(),
             body: "b".into(),
             confirm_label: "ok".into(),
             danger: false,
             action: ConfirmAction::Logout,
-        });
+        };
+        s.confirm = Some(dialog);
         assert_eq!(topmost_overlay(&s, false), TopOverlay::Confirm);
     }
 }

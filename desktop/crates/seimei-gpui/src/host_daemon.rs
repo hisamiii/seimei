@@ -27,18 +27,6 @@ pub(crate) const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icons/tray.png
 
 static GLOBAL_HOST: OnceLock<Arc<GpuiHost>> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostSettings {
-    pub control: bool,
-    pub commands: bool,
-}
-
-impl Default for HostSettings {
-    fn default() -> Self {
-        HostSettings { control: true, commands: false }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresenceState {
     pub view: String,
@@ -67,7 +55,6 @@ pub struct GpuiHost {
     status: Mutex<String>,
     brand: Mutex<String>,
     note: Mutex<Option<String>>,
-    settings: Mutex<HostSettings>,
     presence_tx: watch::Sender<PresenceState>,
     events_tx: broadcast::Sender<HostEvent>,
     shutdown_flag: AtomicBool,
@@ -101,7 +88,6 @@ impl GpuiHost {
             status: Mutex::new(UNPAIRED.into()),
             brand: Mutex::new(initial_brand),
             note: Mutex::new(None),
-            settings: Mutex::new(HostSettings::default()),
             presence_tx,
             events_tx,
             shutdown_flag: AtomicBool::new(false),
@@ -122,18 +108,6 @@ impl GpuiHost {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::SeqCst)
-    }
-
-    pub fn settings(&self) -> HostSettings {
-        *self.settings.lock().unwrap()
-    }
-
-    pub fn set_control(&self, on: bool) {
-        self.settings.lock().unwrap().control = on;
-    }
-
-    pub fn set_commands(&self, on: bool) {
-        self.settings.lock().unwrap().commands = on;
     }
 
     pub fn indicator_text(&self) -> String {

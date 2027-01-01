@@ -202,6 +202,7 @@ impl Server {
     pub fn new(base: &str) -> Server {
         let http = reqwest::Client::builder()
             .user_agent(AGENT)
+            .default_headers(crate::api::desktop_default_headers())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
@@ -438,6 +439,24 @@ mod tests {
         forget(&dir);
         assert!(load(&dir).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_sends_desktop_client_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").await;
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+        });
+        let server = Server::new(&format!("http://{addr}"));
+        assert_eq!(server.send("api/hello", None, None).await.unwrap()["ok"], true);
+        assert!(rx.await.unwrap().to_ascii_lowercase().contains("x-seimei-client: desktop\r\n"));
     }
 
     #[test]

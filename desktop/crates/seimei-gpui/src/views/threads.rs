@@ -322,7 +322,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
         .cursor_pointer()
         .hover(move |s| {
             let s = s.bg(hover_bg);
-            if reduced { s } else { s.rounded(px(M3Shape::LG)) }
+            if reduced { s } else { s.rounded(px(M3Shape::MD)) }
         })
         .active(move |s| s.bg(press_bg))
         .on_click(cx.listener(move |app, _, _, cx| app.open_thread_detail(tid.clone(), cx)))
@@ -500,7 +500,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                     let mut sorted: Vec<String> = app.state.closed_thread_groups.iter().cloned().collect();
                     sorted.sort();
                     app.prefs.closed_thread_groups = sorted;
-                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
                     cx.notify();
                 }))
                 .child(M3Type::TITLE_SM.apply(div().text_color(col)).font_weight(FontWeight::SEMIBOLD).child(label))
@@ -525,7 +525,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
 
         if archived_count > 0 {
             let n = archived_count;
-            let noun = if n == 1 { "thread" } else { "threads" };
+            let noun = if n == 1 { "project" } else { "projects" };
             body = body.child(
                 div()
                     .id("threads-open-arch")

@@ -219,7 +219,6 @@ pub enum ConfirmAction {
     ReleaseWorker(String),
     AdoptSession(u64),
     StopWorker(String),
-    DeleteThread(String),
 }
 
 #[derive(Clone, Debug)]

@@ -111,8 +111,6 @@ static AGENT_FIELDS: &[Field] = &[
     listf("efforts", "Efforts (comma-separated)", ""),
     txt("default_effort", "Default effort", ""),
     boolf("usage", "Include in Usage tab", "true"),
-    txt("account_command", "Account command", ""),
-    txt("usage_command", "Usage command", ""),
     intf("usage_timeout_secs", "Usage timeout (s)", "20"),
     intf("usage_ttl_secs", "Usage cache TTL (s)", "120"),
 ];
@@ -371,6 +369,14 @@ fn field_form_value(f: &Field, raw: Option<&Value>) -> Value {
     }
 }
 
+fn keep_agent_extras(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
+    for (k, v) in src {
+        if k != "name" && !AGENT_FIELDS.iter().any(|f| f.key == k) {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 /// Converts the server's `GET /api/config` effective JSON into the editable form draft.
 pub(crate) fn make_form_draft(cfg: &Value) -> Value {
     let mut d = cfg.clone();
@@ -397,6 +403,9 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
             a.insert("name".into(), json!(name));
             for f in AGENT_FIELDS {
                 a.insert(f.key.to_string(), field_form_value(f, src.get(f.key)));
+            }
+            if let Some(src) = src.as_object() {
+                keep_agent_extras(src, &mut a);
             }
             agents.push(Value::Object(a));
         }
@@ -454,6 +463,9 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
             let mut obj = Map::new();
             for f in AGENT_FIELDS {
                 obj.insert(f.key.to_string(), parse_field(f, &a[f.key], &format!("agents.{name}"))?);
+            }
+            if let Some(src) = a.as_object() {
+                keep_agent_extras(src, &mut obj);
             }
             agents.insert(name.to_string(), Value::Object(obj));
         }
@@ -1353,6 +1365,47 @@ enabled = ["desktop", "watch"]
         let toml_str = toml_edit::ser::to_string_pretty(&filtered).unwrap();
         let parsed: Value = toml_edit::de::from_str(&toml_str).unwrap();
         assert_eq!(parsed["agents"]["codex"]["args"], json!(["", "empty", "--fast"]));
+    }
+
+    #[test]
+    fn agent_hidden_cmd_fields_are_preserved_without_empty_strings() {
+        let cfg = json!({
+            "agents": {
+                "custom": {
+                    "command": "dsh",
+                    "args": ["--acp"],
+                    "protocol": "acp",
+                    "account_command": ["/bin/account", "--json"],
+                    "usage_command": ["/bin/usage", "--json"]
+                },
+                "plain": { "command": "dsh", "args": ["--acp"], "protocol": "acp" }
+            }
+        });
+        let draft = make_form_draft(&cfg);
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        let agents = payload["config"]["agents"].as_object().unwrap();
+        assert_eq!(agents["custom"]["account_command"], json!(["/bin/account", "--json"]));
+        assert_eq!(agents["custom"]["usage_command"], json!(["/bin/usage", "--json"]));
+        assert!(agents["plain"].get("account_command").is_none());
+        assert!(agents["plain"].get("usage_command").is_none());
+        let valid_cmd = |v: &Value| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())),
+            _ => false,
+        };
+        for agent in agents.values() {
+            for key in ["account_command", "usage_command"] {
+                if let Some(v) = agent.get(key) {
+                    assert!(valid_cmd(v), "{key} must be a non-empty string or array");
+                }
+            }
+        }
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        let parsed = toml_to_draft(&toml_text, &cfg);
+        assert_eq!(
+            draft_to_payload(&parsed).unwrap()["config"]["agents"]["custom"]["usage_command"],
+            json!(["/bin/usage", "--json"])
+        );
     }
 
     #[test]

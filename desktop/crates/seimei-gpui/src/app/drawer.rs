@@ -54,7 +54,7 @@ pub fn scroll_active_tab_to_rest(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp
 }
 
 fn handle_nav_tab_click(app: &mut SeimeiApp, tab: Tab, cx: &mut Context<SeimeiApp>) {
-    if app.state.tab == tab && app.state.detail.is_none() {
+    if app.state.tab == tab && app.state.detail.is_none() && (tab != Tab::Chat || app.state.lane == ChatLane::Chat) {
         app.state.drawer_open = false;
         scroll_active_tab_to_rest(app, cx);
     } else {
@@ -247,20 +247,14 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         drawer_item("nav-trajectory", traj_on, t)
             .child(icon(Icon::Clock, 22.0, if traj_on { t.on_primary_container } else { t.text_3 }))
             .child(div().flex_1().truncate().child("Trajectory"))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.navigate_tab(Tab::Chat, cx);
-                app.set_lane(ChatLane::Trajectory, cx);
-            })),
+            .on_click(cx.listener(|app, _, _, cx| app.navigate_chat_lane(ChatLane::Trajectory, cx))),
     );
     let tasks_on = tab == Tab::Chat && app.state.lane == ChatLane::Tasks && !has_open_page;
     list = list.child(
         drawer_item("nav-tasks", tasks_on, t)
             .child(icon(Icon::List, 22.0, if tasks_on { t.on_primary_container } else { t.text_3 }))
             .child(div().flex_1().truncate().child("Tasks"))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.navigate_tab(Tab::Chat, cx);
-                app.set_lane(ChatLane::Tasks, cx);
-            })),
+            .on_click(cx.listener(|app, _, _, cx| app.navigate_chat_lane(ChatLane::Tasks, cx))),
     );
 
     // Search item (messages and files are compact filter segments inside Search).
