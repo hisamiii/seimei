@@ -330,7 +330,7 @@ struct DrawerSheet: View {
 
     @ViewBuilder
     private var threadsSection: some View {
-        sectionHeader("Projects", count: projectCount, selected: model.destination == .projects && model.navPath.isEmpty) { select(.projects) }
+        sectionHeader("Projects", icon: "folder", count: projectCount, selected: model.destination == .projects && model.navPath.isEmpty) { select(.projects) }
         ForEach(recentThreads) { th in
             drawerItem(
                 label: th.name, sub: th.busy ? (th.doing.isEmpty ? "Working\u{2026}" : th.doing) : "",
@@ -344,7 +344,7 @@ struct DrawerSheet: View {
 
     @ViewBuilder
     private var agentsSection: some View {
-        sectionHeader("Agents", count: agentCount, selected: model.destination == .agents && model.navPath.isEmpty) { select(.agents) }
+        sectionHeader("Agents", icon: "person.2", count: agentCount, selected: model.destination == .agents && model.navPath.isEmpty) { select(.agents) }
         ForEach(recentAgents) { agent in
             let isSelected: Bool = switch agent {
             case .worker(let w): model.navPath.last == .worker(w.id)
@@ -379,9 +379,10 @@ struct DrawerSheet: View {
     private func select(_ dest: Destination) { withAnimation(Motion.snappy) { model.navigate(to: dest) }; close() }
     private var drawerRule: some View { Rectangle().fill(t.containerHighest).frame(height: 1).padding(.horizontal, 14).padding(.vertical, 6) }
 
-    private func sectionHeader(_ label: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func sectionHeader(_ label: String, icon: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(selected ? t.primary : t.text2).frame(width: 18)
                 Text(label).font(.footnote.weight(.semibold)).foregroundStyle(selected ? t.primary : t.text2)
                 Spacer(minLength: 8)
                 Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(selected ? t.primary : t.text3)
