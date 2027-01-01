@@ -956,6 +956,7 @@ pub fn router(app: Arc<App>) -> Router {
             if let Some(t) = a.theme_api() { out["theme"] = t; }
             ok(out)
         }))
+        .route("/api/harnesses/{id}/accounts", get(harness_accounts))
         .route("/api/auth/me", get(|State(a): Shared| async move {
             let mut out = json!({"auth": a.auth.is_some(), "passkeys": a.auth.as_ref().map_or(0, |x| x.passkeys().len()), "name": a.brand});
             if let Some(t) = a.theme_api() { out["theme"] = t; }
@@ -1352,19 +1353,30 @@ fn validate_push_sub(app: &App, ep: &Value, p256: &Value, ak: &Value, err: &'sta
 }
 async fn devices_push_set(State(app): Shared, PhoneDevice(dev): PhoneDevice, JsonObj(b): JsonObj) -> ApiResult {
     let mut out = json!({"ok": true});
-    let rec = if let Some(up) = b.get("up").filter(|v| v.is_object()) {
+    let rec = if flag(&b["clear"]) || flag(&b["off"]) {
+        None
+    } else if let Some(apns) = b.get("apns") {
+        let tok = apns.as_str().map(str::trim).unwrap_or("").to_ascii_lowercase();
+        if !push_mod::Apns::valid_token(&tok) {
+            return Err(ApiError::bad("invalid apns token"));
+        }
+        Some(json!({"apns": tok, "sandbox": flag(&b["sandbox"])}))
+    } else if let Some(up) = b.get("up").filter(|v| v.is_object()) {
         Some(validate_push_sub(&app, &up["endpoint"], &up["p256dh"], &up["auth"], "not a push endpoint")?)
     } else if b["ws"] == true || b["ws"].as_i64().is_some_and(|n| n != 0) {
         let s = token_urlsafe(32);
         out["ws"] = json!(s);
         Some(json!({"ws": push_mod::secret_hash(&s)}))
-    } else {
+    } else if b.get("token").is_some() {
         Some(json!(cut(&as_text(&b["token"]), 4096))).filter(|t| t != "")
+    } else {
+        return Err(ApiError::bad("expected apns, token, up, ws, or clear"));
     };
     if !rec.as_ref().is_some_and(|r| r.get("ws").is_some()) {
         app.push.stream.drop_device(&dev);
     }
     auth(&app).set_push(&dev, rec.clone());
+    out["way"] = json!(rec.as_ref().map(Push::way));
     out["sending"] = json!(rec.as_ref().is_some_and(|r| app.push.can_send(r)));
     Ok(ok(out))
 }
@@ -1421,6 +1433,48 @@ async fn config_put(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj)
     (out["ok"], out["restart_required"], out["changed"]) =
         (json!(true), json!(saved.restart_required), json!(saved.changed));
     Ok(ok(out))
+}
+
+async fn harness_accounts(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let id = seimei_core::harness::canonical_id(&id).to_string();
+    let reg = app.pool.registry();
+    let Some(entry) = reg.get(&id) else {
+        return Err(ApiError::not_found());
+    };
+    let Some(cmd) = entry.account_command.clone() else {
+        return Ok(ok(json!({"accounts": []})));
+    };
+    let run = tokio::process::Command::new(&cmd).args(["list", "--json"]).kill_on_drop(true).output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), run).await else {
+        return Ok(ok(json!({"accounts": []})));
+    };
+    if !out.status.success() {
+        return Ok(ok(json!({"accounts": []})));
+    }
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let rows = parsed.as_array().cloned().or_else(|| parsed["accounts"].as_array().cloned()).unwrap_or_default();
+    let accounts: Vec<Value> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let (id, label) = match row {
+                Value::String(s) => (s, String::new()),
+                Value::Object(o) => {
+                    let id = o.get("id").or_else(|| o.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+                    let label =
+                        o.get("label").or_else(|| o.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+                    (id, label)
+                }
+                _ => return None,
+            };
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let label = if label.trim().is_empty() { id } else { label.trim() };
+            Some(json!({"id": id, "label": label}))
+        })
+        .collect();
+    Ok(ok(json!({"accounts": accounts})))
 }
 async fn theme_set(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let seed = as_text(&b["seed"]).trim().to_ascii_lowercase();
@@ -2104,6 +2158,14 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
                     effort: Some(eff),
                     context: if contexts.contains(&"256k") { "256k" } else { contexts[0] }.into(),
                     harness,
+                    account: item["account"].as_str().or_else(|| b["account"].as_str()).map(String::from),
+                    parent_id: item["parent_id"].as_str().or_else(|| b["parent_id"].as_str()).map(String::from),
+                    thread_id: item["thread_id"]
+                        .as_str()
+                        .or_else(|| b["thread_id"].as_str())
+                        .map(String::from)
+                        .or_else(|| Some(w.id.clone())),
+                    project: item["project"].as_str().or_else(|| b["project"].as_str()).map(String::from),
                     workspace_id: Some(w.id.clone()),
                     cohort: item["cohort"].as_str().or_else(|| b["cohort"].as_str()).map(String::from),
                     arrival: item["arrival"].as_str().or_else(|| b["arrival"].as_str()).map(String::from),

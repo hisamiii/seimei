@@ -10,11 +10,12 @@ Legacy `acp:<name>` strings in existing `config.toml`, persisted state files, or
 
 ### Endpoints
 
-Three HTTP routes expose the structured harness registry to clients.
+Four HTTP routes expose the structured harness registry and account cascade to clients.
 
 - `GET /api/hello`: returns `{"seimei": 1, "name": "...", "harnesses": <Harnesses>, "theme"?: ...}`.
 - `GET /api/history`: includes `"harnesses": <Harnesses>` alongside `"state"`, `"workers"`, and `"threads"`.
 - `GET /api/state`: returns `{"state": <State>, "harnesses": <Harnesses>, "panels": [<Panel>, ...], "workers": [...], "threads": {...}}`.
+- `GET /api/harnesses/{id}/accounts`: runs `account_command list --json` for a harness with `capabilities.account` and returns `{"accounts": [{"id": "...", "label": "..."}]}`. An empty list is returned when the harness has no helper or the helper fails.
 
 ### `Harnesses` JSON shape
 
@@ -60,6 +61,8 @@ Each `[agents.<name>]` table registers one external harness in `HarnessRegistry`
 - `efforts`, `default_effort`: optional selectable and default reasoning efforts.
 - `usage`, `usage_command`, `usage_timeout_secs`, `usage_ttl_secs`: declarative quota polling.
 - `account_command`: optional account pool helper.
+
+Harness pickers address entries by bare `<name>` and normalize legacy `acp:<name>` silently. Transport `protocol` is hidden from pickers and shown only inside a collapsible Transport fold in server configuration.
 
 ## Declarative Plugin UI Panels (`/api/panels`)
 
@@ -120,6 +123,26 @@ Empty `sections`, `items`, and `actions` arrays are omitted from serialized JSON
 | `"ask"` | `default` | Prompts on worker edits and shell commands. |
 
 `[approvals] deny_paths` and seimei's built-in secret path rules are always enforced in every mode, including `"auto"` and `"bypass"`. Legacy `[approvals] shikigami` remains supported when `[workers] permissions` is unset.
+
+## Grouped Agents and Spawn Fields
+
+Agent rows and spawn requests carry optional hierarchy and view fields without breaking older clients.
+
+- Worker records expose `role`, `parent_id`, `thread_id`, `project`, `account`, `quiet`, `card`, `doing`, `summary`, `question`, and `workspace_name` alongside the existing state fields.
+- `POST /api/threads/{id}/shikigami` and the summon tools accept optional `account`, `parent_id`, `thread_id`, `project`, and `role` (`build`, `gate`, or `lead`).
+- The `Lead -> Children` model stays at one sub-level: rows with `parent_id` nest under their lead; deeper descendants roll into the lead row.
+- Group headers derive static counts from `state`, `card`, and failed flags: ask or blocked first, failed second, running third, idle fourth, done last.
+- Multi-select actions reuse existing endpoints: `POST /api/workers/{id}/stop`, `POST /api/sessions/{pid}/stop`, `POST /api/workers/{id}/tune` with `{"quiet": true|false}` (and `model`, `effort`, `mode`), and `POST /api/workers/{id}/send` with retry text.
+
+## APNs Push Registration
+
+Phone push supports Web Push, FCM, WebSocket relay, and APNs delivery through the same device endpoint.
+
+- `POST /api/devices/push` with `{"apns": "<hex token>", "sandbox": true|false}` stores a lowercase APNs token record. Tokens must be 32 to 512 even-length hex characters.
+- `{"clear": true}` or `{"off": true}` removes the push record. Unknown or empty payloads return `400` and never clear an existing record.
+- `GET /api/devices/push` reports `way` (`apns`, `up`, `fcm`, or `ws`) and `sending`.
+- `POST /api/devices/push/test` returns `409` until the device registers a push record.
+- Server APNs config lives next to the FCM key (`apns/config.json` under the same state root, or `apns.json`) with `key_id`, `team_id`, `bundle_id`, and `private_key` or `key_path`. Delivery uses HTTP/2 with an ES256 provider JWT.
 
 ## Declarative Voice, Notification Sinks, and Event Hooks
 

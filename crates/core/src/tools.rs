@@ -273,6 +273,8 @@ fn parse_summon_item(
             .unwrap_or_default(),
         harness,
         account: a["account"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        parent_id: a["parent_id"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        thread_id: a["thread_id"].as_str().filter(|s| !s.is_empty()).map(String::from),
         project: a["project"].as_str().filter(|s| !s.is_empty()).map(String::from),
         link: a["task_id"].as_str().filter(|s| !s.is_empty()).map(String::from),
         mode: a["mode"].as_str().filter(|s| !s.is_empty()).map(String::from),

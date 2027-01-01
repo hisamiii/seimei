@@ -406,6 +406,8 @@ pub struct Summon {
     pub mode: Option<String>,
     pub harness: Option<String>,
     pub account: Option<String>,
+    pub parent_id: Option<String>,
+    pub thread_id: Option<String>,
     pub worktree: Option<String>,
     pub base_ref: Option<String>,
     pub quiet: bool,
@@ -510,6 +512,12 @@ pub struct Record {
     pub timeout_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub can_message: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2535,13 +2543,7 @@ impl Pool {
         }
     }
     pub fn harnesses(&self) -> Value {
-        let reg = self.registry();
-        let list: Vec<Value> = reg
-            .entries()
-            .iter()
-            .map(|e| json!({"id": e.id, "label": e.label, "builtin": e.is_builtin(), "models": e.models, "efforts": e.efforts, "default_model": e.default_model}))
-            .collect();
-        json!({"default": self.default_harness().unwrap_or(harness::KIND), "list": list})
+        self.registry().to_json()
     }
     pub fn brand(&self) -> &str {
         self.push.get().map_or(crate::brand::DEFAULT, |p| p.brand())
@@ -2741,6 +2743,18 @@ impl Pool {
         }
         if let Some(b) = &r.blocked_reason {
             v["blocked_reason"] = json!(b);
+        }
+        if let Some(role) = &r.role {
+            v["role"] = json!(role);
+        }
+        if let Some(parent) = &r.parent_id {
+            v["parent_id"] = json!(parent);
+        }
+        if let Some(thread) = &r.thread_id {
+            v["thread_id"] = json!(thread);
+        }
+        if let Some(project) = &r.project {
+            v["project"] = json!(project);
         }
         if let Some(ws_id) = &r.workspace_id {
             v["workspace_id"] = json!(ws_id);
@@ -3799,9 +3813,9 @@ impl Pool {
             s.task = format!("{block}\n\n---\n\n{}", s.task);
         }
         if let Some(r) = s.role.as_deref()
-            && !matches!(r, "build" | "gate")
+            && !matches!(r, "build" | "gate" | "lead")
         {
-            return Err(format!("role is build or gate, not {r}"));
+            return Err(format!("role is build, gate or lead, not {r}"));
         }
         if let Some(mp) = s.max_peer_turns
             && !(1..=HARD_MAX_PEER_TURNS).contains(&mp)
@@ -3901,6 +3915,9 @@ impl Pool {
             peer_turns,
             harness: harness_opt,
             account: s.account.clone(),
+            parent_id: s.parent_id.clone(),
+            thread_id: s.thread_id.clone(),
+            project: s.project.clone(),
             tools: s.tools.clone(),
             worktree: worktree.clone(),
             lock: lock.clone(),

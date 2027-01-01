@@ -452,3 +452,88 @@ async fn workspaces_fork_aliases_and_archive_summary() {
     assert!(q_res.get("archive_summary").is_none());
     assert!(!fx.app.events.after(before_quiet).iter().any(|e| e["kind"] == "workspace_archive"));
 }
+
+#[tokio::test]
+async fn apns_push_registration_validation_and_test() {
+    let fx = Fx::new("apns", true, None, Default::default()).await;
+    let auth = fx.app.auth.as_ref().unwrap();
+    let (code, _) = auth.pair_code();
+    let ec = openssl::ec::EcKey::generate(
+        &openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap(),
+    )
+    .unwrap();
+    let key = openssl::pkey::PKey::from_ec_key(ec).unwrap();
+    let b64u =
+        |b: &[u8]| seimei_core::util::b64(b).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+    let dev = auth.claim(&code, "iphone", &b64u(&key.public_key_to_der().unwrap())).unwrap();
+    let nonce = auth.device_challenge(&dev).unwrap();
+    let mut signer = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &key).unwrap();
+    let sig = b64u(&signer.sign_oneshot_to_vec(&[b"seimei device login\n", nonce.as_bytes()].concat()).unwrap());
+    let tok = auth.device_login(&dev, &nonce, &sig, "seimei-ios").unwrap();
+    let bear = format!("Bearer {tok}");
+
+    // Test push before registration returns 409.
+    let (st, _, _) = fx.post_json("/api/devices/push/test", &[("authorization", &bear)], json!({})).await;
+    assert_eq!(st, 409);
+
+    // Unknown or empty payload returns 400.
+    let (st, _, _) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({})).await;
+    assert_eq!(st, 400);
+    let (st, _, _) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"bogus": 1})).await;
+    assert_eq!(st, 400);
+
+    // Invalid APNs hex token returns 400.
+    let (st, _, _) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"apns": "nothex"})).await;
+    assert_eq!(st, 400);
+
+    // Valid APNs registration stores apns record and sandbox flag.
+    let hex_tok = "000FABFF".repeat(8);
+    let (st, _, v) =
+        fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"apns": hex_tok, "sandbox": true})).await;
+    assert_eq!(
+        (st, v["ok"].as_bool(), v["way"].as_str(), v["sending"].as_bool()),
+        (200, Some(true), Some("apns"), Some(false))
+    );
+    assert_eq!(auth.device(&dev).unwrap().push, Some(json!({"apns": hex_tok.to_ascii_lowercase(), "sandbox": true})));
+
+    // Unknown payload must not destructively clear the existing APNs record.
+    let (st, _, _) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"unknown": "x"})).await;
+    assert_eq!(st, 400);
+    let (st, _, _) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({})).await;
+    assert_eq!(st, 400);
+    assert!(auth.device(&dev).unwrap().push.is_some());
+
+    // GET /api/devices/push reflects apns way.
+    let (st, info) = fx.get_json("/api/devices/push", &[("authorization", &bear)]).await;
+    assert_eq!((st, info["way"].as_str(), info["sending"].as_bool()), (200, Some("apns"), Some(false)));
+
+    // POST /api/devices/push/test succeeds once APNs is registered.
+    let (st, _, v) = fx.post_json("/api/devices/push/test", &[("authorization", &bear)], json!({})).await;
+    assert_eq!((st, v["ok"].as_bool()), (200, Some(true)));
+
+    // Explicit clear removes the push record.
+    let (st, _, v) = fx.post_json("/api/devices/push", &[("authorization", &bear)], json!({"clear": true})).await;
+    assert_eq!(
+        (st, v["ok"].as_bool(), v["way"].is_null(), v["sending"].as_bool()),
+        (200, Some(true), true, Some(false))
+    );
+    assert!(auth.device(&dev).unwrap().push.is_none());
+}
+
+#[tokio::test]
+async fn harnesses_items_and_accounts_endpoint() {
+    let fx = Fx::new("harness", false, None, Default::default()).await;
+    let (st, hello) = fx.get_json("/api/hello", &[]).await;
+    assert_eq!(st, 200);
+    let items = hello["harnesses"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["id"], "claude");
+    assert_eq!(items[0]["label"], "Claude");
+    assert_eq!(items[0]["capabilities"]["effort"].as_bool(), Some(true));
+    assert_eq!(hello["harnesses"]["list"]["claude"]["id"], "claude");
+    assert!(items[0].get("protocol").is_none());
+
+    let (st, acct) = fx.get_json("/api/harnesses/claude/accounts", &[]).await;
+    assert_eq!((st, acct["accounts"].as_array().unwrap().len()), (200, 0));
+    let (st, _) = fx.get_json("/api/harnesses/nope/accounts", &[]).await;
+    assert_eq!(st, 404);
+}
