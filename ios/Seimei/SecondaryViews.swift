@@ -63,12 +63,11 @@ private func groupByDay<T>(_ items: [T], fallback: String, time: (T) -> Double) 
     return order.map { ($0, map[$0] ?? []) }
 }
 
-// MARK: - Tasks Lane (Now / All tasks / Archive)
+// MARK: - Tasks (Now / All / Watches)
 
 struct TasksView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
-    @State private var mode = "now"
     @State private var openProjects: Set<String> = []
     @State private var doneShown: Set<String> = []
     @State private var pausedShown = false
@@ -76,25 +75,55 @@ struct TasksView: View {
     @State private var showArchive = false
     @State private var archiveQuery = ""
 
-    var body: some View { if showArchive { taskArchiveView } else { mainBoard } }
+    var body: some View {
+        if showArchive {
+            taskArchiveView
+        } else {
+            VStack(spacing: 0) {
+                SegmentedSwitch(
+                    options: [("now", "Now"), ("all", "All"), ("watches", "Watches")],
+                    selection: $model.tasksFilter
+                )
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                if model.tasksFilter == "watches" {
+                    WatchesView(model: model)
+                } else {
+                    mainBoard
+                }
+            }
+            .background(t.surfaceLow)
+            .task(id: model.tasksFilter) {
+                if model.tasksFilter != "watches" { await model.refreshTasks() }
+            }
+        }
+    }
 
     private var mainBoard: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if let board = model.taskBoard, !board.tasks.isEmpty || board.archived > 0 {
-                    SegmentedSwitch(options: [("now", "Now"), ("all", "All tasks")], selection: $mode).padding(.vertical, 6)
-                    if mode == "now" { nowContent(board.now()) } else { allContent(board) }
+                if model.tasksFilter == "now" {
+                    if let board = model.taskBoard { nowContent(board.now()) }
+                    else { loadingText }
+                } else if let board = model.taskBoard {
+                    if board.tasks.isEmpty && board.archived == 0 {
+                        Text("No tasks on the board yet.").font(.subheadline).foregroundStyle(t.text3)
+                            .frame(maxWidth: .infinity).padding(.top, 80)
+                    } else {
+                        allContent(board)
+                    }
                 } else {
-                    Text(model.taskBoard == nil ? "Loading the board\u{2026}" : "No tasks")
-                        .font(.system(size: 14)).foregroundStyle(t.text3).frame(maxWidth: .infinity).padding(.top, 80)
+                    loadingText
                 }
             }
-            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
+            .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
             .animation(Motion.spring, value: model.taskBoard?.tasks.count ?? 0)
         }
-        .background(t.surfaceLow)
         .refreshable { await model.refreshTasks() }
-        .task { await model.refreshTasks() }
+    }
+
+    private var loadingText: some View {
+        Text("Loading the board\u{2026}")
+            .font(.subheadline).foregroundStyle(t.text3).frame(maxWidth: .infinity).padding(.top, 80)
     }
 
     @ViewBuilder
@@ -113,7 +142,7 @@ struct TasksView: View {
             if extraMine > 0 {
                 let s = segmentShape(index: total - 1, count: total, outer: 28, inner: 8)
                 Button { withAnimation(Motion.spring) { moreMine = true } } label: {
-                    Text("\(extraMine) more of yours").font(.system(size: 14, weight: .medium)).foregroundStyle(t.onWarnContainer)
+                    Text("\(extraMine) more of yours").font(.subheadline.weight(.medium)).foregroundStyle(t.onWarnContainer)
                         .frame(maxWidth: .infinity).padding(.vertical, 12).background(t.warnContainer, in: s).contentShape(s)
                 }.buttonStyle(.plain)
             }
@@ -121,8 +150,8 @@ struct TasksView: View {
             HStack(spacing: 12) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 22)).foregroundStyle(t.ok)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("All clear").font(.system(size: 16, weight: .semibold)).foregroundStyle(t.text)
-                    Text("Nothing waiting on you right now").font(.system(size: 13)).foregroundStyle(t.text3)
+                    Text("All clear").font(.headline).foregroundStyle(t.text)
+                    Text("Nothing waiting on you right now").font(.footnote).foregroundStyle(t.text3)
                 }
                 Spacer()
             }
@@ -153,7 +182,7 @@ struct TasksView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(pausedProjects.count == 1 ? "1 paused project" : "\(pausedProjects.count) paused projects")
-                            .font(.system(size: 15, weight: .medium)).foregroundStyle(t.text2)
+                            .font(.subheadline.weight(.medium)).foregroundStyle(t.text2)
                         Text(pausedProjects.map(\.name).joined(separator: ", ")).font(.caption).foregroundStyle(t.text3).lineLimit(1)
                     }
                     Spacer()
@@ -185,16 +214,12 @@ struct TasksView: View {
                 withAnimation(Motion.spring) { if isOpen { openProjects.remove(proj.name) } else { openProjects.insert(proj.name) } }
             } label: {
                 HStack(spacing: 12) {
-                    Circle().fill(t.projectTint(proj.name)).frame(width: 10, height: 10)
+                    Image(systemName: "folder").font(.system(size: 14, weight: .semibold)).foregroundStyle(t.text3).frame(width: 18)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(proj.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(t.text)
+                        Text(proj.name).font(.headline).foregroundStyle(t.text)
                         if !proj.summaryParts.isEmpty {
-                            HStack(spacing: 6) {
-                                ForEach(Array(proj.summaryParts.enumerated()), id: \.offset) { idx, part in
-                                    if idx > 0 { Text("\u{00B7}").foregroundStyle(t.text3) }
-                                    Text(part.text).foregroundStyle(part.tone == "warn" ? t.warn : (part.tone == "run" ? t.primary : t.text3))
-                                }
-                            }.font(.caption).lineLimit(1)
+                            Text(proj.summaryParts.map(\.text).joined(separator: ", "))
+                                .font(.caption).foregroundStyle(t.text3).lineLimit(1)
                         }
                     }
                     Spacer()
@@ -232,7 +257,7 @@ struct TasksView: View {
         var parts: [String] = []
         if !task.owner.isEmpty && !task.isYou && (includeProject || task.owner != task.project) { parts.append(task.owner) }
         if let suffix, !suffix.isEmpty { parts.append(suffix) }
-        return parts.joined(separator: " \u{00B7} ")
+        return parts.joined(separator: ", ")
     }
 
     @ViewBuilder
@@ -242,9 +267,9 @@ struct TasksView: View {
             HStack(alignment: .center, spacing: 12) {
                 taskGlyph(task: task, kind: kind, warm: warm)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(task.title).font(.system(size: 15, weight: .semibold)).strikethrough(task.isDone)
+                    Text(task.title).font(.subheadline.weight(.semibold)).strikethrough(task.isDone)
                         .foregroundStyle(fg).multilineTextAlignment(.leading)
-                    if !sub.isEmpty { Text(sub).font(.system(size: 13)).foregroundStyle(warm ? t.onWarnContainer.opacity(0.8) : t.text3).lineLimit(1) }
+                    if !sub.isEmpty { Text(sub).font(.footnote).foregroundStyle(warm ? t.onWarnContainer.opacity(0.8) : t.text3).lineLimit(1) }
                 }
                 Spacer(minLength: 4)
             }
@@ -271,7 +296,7 @@ struct TasksView: View {
                     Label(task.isDone ? "Reopen" : "Mark done", systemImage: task.isDone ? "arrow.uturn.backward" : "checkmark.circle")
                 }
             }
-            if let wid = task.worker { Button { model.openWorker(wid) } label: { Label("Open shikigami", systemImage: "sparkles") } }
+            if let wid = task.worker { Button { model.openWorker(wid) } label: { Label("Open agent", systemImage: "person") } }
         }
     }
 
@@ -297,8 +322,8 @@ struct TasksView: View {
 
     private func taskGroupHeader(_ title: String, count: Int?, color: Color) -> some View {
         HStack(spacing: 8) {
-            Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(color)
-            if let count { Text("\(count)").font(.system(size: 14).monospacedDigit()).foregroundStyle(color.opacity(0.75)) }
+            Text(title).font(.footnote.weight(.semibold)).foregroundStyle(color)
+            if let count { Text("\(count)").font(.footnote.monospacedDigit()).foregroundStyle(color.opacity(0.75)) }
         }
         .padding(.leading, 14).padding(.top, 16).padding(.bottom, 6)
     }
@@ -314,7 +339,7 @@ struct TasksView: View {
                     withAnimation(Motion.snappy) { showArchive = false; archiveQuery = "" }
                 }
                 ForEach(Array(hits.enumerated()), id: \.element.id) { idx, item in
-                    let sub = [item.project, item.owner != item.project && !item.isYou ? item.owner : nil, whenText(item.doneAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+                    let sub = [item.project, item.owner != item.project && !item.isYou ? item.owner : nil, whenText(item.doneAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
                     taskCard(item, kind: "done", sub: sub, shape: segmentShape(index: idx, count: hits.count), warm: false, showBar: false)
                 }
             }
@@ -324,18 +349,28 @@ struct TasksView: View {
     }
 }
 
-// MARK: - Search Screen
+// MARK: - Search (Messages / Files)
 
 struct SearchView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
     @State private var query = ""
+    @State private var mode = "messages"
 
     var body: some View {
         VStack(spacing: 0) {
+            SegmentedSwitch(options: [("messages", "Messages"), ("files", "Files")], selection: $mode)
+                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
+            if mode == "messages" { messagesContent } else { FilesView(model: model) }
+        }
+        .background(t.surfaceLow)
+    }
+
+    private var messagesContent: some View {
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(t.text3)
-                TextField("Search", text: $query).font(.system(size: 16)).foregroundStyle(t.text)
+                TextField("Search", text: $query).font(.body).foregroundStyle(t.text)
                     .submitLabel(.search).onSubmit { model.search(query: query) }
                 if !query.isEmpty {
                     Button { withAnimation(Motion.snappy) { query = ""; model.search(query: "") } } label: {
@@ -355,7 +390,7 @@ struct SearchView: View {
                         let first = model.searchedQuery.isEmpty
                         EmptyStateView(
                             title: first ? "Search your history" : "No matches",
-                            subtitle: first ? "What you, \(model.brand), the side threads and the shikigami said" : "Every word has to be in the message"
+                            subtitle: first ? "What you, \(model.brand), projects and agents said" : "Every word has to be in the message"
                         )
                     } else {
                         ForEach(groupByDay(model.searchHits, fallback: "Results", time: \.t), id: \.label) { group in
@@ -366,7 +401,7 @@ struct SearchView: View {
                         }
                         if model.searchMore {
                             Button { model.search(query: model.searchedQuery, more: true) } label: {
-                                Text("Older matches").font(.system(size: 14, weight: .semibold)).foregroundStyle(t.onTonal)
+                                Text("Older matches").font(.subheadline.weight(.semibold)).foregroundStyle(t.onTonal)
                                     .padding(.horizontal, 18).frame(height: 40).background(t.tonal, in: Capsule()).contentShape(Capsule())
                             }.buttonStyle(.plain).frame(maxWidth: .infinity).padding(.top, 14)
                         }
@@ -377,7 +412,6 @@ struct SearchView: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .background(t.surfaceLow)
         .onChange(of: query) { _, next in model.search(query: next, more: false, debounceMs: 250) }
     }
 
@@ -387,19 +421,19 @@ struct SearchView: View {
                 ZStack {
                     Circle().fill(hit.place == "chat" ? t.primaryContainer : t.containerHigh).frame(width: 42, height: 42)
                     if hit.place == "chat" { SeimanGlyph(size: 22, color: t.onPrimaryContainer) }
-                    else { Image(systemName: hit.place == "thread" ? "text.bubble" : "sparkles").font(.system(size: 17)).foregroundStyle(t.text2) }
+                    else { Image(systemName: hit.place == "thread" ? "folder" : "person.fill").font(.system(size: 16)).foregroundStyle(t.text2) }
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(hit.place == "chat" ? model.brand : hit.name).font(.system(size: 15, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
+                        Text(hit.place == "chat" ? model.brand : hit.name).font(.subheadline.weight(.medium)).foregroundStyle(t.text).lineLimit(1)
                         if !hit.tag.isEmpty {
-                            Text(hit.tag).font(.system(size: 11)).foregroundStyle(t.text2)
+                            Text(hit.tag).font(.caption2).foregroundStyle(t.text2)
                                 .padding(.horizontal, 7).padding(.vertical, 1).background(t.containerHigh, in: Capsule())
                         }
                         Spacer(minLength: 4)
                         if hit.t > 0 { Text(shortClock(hit.t)).font(.caption2.monospacedDigit()).foregroundStyle(t.text3) }
                     }
-                    highlightedSnippet(hit).font(.system(size: 14)).lineLimit(3)
+                    highlightedSnippet(hit).font(.footnote).lineLimit(3)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 11).frame(maxWidth: .infinity, alignment: .leading)
@@ -410,7 +444,7 @@ struct SearchView: View {
     private func highlightedSnippet(_ hit: SearchHit) -> Text {
         var result = AttributedString()
         if hit.isUser {
-            var p = AttributedString("You: "); p.foregroundColor = t.text2; p.font = .system(size: 14, weight: .medium); result.append(p)
+            var p = AttributedString("You: "); p.foregroundColor = t.text2; p.font = .footnote.weight(.medium); result.append(p)
         }
         for (idx, part) in hit.parts.enumerated() where !part.isEmpty {
             var seg = AttributedString(part)
@@ -422,7 +456,7 @@ struct SearchView: View {
     }
 }
 
-// MARK: - Files (Gallery) Screen
+// MARK: - Files (Gallery) Content
 
 struct FilesView: View {
     @Bindable var model: Model
@@ -440,7 +474,7 @@ struct FilesView: View {
                 } else {
                     let cols = Array(repeating: GridItem(.flexible(), spacing: 4), count: 3)
                     ForEach(groupByDay(model.gallery ?? [], fallback: "Files", time: \.t), id: \.label) { group in
-                        Text(group.label).font(.system(size: 14, weight: .semibold)).foregroundStyle(t.text2).padding(.top, 12)
+                        Text(group.label).font(.footnote.weight(.semibold)).foregroundStyle(t.text2).padding(.top, 12)
                         let images = group.items.filter(\.isImage), files = group.items.filter { !$0.isImage }
                         if !images.isEmpty {
                             LazyVGrid(columns: cols, spacing: 4) {
@@ -469,7 +503,6 @@ struct FilesView: View {
             }
             .padding(.horizontal, 16).padding(.bottom, 24)
         }
-        .background(t.surfaceLow)
         .refreshable { await model.refreshGallery() }
         .task { await model.refreshGallery() }
         .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
@@ -481,37 +514,51 @@ struct FilesView: View {
     }
 }
 
-// MARK: - Watches Screen
+// MARK: - Watches / Declarative Panels (folded into Tasks)
 
 struct WatchesView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
+    @State private var pendingConfirm: PendingPanelAction?
     @State private var selectedWatch: WatchRule?
     private let groups: [(key: String, title: String)] = [("time", "Timers"), ("exits", "When it exits"), ("reboot", "After reboot"), ("ping", "Pings")]
+
+    private struct PendingPanelAction: Identifiable {
+        let panel: String
+        let item: String
+        let action: PanelAction
+        var id: String { "\(panel):\(item):\(action.id)" }
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if model.watches.isEmpty {
-                    EmptyStateView(title: "No watches", subtitle: "Timers and what \(model.brand) waits for show here")
+                if model.panels.isEmpty {
+                    legacyWatches
                 } else {
-                    ForEach(groups, id: \.key) { g in
-                        let rows = model.watches.filter { $0.group == g.key }
-                        if !rows.isEmpty {
-                            ListGroupHeader(title: g.title, color: t.text3)
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, rule in
-                                watchRow(rule, shape: segmentShape(index: idx, count: rows.count))
-                            }
-                        }
-                    }
+                    ForEach(model.panels) { panel in panelContent(panel) }
                 }
             }
             .padding(.horizontal, 12).padding(.bottom, 24)
+            .animation(Motion.spring, value: model.panels)
             .animation(Motion.spring, value: model.watches)
         }
-        .background(t.surfaceLow)
-        .refreshable { await model.refreshWatches() }
-        .task { await model.refreshWatches() }
+        .refreshable { await model.refreshPanels() }
+        .task { await model.refreshPanels() }
+        .alert(item: $pendingConfirm) { pending in
+            Alert(
+                title: Text(pending.action.label),
+                message: Text(pending.action.confirm ?? ""),
+                primaryButton: .destructive(Text(pending.action.label)) {
+                    Task {
+                        if let err = await model.performPanelAction(panel: pending.panel, id: pending.item, action: pending.action) {
+                            model.showToast(err)
+                        }
+                    }
+                },
+                secondaryButton: .cancel()
+            )
+        }
         .sheet(item: $selectedWatch) { rule in
             SheetShell(title: rule.title.isEmpty ? "Watch" : rule.title, detents: [.medium]) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -519,8 +566,8 @@ struct WatchesView: View {
                         HStack(spacing: 14) {
                             Image(systemName: "trash").font(.system(size: 18)).foregroundStyle(t.error).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Remove").font(.system(size: 16, weight: .medium)).foregroundStyle(t.error)
-                                Text("\(model.brand) hears that you removed it").font(.system(size: 13)).foregroundStyle(t.text3)
+                                Text("Remove").font(.subheadline.weight(.medium)).foregroundStyle(t.error)
+                                Text("\(model.brand) hears that you removed it").font(.footnote).foregroundStyle(t.text3)
                             }
                             Spacer()
                         }
@@ -532,10 +579,114 @@ struct WatchesView: View {
         }
     }
 
+    @ViewBuilder
+    private func panelContent(_ panel: Panel) -> some View {
+        let hasSections = !panel.sections.isEmpty
+        let hasItems = !panel.items.isEmpty
+        if !hasSections && !hasItems {
+            EmptyStateView(title: panel.empty ?? "No \(panel.title.lowercased())", subtitle: panel.title)
+        } else {
+            if hasSections {
+                ForEach(panel.sections) { section in
+                    if !section.items.isEmpty {
+                        ListGroupHeader(title: section.title.isEmpty ? panel.title : section.title, color: t.text3)
+                        ForEach(Array(section.items.enumerated()), id: \.element.id) { idx, item in
+                            panelRow(panel: panel, item: item, shape: segmentShape(index: idx, count: section.items.count))
+                        }
+                    }
+                }
+            }
+            if hasItems {
+                ListGroupHeader(title: panel.title, color: t.text3)
+                ForEach(Array(panel.items.enumerated()), id: \.element.id) { idx, item in
+                    panelRow(panel: panel, item: item, shape: segmentShape(index: idx, count: panel.items.count))
+                }
+            }
+            if !panel.actions.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(panel.actions) { action in
+                        Button(action.label) {
+                            if let confirm = action.confirm {
+                                pendingConfirm = PendingPanelAction(panel: panel.id, item: "", action: action)
+                            } else {
+                                Task {
+                                    if let err = await model.performPanelAction(panel: panel.id, id: "", action: action) {
+                                        model.showToast(err)
+                                    }
+                                }
+                            }
+                        }
+                        .font(.footnote.weight(.semibold)).foregroundStyle(t.onTonal)
+                        .padding(.horizontal, 14).frame(height: 36).background(t.tonal, in: Capsule()).contentShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }.padding(.top, 10)
+            }
+        }
+    }
+
+    private func panelRow(panel: Panel, item: PanelItem, shape: UnevenRoundedRectangle) -> some View {
+        let group = item.meta["group"] ?? "ping"
+        let running = item.meta["running"].map { $0 == "1" || $0.lowercased() == "true" } ?? (item.active ?? false)
+        let subtitle = [item.subtitle ?? "", item.badge ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: running ? 14 : 22, style: .continuous)
+                    .fill(running ? t.primary : t.containerHigh).frame(width: 42, height: 42)
+                Image(systemName: watchIcon(group)).font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(running ? t.onPrimary : t.text2)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title.isEmpty ? item.id : item.title).font(.subheadline.weight(.medium)).foregroundStyle(t.text).lineLimit(1)
+                if !subtitle.isEmpty { Text(subtitle).font(.footnote).foregroundStyle(t.text3).lineLimit(2) }
+            }
+            Spacer(minLength: 6)
+            if !item.actions.isEmpty {
+                Menu {
+                    ForEach(item.actions) { action in
+                        Button(role: action.style == "danger" ? .destructive : nil) {
+                            if action.confirm != nil {
+                                pendingConfirm = PendingPanelAction(panel: panel.id, item: item.id, action: action)
+                            } else {
+                                Task {
+                                    if let err = await model.performPanelAction(panel: panel.id, id: item.id, action: action) {
+                                        model.showToast(err)
+                                    }
+                                }
+                            }
+                        } label: { Text(action.label) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(t.text3)
+                        .frame(width: 38, height: 38).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+        .background(t.container, in: shape).contentShape(shape)
+    }
+
+    @ViewBuilder
+    private var legacyWatches: some View {
+        if model.watches.isEmpty {
+            EmptyStateView(title: "No watches", subtitle: "Timers and what \(model.brand) waits for show here")
+        } else {
+            ForEach(groups, id: \.key) { g in
+                let rows = model.watches.filter { $0.group == g.key }
+                if !rows.isEmpty {
+                    ListGroupHeader(title: g.title, color: t.text3)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, rule in
+                        watchRow(rule, shape: segmentShape(index: idx, count: rows.count))
+                    }
+                }
+            }
+        }
+    }
+
     private func watchRow(_ rule: WatchRule, shape: UnevenRoundedRectangle) -> some View {
         let timeStr = (rule.group == "time" && rule.at > 0) ? dueLabel(rule.at) : (rule.at > 0 && rule.group != "ping" ? shortAge(rule.at) : "")
         let subStr = rule.group == "time"
-            ? [rule.sub, rule.at > 0 ? aheadLabel(rule.at) : "", rule.every.isEmpty ? "" : "every \(rule.every)"].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+            ? [rule.sub, rule.at > 0 ? aheadLabel(rule.at) : "", rule.every.isEmpty ? "" : "every \(rule.every)"].filter { !$0.isEmpty }.joined(separator: ", ")
             : rule.sub
         return Button { selectedWatch = rule } label: {
             HStack(spacing: 14) {
@@ -547,11 +698,11 @@ struct WatchesView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(rule.title.isEmpty ? rule.group : rule.title).font(.system(size: 15, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
+                        Text(rule.title.isEmpty ? rule.group : rule.title).font(.subheadline.weight(.medium)).foregroundStyle(t.text).lineLimit(1)
                         Spacer(minLength: 4)
                         if !timeStr.isEmpty { Text(timeStr).font(.caption.monospacedDigit()).foregroundStyle(t.text3) }
                     }
-                    if !subStr.isEmpty { Text(subStr).font(.system(size: 13)).foregroundStyle(t.text3).lineLimit(1) }
+                    if !subStr.isEmpty { Text(subStr).font(.footnote).foregroundStyle(t.text3).lineLimit(1) }
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
@@ -776,7 +927,7 @@ struct UsageView: View {
                             }
                             if !isOpen && s.cacheTone != "ok" { Text("\(s.cachePct) cache").fontWeight(.semibold).foregroundStyle(cColor) }
                             else if !isOpen && s.displayModel.isEmpty && s.roleLabel.isEmpty {
-                                Text("\(s.calls) \(s.calls == 1 ? "turn" : "turns") \u{00B7} \(s.cachePct) cache").foregroundStyle(cColor)
+                                Text("\(s.calls) \(s.calls == 1 ? "turn" : "turns"), \(s.cachePct) cache").foregroundStyle(cColor)
                             }
                         }.font(.caption.monospacedDigit()).lineLimit(1)
                     }
@@ -818,7 +969,7 @@ struct UsageView: View {
                                 else if !s.threadId.isEmpty { model.openThread(s.threadId) }
                                 else if !s.workerId.isEmpty { model.openWorker(s.workerId) }
                             } label: {
-                                Text(s.who == "seimei" ? "Open chat" : (!s.threadId.isEmpty ? "Open thread" : "Open agent"))
+                                Text(s.who == "seimei" ? "Open chat" : (!s.threadId.isEmpty ? "Open project" : "Open agent"))
                                     .font(.caption.weight(.semibold)).foregroundStyle(t.onTonal)
                                     .padding(.horizontal, 14).frame(height: 34).background(t.tonal, in: Capsule()).contentShape(Capsule())
                             }.buttonStyle(.plain)
@@ -1158,7 +1309,7 @@ private struct NotificationsSheet: View {
     var body: some View {
         SheetShell(title: "Notifications", detents: [.medium]) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Push notifications arrive through Apple Push Notification service for approvals, replies, and side-thread updates.")
+                Text("Push notifications arrive through Apple Push Notification service for approvals, replies, and project updates.")
                     .font(.system(size: 14)).foregroundStyle(t.text3)
                 if model.pushSending == false {
                     Text("This server does not have APNs configured yet.").font(.caption).foregroundStyle(t.warn)
