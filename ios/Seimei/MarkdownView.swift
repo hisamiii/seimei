@@ -59,7 +59,7 @@ private struct MarkdownBlockView: View {
             headingView(level: level, text: text)
         case .paragraph(let text):
             inlineText(text)
-                .font(.system(size: 16))
+                .font(.body)
                 .foregroundStyle(t.text)
                 .lineSpacing(3)
                 .lineLimit(nil)
@@ -82,9 +82,9 @@ private struct MarkdownBlockView: View {
     }
 
     private func headingView(level: Int, text: String) -> some View {
-        let size: CGFloat = level == 1 ? 21 : (level == 2 ? 18 : 16)
+        let font: Font = level == 1 ? .title2.weight(.semibold) : (level == 2 ? .title3.weight(.semibold) : .headline)
         return inlineText(text)
-            .font(.system(size: size, weight: .semibold))
+            .font(font)
             .foregroundStyle(t.text)
             .lineLimit(nil)
             .multilineTextAlignment(.leading)
@@ -96,7 +96,7 @@ private struct MarkdownBlockView: View {
     private func mathBlockView(_ raw: String) -> some View {
         HorizontalScrollBox {
             Text(raw)
-                .font(.system(size: 15, design: .serif))
+                .font(.system(.subheadline, design: .serif))
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -111,7 +111,7 @@ private struct MarkdownBlockView: View {
                 .fill(t.primary.opacity(0.65))
                 .frame(width: 3)
             inlineText(text)
-                .font(.system(size: 15))
+                .font(.subheadline)
                 .foregroundStyle(t.text2)
                 .lineSpacing(3)
                 .lineLimit(nil)
@@ -129,12 +129,12 @@ private struct MarkdownBlockView: View {
             ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(ordered ? "\(idx + 1)." : "\u{2022}")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(t.text3)
                         .fixedSize()
                         .frame(minWidth: ordered ? 20 : 12, alignment: .trailing)
                     inlineText(item)
-                        .font(.system(size: 16))
+                        .font(.body)
                         .foregroundStyle(t.text)
                         .lineSpacing(3)
                         .lineLimit(nil)
@@ -164,7 +164,7 @@ private func markdownInlineText(_ raw: String, tokens t: Tokens) -> Text {
             if let intent = run.inlinePresentationIntent, intent.contains(.code) {
                 attr[run.range].foregroundColor = t.primary
                 attr[run.range].backgroundColor = t.containerHigh
-                attr[run.range].font = .system(size: 14, design: .monospaced)
+                attr[run.range].font = .footnote.monospaced()
             } else if run.link != nil {
                 attr[run.range].foregroundColor = t.primary
                 attr[run.range].underlineStyle = .single
@@ -215,7 +215,7 @@ private struct CodeBlockView: View {
 
             HorizontalScrollBox {
                 Text(code)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.footnote.monospaced())
                     .foregroundStyle(t.text)
                     .padding(12)
             }
@@ -246,7 +246,7 @@ private struct TableBlockView: View {
                     ForEach(0..<cols, id: \.self) { cIdx in
                         let text = cIdx < headers.count ? headers[cIdx] : ""
                         markdownInlineText(text, tokens: t)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(t.text)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
@@ -263,7 +263,7 @@ private struct TableBlockView: View {
                         ForEach(0..<cols, id: \.self) { cIdx in
                             let cell = cIdx < row.count ? row[cIdx] : ""
                             markdownInlineText(cell, tokens: t)
-                                .font(.system(size: 13))
+                                .font(.footnote)
                                 .foregroundStyle(t.text2)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)

@@ -40,7 +40,7 @@ private enum ActivityPalette {
         switch phase { case .running: running; case .waiting: waiting; case .done: done; case .failed: failed }
     }
     static func iconName(for phase: LiveActivityPhase) -> String {
-        switch phase { case .running: "sparkles"; case .waiting: "exclamationmark.circle.fill"; case .done: "checkmark.circle.fill"; case .failed: "exclamationmark.triangle.fill" }
+        switch phase { case .running: "bolt.fill"; case .waiting: "exclamationmark.circle.fill"; case .done: "checkmark.circle.fill"; case .failed: "exclamationmark.triangle.fill" }
     }
     static func terminalLabel(for phase: LiveActivityPhase) -> String { phase == .failed ? "Failed" : "Done" }
 }
@@ -142,7 +142,8 @@ private struct TaskRowView: View {
     var body: some View {
         let itemColor = ActivityPalette.accent(for: item.phase)
         HStack(spacing: 6) {
-            Circle().fill(itemColor).frame(width: 6, height: 6)
+            Image(systemName: ActivityPalette.iconName(for: item.phase)).font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(itemColor).frame(width: 10)
             Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(primaryColor).lineLimit(1).truncationMode(.tail)
             if !item.detail.isEmpty {
                 Spacer(minLength: 6)

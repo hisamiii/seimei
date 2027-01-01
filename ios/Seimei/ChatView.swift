@@ -46,7 +46,7 @@ struct ChatView: View {
                     Button { pinToBottom(proxy: proxy, animated: true, settle: true) } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down").font(.system(size: 13, weight: .semibold))
-                            Text("Latest").font(.system(size: 13, weight: .semibold))
+                            Text("Latest").font(.footnote.weight(.semibold))
                         }
                         .foregroundStyle(t.text).padding(.horizontal, 14).frame(height: 40)
                         .glassSurface(in: Capsule(), tint: t.containerHigh, interactive: true).contentShape(Capsule())
@@ -218,19 +218,19 @@ struct ChatView: View {
     private var emptyState: some View {
         VStack(spacing: 6) {
             Text(lane == "t" ? "No background activity yet" : "Say hello to \(model.brand)")
-                .font(.system(size: 16, weight: .medium)).foregroundStyle(t.text)
+                .font(.callout.weight(.medium)).foregroundStyle(t.text)
             Text(lane == "t" ? "Worker updates and background turns appear here" : "Messages, cards, and results show up here")
-                .font(.system(size: 14)).foregroundStyle(t.text3).multilineTextAlignment(.center)
+                .font(.footnote).foregroundStyle(t.text3).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity).padding(.vertical, 64)
     }
 
     private func awayCard(since: Date) -> some View {
         VStack(spacing: 8) {
-            Text("Can't reach the server").font(.system(size: 15, weight: .semibold)).foregroundStyle(t.text)
-            Text("Since \(shortClock(since.timeIntervalSince1970)). Reconnects on its own.").font(.system(size: 13)).foregroundStyle(t.text3)
+            Text("Can't reach the server").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+            Text("Since \(shortClock(since.timeIntervalSince1970)). Reconnects on its own.").font(.footnote).foregroundStyle(t.text3)
             Button { model.retryNow() } label: {
-                Text("Try now").font(.system(size: 13, weight: .semibold)).foregroundStyle(t.onTonal)
+                Text("Try now").font(.footnote.weight(.semibold)).foregroundStyle(t.onTonal)
                     .padding(.horizontal, 16).frame(minHeight: 36).background(t.tonal, in: Capsule()).contentShape(Capsule())
             }
             .buttonStyle(.plain).padding(.top, 2)
@@ -244,7 +244,7 @@ struct ChatView: View {
         } label: {
             Group {
                 if model.loadingOlder { ProgressView().controlSize(.small).tint(t.primary) }
-                else { Text("Load earlier").font(.system(size: 13, weight: .medium)).foregroundStyle(t.primary) }
+                else { Text("Load earlier").font(.footnote.weight(.medium)).foregroundStyle(t.primary) }
             }
             .frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
         }
@@ -282,7 +282,7 @@ struct ChatView: View {
                                 .background(t.onPrimaryContainer.opacity(0.14), in: Capsule())
                         }
                         if !pending.text.isEmpty {
-                            Text(pending.text).font(.system(size: 16))
+                            Text(pending.text).font(.body)
                                 .foregroundStyle(pending.failed ? t.onErrorContainer : t.onPrimaryContainer)
                         }
                     }
@@ -458,7 +458,7 @@ private struct LiveStreamsSection: View {
             } else if model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0 {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(t.primary)
-                    Text("Working\u{2026}").font(.system(size: 13)).foregroundStyle(t.text3)
+                    Text("Working\u{2026}").font(.footnote).foregroundStyle(t.text3)
                 }
                 .padding(.vertical, 4).id("busy-dot").transition(.opacity)
             }
@@ -552,14 +552,15 @@ private struct ChatComposerView: View {
                         if cmd.hasArgs { model.chatDraft = "/\(cmd.name) " }
                         else { model.chatDraft = "/\(cmd.name)"; model.sendChatComposer() }
                     } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                Text("/\(cmd.name)").font(.system(size: 14, weight: .semibold, design: .monospaced)).foregroundStyle(t.primary)
-                                if cmd.hasArgs { Text(cmd.args).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(t.text3) }
+                                Text("/\(cmd.name)").font(.footnote.weight(.semibold).monospaced()).foregroundStyle(t.primary)
+                                if cmd.hasArgs { Text(cmd.args).font(.caption.weight(.medium).monospaced()).foregroundStyle(t.text3) }
                             }
-                            Spacer(minLength: 6)
                             if !cmd.summary.isEmpty {
-                                Text(cmd.summary).font(.caption).foregroundStyle(t.text2).lineLimit(1).truncationMode(.tail)
+                                Text(cmd.summary).font(.caption).foregroundStyle(t.text2)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         .padding(.horizontal, 12).padding(.vertical, 9).frame(maxWidth: .infinity, alignment: .leading)
@@ -571,7 +572,7 @@ private struct ChatComposerView: View {
             .padding(6)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: min(CGFloat(commands.count) * 40 + 14, 220))
+        .frame(maxHeight: min(CGFloat(commands.count) * 64 + 14, 260))
         .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: t.container)
         .padding(.horizontal, 14)
     }
@@ -588,7 +589,7 @@ private struct ChatComposerView: View {
             .buttonStyle(.plain).accessibilityLabel("Attach photo or file")
 
             TextField("Message \(model.brand)", text: $model.chatDraft, axis: .vertical)
-                .lineLimit(1...7).font(.system(size: 16)).foregroundStyle(t.text)
+                .lineLimit(1...7).font(.body).foregroundStyle(t.text)
                 .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 42)
                 .glassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous), tint: t.containerHigh)
 
@@ -652,7 +653,7 @@ struct ChatRowView: View {
     private var rowContent: some View {
         switch item {
         case .day(_, let ts):
-            Text(dayLabel(ts)).font(.system(size: 12, weight: .semibold)).foregroundStyle(t.text3)
+            Text(dayLabel(ts)).font(.caption.weight(.semibold)).foregroundStyle(t.text3)
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
         case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, let offer, let voiced, let local):
             if role == "user" {
@@ -694,46 +695,8 @@ struct ChatRowView: View {
                 sharerHeader(from: from, worker: worker)
                 ArtifactCardView(artifact: artifact) { model.openArtifact = artifact }
             }
-        case .hop(_, let from, let to, let text, _, let isChannel, let recipients, let hop, let cap, let rotated):
-            hopRow(from: from, to: to, text: text, isChannel: isChannel, recipients: recipients, hop: hop, cap: cap, rotated: rotated)
         case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret):
             approvalRow(aid: aid, who: who, action: action, target: target, detail: detail, expires: expires, outcome: outcome, options: options, sub: sub, subagent: subagent, done: done, secret: secret)
-        }
-    }
-
-    private func hopRow(from: String, to: String, text: String, isChannel: Bool, recipients: [String], hop: Int, cap: Int, rotated: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(Motion.spring) { expanded.toggle() } } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isChannel ? "number" : "arrow.left.arrow.right").font(.caption2).foregroundStyle(t.primary)
-                    Text("\(from) \u{2192} \(to)").font(.system(size: 13, weight: .medium)).foregroundStyle(t.text2).lineLimit(1)
-                    if hop > 0 && cap > 0 {
-                        Text("\(hop)/\(cap)").font(.caption2.monospacedDigit()).foregroundStyle(t.text3)
-                    }
-                    if !text.isEmpty {
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(t.text3)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                    }
-                }
-                .padding(.horizontal, 12).frame(minHeight: 34)
-                .background(t.container, in: Capsule()).contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            if expanded && (!text.isEmpty || !recipients.isEmpty || rotated) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !recipients.isEmpty {
-                        Text("Delivered to \(recipients.joined(separator: ", "))").font(.caption2).foregroundStyle(t.text3)
-                    }
-                    if rotated {
-                        Text("Peer context rotated").font(.caption2).foregroundStyle(t.warn)
-                    }
-                    if !text.isEmpty { MarkdownView(text: text) }
-                }
-                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                .background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
         }
     }
 
@@ -748,7 +711,7 @@ struct ChatRowView: View {
                 Button { model.openThread(thread) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "text.bubble").font(.system(size: 11))
-                        Text("From \(threadName.isEmpty ? "side thread" : threadName)").font(.system(size: 12, weight: .medium))
+                        Text("From \(threadName.isEmpty ? "project" : threadName)").font(.caption.weight(.medium))
                     }
                     .foregroundStyle(t.text3).padding(.vertical, 4).contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -781,7 +744,7 @@ struct ChatRowView: View {
                     if !text.isEmpty {
                         HStack(alignment: .top, spacing: 6) {
                             if voiced { Image(systemName: "waveform").font(.caption).foregroundStyle(t.onPrimaryContainer.opacity(0.75)).padding(.top, 3) }
-                            Text(text).font(.system(size: 16)).foregroundStyle(t.onPrimaryContainer).textSelection(.enabled)
+                            Text(text).font(.body).foregroundStyle(t.onPrimaryContainer).textSelection(.enabled)
                         }
                     }
                 }
@@ -806,7 +769,7 @@ struct ChatRowView: View {
                     HStack(spacing: 5) { Image(systemName: "waveform").font(.caption2); Text("Voice").font(.caption2.weight(.medium)) }.foregroundStyle(t.text3)
                 }
                 MarkdownView(text: text)
-                if offer, let q = quote { tonalActionPill("Ask on the side") { model.openDraftThread(quote: q) } }
+                if offer, let q = quote { tonalActionPill("Start a project") { model.openDraftThread(quote: q) } }
                 else if lane == "t" && replyId > 0, let q = quote { tonalActionPill("Reply in chat") { model.replyTo = q; model.showLane("c") } }
                 if showTimestamp && ts > 0 {
                     Text(shortClock(ts)).font(.caption2.monospacedDigit()).foregroundStyle(t.text3).transition(.opacity)
@@ -817,7 +780,7 @@ struct ChatRowView: View {
             .contextMenu {
                 if let q = quote {
                     Button { model.replyTo = q; if lane == "t" { model.showLane("c") } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                    Button { model.openDraftThread(quote: q) } label: { Label("Ask on the side", systemImage: "text.bubble") }
+                    Button { model.openDraftThread(quote: q) } label: { Label("Start a project", systemImage: "folder") }
                 }
                 Button { UIPasteboard.general.string = text; model.showToast("Copied") } label: { Label("Copy", systemImage: "doc.on.doc") }
             }
@@ -830,7 +793,7 @@ struct ChatRowView: View {
         return Button { model.showLane(anchor.lane, goto: anchor.goto) } label: {
             HStack(spacing: 6) {
                 Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11)).foregroundStyle(fg.opacity(0.8))
-                Text(anchor.text).font(.system(size: 12, weight: .medium)).foregroundStyle(fg).lineLimit(1)
+                Text(anchor.text).font(.caption.weight(.medium)).foregroundStyle(fg).lineLimit(1)
             }
             .padding(.horizontal, 9).padding(.vertical, 6)
             .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -840,7 +803,7 @@ struct ChatRowView: View {
 
     private func tonalActionPill(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label).font(.system(size: 14, weight: .medium)).foregroundStyle(t.onTonal)
+            Text(label).font(.footnote.weight(.medium)).foregroundStyle(t.onTonal)
                 .padding(.horizontal, 16).frame(minHeight: 40).background(t.tonal, in: Capsule()).contentShape(Capsule())
         }.buttonStyle(.plain).padding(.top, 4)
     }
@@ -849,7 +812,7 @@ struct ChatRowView: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let icon { Image(systemName: icon).font(.system(size: 13, weight: .bold)) }
-                Text(label).font(.system(size: 14, weight: .semibold))
+                Text(label).font(.footnote.weight(.semibold))
             }
             .foregroundStyle(fg).frame(maxWidth: .infinity).frame(height: 42).background(bg, in: Capsule()).contentShape(Capsule())
         }
@@ -864,7 +827,7 @@ struct ChatRowView: View {
                 HStack(spacing: 7) {
                     if running { ProgressView().controlSize(.mini).tint(t.primary) }
                     else { Image(systemName: "wrench.and.screwdriver").font(.caption2).foregroundStyle(t.text3) }
-                    Text(activitySummary(steps: steps)).font(.system(size: 13, weight: .medium)).foregroundStyle(t.text2).lineLimit(1)
+                    Text(activitySummary(steps: steps)).font(.footnote.weight(.medium)).foregroundStyle(t.text2).lineLimit(1)
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(t.text3)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
@@ -875,8 +838,14 @@ struct ChatRowView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                         switch step {
-                        case .thought(let thought): Text(thought).font(.caption).foregroundStyle(t.text2).padding(.vertical, 2)
-                        case .tool(let c): toolCallRow(c)
+                        case .thought(let thought):
+                            Text(thought).font(.footnote).foregroundStyle(t.text2).padding(.vertical, 2)
+                        case .tool(let c):
+                            toolCallRow(c)
+                        case .worker(let event, let name, let worker, let text):
+                            workerActivityRow(event: event, name: name, worker: worker, text: text)
+                        case .hop(let from, let to, let text, let isChannel):
+                            hopActivityRow(from: from, to: to, text: text, isChannel: isChannel)
                         }
                     }
                 }
@@ -884,6 +853,44 @@ struct ChatRowView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+    }
+
+    private func workerActivityRow(event: String, name: String, worker: String, text: String) -> some View {
+        let label: String = switch event {
+        case "summoned": "started"
+        case "done": "finished"
+        case "failed": "failed"
+        case "stopped": "stopped"
+        case "interrupted": "interrupted"
+        default: event
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            Button { model.openWorker(worker) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: event == "failed" ? "exclamationmark.triangle.fill" : "person.fill")
+                        .font(.caption2).foregroundStyle(event == "failed" ? t.error : t.text3)
+                    Text(name.isEmpty ? worker : name).font(.caption.weight(.semibold)).foregroundStyle(t.text)
+                    Text(label).font(.caption).foregroundStyle(event == "failed" ? t.error : t.text3)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(t.text3)
+                }
+                .padding(.vertical, 3).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if !text.isEmpty {
+                Text(text).font(.footnote).foregroundStyle(t.text2).lineLimit(6)
+            }
+        }
+    }
+
+    private func hopActivityRow(from: String, to: String, text: String, isChannel: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: isChannel ? "number" : "arrow.left.arrow.right").font(.caption2).foregroundStyle(t.primary)
+                Text("\(from) -> \(to)").font(.caption.weight(.medium)).foregroundStyle(t.text2).lineLimit(1)
+            }
+            if !text.isEmpty { MarkdownView(text: text) }
+        }
+        .padding(.vertical, 2)
     }
 
     private func toolCallRow(_ c: ToolCall) -> some View {
@@ -913,12 +920,12 @@ struct ChatRowView: View {
 
             if isOpen {
                 if !c.command.isEmpty {
-                    Text("$ \(c.command)").font(.system(size: 11, design: .monospaced)).foregroundStyle(t.text2)
+                    Text("$ \(c.command)").font(.caption.monospaced()).foregroundStyle(t.text2)
                         .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 8))
                 }
                 if !c.out.isEmpty {
                     ScrollView {
-                        Text(String(c.out.prefix(4000))).font(.system(size: 11, design: .monospaced))
+                        Text(String(c.out.prefix(4000))).font(.caption.monospaced())
                             .foregroundStyle(c.error ? t.error : t.text3).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 160).padding(8).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 8))
@@ -934,10 +941,10 @@ struct ChatRowView: View {
         switch event {
         case "summoned":
             Button { model.openWorker(wid) } label: {
-                let meta = [wModel, effort].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+                let meta = [wModel, effort].filter { !$0.isEmpty }.joined(separator: ", ")
                 HStack(spacing: 6) {
-                    Image(systemName: "sparkles").font(.caption2).foregroundStyle(t.primary)
-                    Text("\(name) summoned" + (meta.isEmpty ? "" : " \u{00B7} \(meta)")).font(.caption.weight(.medium)).foregroundStyle(t.text3).lineLimit(1)
+                    Image(systemName: "person.fill").font(.caption2).foregroundStyle(t.primary)
+                    Text("\(name) started" + (meta.isEmpty ? "" : ", \(meta)")).font(.caption.weight(.medium)).foregroundStyle(t.text3).lineLimit(1)
                 }
                 .padding(.vertical, 6).contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -948,8 +955,8 @@ struct ChatRowView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 15)).foregroundStyle(t.error)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(name) failed").font(.system(size: 14, weight: .semibold)).foregroundStyle(t.onErrorContainer)
-                        Text(first).font(.system(size: 13)).foregroundStyle(t.onErrorContainer.opacity(0.85)).lineLimit(2)
+                        Text("\(name) failed").font(.footnote.weight(.semibold)).foregroundStyle(t.onErrorContainer)
+                        Text(first).font(.footnote).foregroundStyle(t.onErrorContainer.opacity(0.85)).lineLimit(2)
                     }
                     Spacer()
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(t.onErrorContainer.opacity(0.6))
@@ -967,16 +974,10 @@ struct ChatRowView: View {
                         Image(systemName: "questionmark").font(.system(size: 13, weight: .bold)).foregroundStyle(t.onWarn)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(name).font(.system(size: 15, weight: .semibold)).foregroundStyle(t.onWarnContainer)
+                        Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(t.onWarnContainer)
                         Text(settled ?? "Needs your answer").font(.caption.weight(.medium)).foregroundStyle(t.onWarnContainer.opacity(0.78))
                     }
                     Spacer()
-                    if settled == nil {
-                        Button { model.settleWorkerAsk(id: wid) } label: {
-                            Image(systemName: "checkmark.circle").font(.system(size: 20)).foregroundStyle(t.onWarnContainer.opacity(0.8))
-                                .frame(width: 40, height: 40).contentShape(Circle())
-                        }.buttonStyle(.plain).accessibilityLabel("Mark settled")
-                    }
                 }
                 if !text.isEmpty { MarkdownView(text: text) }
                 if settled == nil { cardButton("Answer", bg: t.warn, fg: t.onWarn) { model.openWorker(wid) } }
@@ -990,7 +991,7 @@ struct ChatRowView: View {
                 Button { model.openWorker(wid) } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(t.ok)
-                        Text("\(name) finished").font(.system(size: 14, weight: .semibold)).foregroundStyle(t.text)
+                        Text("\(name) finished").font(.footnote.weight(.semibold)).foregroundStyle(t.text)
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(t.text3)
                     }
@@ -1003,7 +1004,7 @@ struct ChatRowView: View {
                         MarkdownView(text: clipped ? String(text.prefix(260)) + "\u{2026}" : text)
                         if text.count > 260 {
                             Button { withAnimation(Motion.spring) { expandedWorkerDone.toggle() } } label: {
-                                Text(expandedWorkerDone ? "Show less" : "Show more").font(.system(size: 13, weight: .semibold))
+                                Text(expandedWorkerDone ? "Show less" : "Show more").font(.footnote.weight(.semibold))
                                     .foregroundStyle(t.primary).padding(.vertical, 6).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         }
@@ -1056,15 +1057,15 @@ struct ChatRowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let secret {
-                            Text("\(actor) asks for a secret").font(.system(size: 15, weight: .semibold)).foregroundStyle(t.text)
+                            Text("\(actor) asks for a secret").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
                             Spacer(minLength: 4)
                             Text(secret.name).font(.caption.monospaced()).foregroundStyle(t.text3)
                         } else if isQuestion {
-                            Text("\(actor) asks you").font(.system(size: 15, weight: .semibold)).foregroundStyle(t.text)
+                            Text("\(actor) asks you").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
                             if !sub.isEmpty { tagPill(sub, fg: t.text2) }
                             Spacer(minLength: 0)
                         } else {
-                            Text("\(actor) wants to \(target)").font(.system(size: 15, weight: .semibold)).foregroundStyle(t.text)
+                            Text("\(actor) wants to \(target)").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
                             if subagent { tagPill("subagent", fg: t.text3) }
                             Spacer(minLength: 0)
                         }
@@ -1080,9 +1081,9 @@ struct ChatRowView: View {
                 } else if action == "edit" {
                     diffBox(detail)
                 } else if isQuestion {
-                    Text(detail).font(.system(size: 15)).foregroundStyle(t.text)
+                    Text(detail).font(.subheadline).foregroundStyle(t.text)
                 } else {
-                    Text(detail).font(.system(size: 13, design: .monospaced)).foregroundStyle(t.text2)
+                    Text(detail).font(.footnote.monospaced()).foregroundStyle(t.text2)
                         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                         .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
@@ -1099,8 +1100,7 @@ struct ChatRowView: View {
             }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(settled ? t.containerHighest : t.primary, lineWidth: settled ? 1 : 1.5))
+        .background(isQuestion && !settled ? t.warnContainer : t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .opacity(busy ? 0.65 : 1.0).animation(Motion.snappy, value: settled)
     }
 
@@ -1114,7 +1114,7 @@ struct ChatRowView: View {
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(Array(raw.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                     let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++"), isDel = line.hasPrefix("-") && !line.hasPrefix("---")
-                    Text(line).font(.system(size: 12, design: .monospaced))
+                    Text(line).font(.caption.monospaced())
                         .foregroundStyle(isAdd ? t.ok : (isDel ? t.error : t.text2))
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
                         .background(isAdd ? t.okContainer.opacity(0.4) : (isDel ? t.errorContainer.opacity(0.4) : Color.clear))
@@ -1182,8 +1182,8 @@ struct ChatRowView: View {
                         HStack(spacing: 10) {
                             if opt.broad { Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(t.warn) }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(opt.label).font(.system(size: 14, weight: .medium)).foregroundStyle(opt.broad ? t.onWarnContainer : t.text)
-                                let meta = [opt.rule, opt.whereText].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+                                Text(opt.label).font(.footnote.weight(.medium)).foregroundStyle(opt.broad ? t.onWarnContainer : t.text)
+                                let meta = [opt.rule, opt.whereText].filter { !$0.isEmpty }.joined(separator: ", ")
                                 if !meta.isEmpty {
                                     Text(meta).font(.caption2.monospaced()).foregroundStyle(opt.broad ? t.onWarnContainer.opacity(0.8) : t.text3).lineLimit(2)
                                 }
@@ -1199,7 +1199,7 @@ struct ChatRowView: View {
 
         if showNoteField {
             TextField(isQuestion ? "Write an answer" : "Add a note", text: $noteInput)
-                .font(.system(size: 14)).foregroundStyle(t.text).padding(.horizontal, 12).padding(.vertical, 9)
+                .font(.footnote).foregroundStyle(t.text).padding(.horizontal, 12).padding(.vertical, 9)
                 .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
 
@@ -1228,14 +1228,14 @@ struct ChatRowView: View {
     @ViewBuilder
     private func secretCardBody(aid: String, secret: SecretRequest, busy: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !secret.label.isEmpty { Text(secret.label).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text) }
+            if !secret.label.isEmpty { Text(secret.label).font(.footnote.weight(.medium)).foregroundStyle(t.text) }
             if !secret.reason.isEmpty { Text(secret.reason).font(.caption).foregroundStyle(t.text2) }
             if secret.replaces { Text("Replaces the existing \(secret.name) file.").font(.caption.weight(.medium)).foregroundStyle(t.warn) }
             if secret.multiline {
-                TextEditor(text: $secretInput).font(.system(size: 13, design: .monospaced)).frame(minHeight: 72)
+                TextEditor(text: $secretInput).font(.footnote.monospaced()).frame(minHeight: 72)
                     .scrollContentBackground(.hidden).padding(8).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
-                SecureField("Secret value", text: $secretInput).font(.system(size: 14, design: .monospaced))
+                SecureField("Secret value", text: $secretInput).font(.footnote.monospaced())
                     .padding(10).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             if let err = secretError { Text(err).font(.caption).foregroundStyle(t.error) }
@@ -1287,12 +1287,12 @@ struct ArtifactCardView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous).fill(t.tonal).frame(width: 40, height: 40)
                     Image(systemName: artifact.isSvg ? "square.on.circle" : "chevron.left.forwardslash.chevron.right")
-                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(t.onTonal)
+                        .font(.callout.weight(.semibold)).foregroundStyle(t.onTonal)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(artifact.displayTitle).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
+                    Text(artifact.displayTitle).font(.footnote.weight(.medium)).foregroundStyle(t.text).lineLimit(1)
                     HStack(spacing: 6) {
-                        Text(artifact.badge).font(.system(size: 10, weight: .semibold)).foregroundStyle(t.onTonal)
+                        Text(artifact.badge).font(.caption2.weight(.semibold)).foregroundStyle(t.onTonal)
                             .padding(.horizontal, 6).padding(.vertical, 2).background(t.tonal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         Text(artifact.sizeText).font(.caption).foregroundStyle(t.text3)
                     }
@@ -1323,7 +1323,7 @@ struct ArtifactSheetView: View {
             ZStack {
                 t.surface.ignoresSafeArea()
                 if let err = loadError {
-                    Text(err).font(.system(size: 14)).foregroundStyle(t.error).multilineTextAlignment(.center).padding(20)
+                    Text(err).font(.footnote).foregroundStyle(t.error).multilineTextAlignment(.center).padding(20)
                 } else if let body = content {
                     if scenePhase != .background { SandboxedArtifactWebView(content: body, isSvg: artifact.isSvg) }
                 } else { ProgressView().tint(t.primary) }
@@ -1331,7 +1331,7 @@ struct ArtifactSheetView: View {
             .navigationTitle(artifact.displayTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    Text(artifact.badge).font(.system(size: 11, weight: .semibold)).foregroundStyle(t.onTonal)
+                    Text(artifact.badge).font(.caption2.weight(.semibold)).foregroundStyle(t.onTonal)
                         .padding(.horizontal, 7).padding(.vertical, 3).background(t.tonal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -1425,7 +1425,7 @@ private struct AttachmentChipShell: View {
             HStack(spacing: 10) {
                 Image(systemName: icon).font(.system(size: 16)).foregroundStyle(onUser ? t.onPrimaryContainer : t.primary)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 14, weight: .medium)).foregroundStyle(onUser ? t.onPrimaryContainer : t.text).lineLimit(1)
+                    Text(title).font(.footnote.weight(.medium)).foregroundStyle(onUser ? t.onPrimaryContainer : t.text).lineLimit(1)
                     if !subtitle.isEmpty {
                         Text(subtitle).font(.caption2).foregroundStyle(onUser ? t.onPrimaryContainer.opacity(0.75) : t.text3)
                     }
@@ -1472,7 +1472,7 @@ struct LocalInlineImageView: View {
     @Environment(\.tokens) private var t
     @State private var image: UIImage?
     @State private var failed = false
-    private var cacheKey: String { "api/local?path=\(Api.escape(ref.path))&raw=1" }
+    private var cacheKey: String { Api.localPath(ref.path, raw: true, thumb: true) }
 
     var body: some View {
         Group {
@@ -1505,7 +1505,7 @@ struct ServerImageView: View {
     @Environment(\.tokens) private var t
     @State private var image: UIImage?
     @State private var failed = false
-    private var cacheKey: String { thumb ? "api/files/\(Api.escape(file))?w=thumb" : "api/files/\(Api.escape(file))" }
+    private var cacheKey: String { Api.filePath(file, thumb: thumb) }
 
     var body: some View {
         Group {
@@ -1576,7 +1576,7 @@ struct ImageLightboxView: View {
                                 Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
                                 Text(saved ? "Saved" : "Save")
                             }
-                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.white)
                             .padding(.horizontal, 14).frame(height: 42).background(.ultraThinMaterial, in: Capsule()).contentShape(Capsule())
                         }.buttonStyle(.plain)
                     }
