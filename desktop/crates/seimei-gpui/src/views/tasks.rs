@@ -1,0 +1,1557 @@
+//! Tasks lane (`Now`, `All tasks`, and `Archived`) matching web/tasks.js and web/style.css.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Div, ElementId, FontWeight, HighlightStyle, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, SharedString, StyledText, div, px,
+};
+use seimei_client::format::{clock_local, now_secs, phase_ms, shape_of};
+use serde_json::Value;
+
+use super::{
+    LayoutExt, error_banner_shell, group_by_day, group_radii, icon_tile_round, page_scroll, section_heading_with_count,
+    section_title, tabular_text, v_stack,
+};
+use crate::app::SeimeiApp;
+use crate::assets::{Icon, icon};
+use crate::components::widgets::{
+    apply_group_radii, connected_segmented_button, empty_state, focus_ring_style, is_activate_key, tonal_pill,
+};
+use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
+use crate::shapes::{animated_chevron, shaped_badge, shaped_badge_arrive, wavy_progress};
+use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
+
+const STALE_SECS: f64 = 3.0 * 86_400.0;
+const SWIPE_LOCK_PX: f32 = 12.0;
+const SWIPE_ARM_PX: f32 = 96.0;
+const SWIPE_MAX_PX: f32 = 160.0;
+
+#[derive(Clone, Debug)]
+struct SwipeDrag {
+    tid: String,
+    start_x: f32,
+    start_y: f32,
+    locked: bool,
+}
+
+thread_local! {
+    static SWIPE_DRAG: RefCell<Option<SwipeDrag>> = const { RefCell::new(None) };
+    static LAST_SWIPE_END_MS: RefCell<u64> = const { RefCell::new(0) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TaskNavTarget {
+    Worker(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskKind {
+    Ask,
+    Review,
+    You,
+    Run,
+    Open,
+    Done,
+}
+
+#[derive(Clone, Debug)]
+enum SubPart {
+    Plain(String),
+    Warn(String),
+    Accent(String),
+}
+
+fn task_nav_target(item: &Value) -> Option<TaskNavTarget> {
+    item["worker"].as_str().filter(|s| !s.is_empty()).map(|wid| TaskNavTarget::Worker(wid.to_string()))
+}
+
+fn open_task_target(app: &mut SeimeiApp, target: &TaskNavTarget, cx: &mut Context<SeimeiApp>) {
+    match target {
+        TaskNavTarget::Worker(wid) => app.open_worker_detail(wid.clone(), cx),
+    }
+}
+
+fn meta_parts(item: &Value, show_project: bool) -> Vec<SubPart> {
+    let mut out = Vec::new();
+    let proj = item["project"].as_str().unwrap_or("");
+    let owner = item["owner"].as_str().unwrap_or("");
+    if !owner.is_empty() && owner != "you" && (show_project || owner != proj) {
+        out.push(SubPart::Plain(owner.to_string()));
+    }
+    out
+}
+
+fn stale_days(item: &Value, paused_projects: &HashSet<&str>, now: f64) -> u64 {
+    let state = item["state"].as_str().unwrap_or("open");
+    if state == "done" {
+        return 0;
+    }
+    let proj = item["project"].as_str().unwrap_or("");
+    let parked = state == "paused" || paused_projects.contains(proj);
+    if !parked {
+        return 0;
+    }
+    let last = item["since"].as_f64().unwrap_or(0.0).max(item["updated"].as_f64().unwrap_or(0.0));
+    let idle = now - last;
+    if idle >= STALE_SECS { (idle / 86_400.0).floor() as u64 } else { 0 }
+}
+
+fn task_steps(item: &Value) -> Option<(u64, u64, String)> {
+    if let Some(ss) = item["steps"].as_array()
+        && !ss.is_empty()
+    {
+        let done = ss.iter().filter(|s| s["state"].as_str() == Some("completed")).count() as u64;
+        let cur = ss
+            .iter()
+            .find(|s| s["state"].as_str() == Some("in_progress"))
+            .and_then(|s| s["title"].as_str())
+            .unwrap_or("")
+            .to_string();
+        return Some((done, ss.len() as u64, cur));
+    }
+    let total = item["total"].as_u64().or_else(|| item["progress"]["total"].as_u64()).unwrap_or(0);
+    if total > 0 {
+        let done = item["done"].as_u64().or_else(|| item["progress"]["done"].as_u64()).unwrap_or(0);
+        let cur = item["step"].as_str().or_else(|| item["doing"].as_str()).unwrap_or("").to_string();
+        return Some((done, total, cur));
+    }
+    None
+}
+
+fn by_pos(a: &Value, b: &Value) -> std::cmp::Ordering {
+    a["pos"].as_i64().unwrap_or(0).cmp(&b["pos"].as_i64().unwrap_or(0))
+}
+
+fn is_mine(item: &Value) -> bool {
+    item["owner"].as_str() == Some("you") && item["state"].as_str() == Some("open")
+}
+
+fn project_rank(live: &[&Value]) -> u8 {
+    if live.iter().any(|t| t["state"].as_str() == Some("asks")) {
+        0
+    } else if live.iter().any(|t| t["state"].as_str() == Some("review")) {
+        1
+    } else if live.iter().any(|t| t["state"].as_str() == Some("running")) {
+        2
+    } else {
+        3
+    }
+}
+
+fn live_task_order(state: &str) -> u8 {
+    match state {
+        "review" => 0,
+        "asks" | "running" => 1,
+        "open" => 2,
+        _ => 3,
+    }
+}
+
+fn paused_project_set(data: &Value) -> HashSet<&str> {
+    data["projects"]
+        .as_array()
+        .map(|ps| {
+            ps.iter().filter(|p| p["paused"].as_bool().unwrap_or(false)).filter_map(|p| p["name"].as_str()).collect()
+        })
+        .unwrap_or_default()
+}
+
+fn collect_tasks(data: &Value) -> Vec<&Value> {
+    if let Some(arr) = data["tasks"].as_array() {
+        return arr.iter().collect();
+    }
+    if let Some(arr) = data["items"].as_array() {
+        return arr.iter().collect();
+    }
+    let mut out = Vec::new();
+    if let Some(projects) = data["projects"].as_array() {
+        for p in projects {
+            if let Some(ts) = p["tasks"].as_array() {
+                out.extend(ts.iter());
+            }
+        }
+    }
+    out
+}
+
+/// Live tasks belonging to non-paused projects (matching `active()` in web/tasks.js).
+fn active_tasks(data: &Value) -> Vec<&Value> {
+    let paused = paused_project_set(data);
+    collect_tasks(data)
+        .into_iter()
+        .filter(|t| {
+            let state = t["state"].as_str().unwrap_or("open");
+            let proj = t["project"].as_str().unwrap_or("");
+            state != "done" && state != "paused" && !paused.contains(proj)
+        })
+        .collect()
+}
+
+/// Each shikigami's next open task in `pos` order (matching `nexts()` in web/tasks.js).
+fn next_per_owner<'a>(ts: &[&'a Value]) -> Vec<&'a Value> {
+    let mut sorted = ts.to_vec();
+    sorted.sort_by(|a, b| by_pos(a, b));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in sorted {
+        let state = item["state"].as_str().unwrap_or("open");
+        let owner = item["owner"].as_str().unwrap_or("");
+        if state == "open" && owner != "you" && seen.insert(owner) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Collapsed project summary capped to top 2 priority states plus optional stale warning.
+fn collapsed_summary_parts(live: &[&Value], paused_projects: &HashSet<&str>, now: f64) -> Vec<SubPart> {
+    let (mut asks, mut review, mut you, mut running, mut open) = (0usize, 0, 0, 0, 0);
+    let mut max_stale = 0u64;
+    for t in live {
+        match t["state"].as_str() {
+            Some("asks") => asks += 1,
+            Some("review") => review += 1,
+            Some("running") => running += 1,
+            Some("open") if t["owner"].as_str() == Some("you") => you += 1,
+            Some("open") => open += 1,
+            _ => {}
+        }
+        max_stale = max_stale.max(stale_days(t, paused_projects, now));
+    }
+    let mut parts = Vec::new();
+
+    if asks > 0 {
+        parts.push(SubPart::Warn(if asks == 1 { "1 question".into() } else { format!("{asks} questions") }));
+    }
+    if review > 0 {
+        parts.push(SubPart::Warn(format!("{review} review")));
+    }
+    if you > 0 {
+        parts.push(SubPart::Warn(format!("{you} for you")));
+    }
+    if running > 0 {
+        parts.push(SubPart::Accent(format!("{running} running")));
+    }
+    if open > 0 {
+        parts.push(SubPart::Plain(format!("{open} open")));
+    }
+    parts.truncate(2);
+
+    if max_stale > 0 {
+        parts.push(SubPart::Warn(format!("untouched {max_stale} days")));
+    }
+    parts
+}
+
+/// Merges today's done tasks from the live board with server archive rows, deduplicated by id and newest-first.
+fn merge_archive_tasks<'a>(board: Option<&'a Value>, archive: Option<&'a Value>) -> Vec<&'a Value> {
+    let arch_rows: &[Value] = archive.and_then(|v| v["tasks"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let mut seen: HashSet<&str> = arch_rows.iter().filter_map(|t| t["id"].as_str()).collect();
+    let mut out: Vec<&'a Value> = Vec::with_capacity(arch_rows.len());
+    if let Some(b) = board {
+        for t in collect_tasks(b) {
+            if t["state"].as_str() == Some("done") {
+                let id = t["id"].as_str().unwrap_or("");
+                if id.is_empty() || seen.insert(id) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out.extend(arch_rows.iter());
+    out.sort_by(|a, b| {
+        let ta = a["done_at"].as_f64().or_else(|| a["updated"].as_f64()).unwrap_or(0.0);
+        let tb = b["done_at"].as_f64().or_else(|| b["updated"].as_f64()).unwrap_or(0.0);
+        tb.total_cmp(&ta)
+    });
+    out
+}
+
+fn archive_matches(item: &Value, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    for key in ["id", "title", "project", "owner"] {
+        if item[key].as_str().is_some_and(|s| s.to_lowercase().contains(query_lower)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes case-insensitive byte highlight ranges for inline archive search matching.
+fn match_highlight_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let lower_text = text.to_lowercase();
+    let lower_q = q.to_lowercase();
+    if lower_text.len() != text.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = lower_text[start..].find(&lower_q) {
+        let abs = start + pos;
+        let end = abs + lower_q.len();
+        if text.is_char_boundary(abs) && text.is_char_boundary(end) {
+            ranges.push(abs..end);
+        }
+        start = end;
+    }
+    ranges
+}
+
+fn render_marked_text(text: String, query: &str, t: &SeimeiTheme) -> AnyElement {
+    let ranges = match_highlight_ranges(&text, query);
+    if ranges.is_empty() {
+        return div().truncate().child(text).into_any_element();
+    }
+    let style = HighlightStyle {
+        color: Some(t.on_primary_container),
+        background_color: Some(t.primary_container),
+        ..Default::default()
+    };
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = ranges.into_iter().map(|r| (r, style)).collect();
+    div().truncate().child(StyledText::new(text).with_highlights(highlights)).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sub_parts(
+    parts: &[SubPart],
+    item: Option<&Value>,
+    show_ref: bool,
+    plain_color: Hsla,
+    wrap_lines: bool,
+    t: &SeimeiTheme,
+) -> Div {
+    let mut text_row = div().flex_1().min_w_0().flex().items_center().gap(px(0.0));
+    if wrap_lines {
+        text_row = text_row.flex_wrap();
+    } else {
+        text_row = text_row.overflow_hidden();
+    }
+
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            text_row =
+                text_row.child(div().text_size(px(14.0)).line_height(px(20.0)).text_color(plain_color).child(", "));
+        }
+        let (text, color, weight) = match part {
+            SubPart::Plain(s) => (s, plain_color, FontWeight::NORMAL),
+            SubPart::Warn(s) => (s, t.warn, FontWeight::MEDIUM),
+            SubPart::Accent(s) => (s, t.primary, FontWeight::MEDIUM),
+        };
+        text_row = text_row.child(
+            div().text_size(px(14.0)).line_height(px(20.0)).font_weight(weight).text_color(color).child(text.clone()),
+        );
+    }
+
+    let mut row = div().w_full().flex().items_center().gap(px(8.0)).child(text_row);
+
+    if let Some(it) = item
+        && show_ref
+        && let Some(id) = it["id"].as_str()
+        && id.starts_with('#')
+    {
+        row = row.child(tabular_text(id.to_string(), 12.0, Some(16.0), t.text_3, FontWeight::NORMAL).flex_none());
+    }
+
+    row
+}
+
+fn render_user_tick_button(
+    id: String,
+    key_prefix: &str,
+    idx: usize,
+    done: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let id_tick = id.clone();
+    let visual: AnyElement = if done {
+        icon(Icon::Check, 20.0, t.ok).into_any_element()
+    } else {
+        div().size(px(24.0)).rounded_full().border_2().border_color(t.warn).into_any_element()
+    };
+
+    div()
+        .id(ElementId::Name(SharedString::from(format!("tick-{key_prefix}-{id}-{idx}"))))
+        .size(px(40.0))
+        .flex_none()
+        .rounded_full()
+        .center_row()
+        .cursor_pointer()
+        .focus_visible(|s| focus_ring_style(s, t))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            if !id_tick.is_empty() {
+                app.tick_task_with_undo(id_tick.clone(), !done, true, cx);
+            }
+        }))
+        .child(visual)
+}
+
+fn tasks_view_seg(
+    id: &'static str,
+    label: &'static str,
+    idx: usize,
+    view: &'static str,
+    active: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    connected_segmented_button(id, label, idx, 3, active, true, t.container, t).on_click(cx.listener(
+        move |app, _, _, cx| {
+            app.state.tasks_view = view.into();
+            app.prefs.tasks_view = view.into();
+            app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
+            if view == "watches" {
+                app.refresh_watches(cx);
+            }
+            cx.notify();
+        },
+    ))
+}
+
+fn tasks_page(content: impl gpui::IntoElement, bottom_pad: f32, app: &SeimeiApp) -> gpui::Stateful<Div> {
+    page_scroll(
+        "tasks-scroll",
+        div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(content),
+        12.0,
+        bottom_pad,
+        app,
+    )
+}
+
+fn tasks_placeholder(switcher: Div, title: &str, subtitle: &str, t: &SeimeiTheme) -> AnyElement {
+    div().w_full().col().child(switcher).child(empty_state(title, subtitle, t)).into_any_element()
+}
+
+fn centered_status(msg: &str, py: f32, t: &SeimeiTheme) -> Div {
+    div()
+        .full_py(py)
+        .flex()
+        .justify_center()
+        .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg.to_string()))
+}
+
+fn swipe_state(app: &SeimeiApp, eligible: bool, id: &str) -> (f32, bool, bool) {
+    let dx = if eligible && app.state.tasks_swipe_tid.as_deref() == Some(id) { app.state.tasks_swipe_dx } else { 0.0 };
+    (dx, dx > 0.0, dx >= SWIPE_ARM_PX)
+}
+
+fn swipe_overlay(armed: bool, t: &SeimeiTheme) -> Div {
+    div()
+        .absolute()
+        .left(px(20.0))
+        .top_0()
+        .bottom_0()
+        .row()
+        .type_style(14.0, FontWeight::BOLD, t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
+        .child("Done")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swipe_row_shell(
+    id: String,
+    idx: usize,
+    total: usize,
+    bg: Hsla,
+    swiping_this: bool,
+    armed: bool,
+    inner: impl IntoElement,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    group_radii(
+        div().id(ElementId::Name(SharedString::from(id))).relative().w_full().overflow_hidden().bg(if swiping_this {
+            t.ok_container
+        } else {
+            bg
+        }),
+        idx,
+        total,
+    )
+    .focus_visible(|s| focus_ring_style(s, t))
+    .when(swiping_this, |el| el.child(swipe_overlay(armed, t)))
+    .child(inner)
+}
+
+fn group_card(id: impl Into<String>, idx: usize, total: usize, bg: Hsla, t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    let hover = state_layer_hover(t.text, bg);
+    let press = state_layer_press(t.text, bg);
+    let id = ElementId::Name(SharedString::from(id.into()));
+    group_radii(div().id(id).w_full().bg(bg), idx, total).pointer_hover_press(hover, press)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn board_nav_card(
+    id: &'static str,
+    gap: f32,
+    title: Div,
+    subtitle: String,
+    leading: Option<AnyElement>,
+    trailing: impl IntoElement,
+    bottom_radius: f32,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+    on_click: impl Fn(&mut SeimeiApp, &mut Context<SeimeiApp>) + 'static,
+) -> gpui::Stateful<Div> {
+    let hover = state_layer_hover(t.text, t.container);
+    let press = state_layer_press(t.text, t.container);
+    let mut card = div()
+        .id(id)
+        .full_mt(16.0)
+        .row_box(64.0, 16.0, 12.0)
+        .rounded_tl(px(M3Shape::LG_INC))
+        .rounded_tr(px(M3Shape::LG_INC))
+        .rounded_bl(px(bottom_radius))
+        .rounded_br(px(bottom_radius))
+        .bg(t.container)
+        .row_gap(gap)
+        .pointer_hover_press(hover, press)
+        .on_click(cx.listener(move |app, _, _, cx| on_click(app, cx)));
+    if let Some(leading) = leading {
+        card = card.child(leading);
+    }
+    card.child(
+        div()
+            .fill_gap(2.0)
+            .child(title)
+            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3).truncate()).child(subtitle)),
+    )
+    .child(trailing)
+}
+
+pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
+    let t = &app.theme;
+    let view = app.state.tasks_view.as_str();
+    let all_view = view == "all";
+    let watches_view = view == "watches";
+    let bottom_pad = if app.state.snack.is_some() { 96.0 } else { 36.0 };
+
+    if app.state.tasks_show_archived {
+        let body = render_tasks_archive(app, cx);
+        return tasks_page(body, bottom_pad, app);
+    }
+
+    let switcher = div()
+        .w_full()
+        .flex()
+        .gap(px(2.0))
+        .mb(px(8.0))
+        .child(tasks_view_seg("tv-now", "Now", 0, "now", view == "now", t, cx))
+        .child(tasks_view_seg("tv-all", "All", 1, "all", all_view, t, cx))
+        .child(tasks_view_seg("tv-watches", "Watches", 2, "watches", watches_view, t, cx));
+
+    if watches_view {
+        return tasks_page(
+            div().w_full().col().child(switcher).child(crate::views::secondary::render_watches_content(app, cx)),
+            bottom_pad,
+            app,
+        );
+    }
+    let content: AnyElement = match &app.state.tasks {
+        None => {
+            if let Some(err) = &app.state.tasks_error
+                && !app.state.tasks_loading
+            {
+                div()
+                    .w_full()
+                    .col()
+                    .child(switcher)
+                    .child(
+                        div()
+                            .full_py(48.0)
+                            .px(px(24.0))
+                            .col_center_gap(12.0)
+                            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
+                            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                            .child(
+                                tonal_pill("tasks-retry", "Retry", t)
+                                    .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                tasks_placeholder(switcher, "Tasks", "Loading board...", t)
+            }
+        }
+        Some(data) => {
+            let all_items = collect_tasks(data);
+            let archived_count = data["archived"].as_u64().unwrap_or(0);
+            if all_items.is_empty() && archived_count == 0 {
+                tasks_placeholder(
+                    switcher,
+                    "No tasks",
+                    if all_view { "No tasks on the board yet." } else { "Tasks agents need from you appear here." },
+                    t,
+                )
+            } else {
+                let mut wrap = div().w_full().flex().flex_col().child(switcher);
+                if let Some(err) = &app.state.tasks_error
+                    && !app.state.tasks_loading
+                {
+                    wrap = wrap.child(
+                        error_banner_shell(t)
+                            .mt(px(8.0))
+                            .px(px(16.0))
+                            .between_gap(12.0)
+                            .child(div().flex_1().min_w_0().truncate().child(format!("Couldn't refresh tasks: {err}")))
+                            .child(
+                                div()
+                                    .id("tasks-inline-retry")
+                                    .pad_xy(10.0, 4.0)
+                                    .rounded_full()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx)))
+                                    .child("Retry"),
+                            ),
+                    );
+                }
+                if all_view {
+                    wrap = wrap.child(render_all_tasks(app, data, cx));
+                } else {
+                    wrap = wrap.child(render_now_tasks(app, data, cx));
+                }
+                wrap.into_any_element()
+            }
+        }
+    };
+
+    tasks_page(content, bottom_pad, app)
+}
+
+fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let now = now_secs();
+    let ts = active_tasks(data);
+
+    let mut asks: Vec<&Value> = ts.iter().copied().filter(|x| x["state"].as_str() == Some("asks")).collect();
+    let mut review: Vec<&Value> = ts.iter().copied().filter(|x| x["state"].as_str() == Some("review")).collect();
+    let mut yours: Vec<&Value> = ts.iter().copied().filter(|x| is_mine(x)).collect();
+    let mut running: Vec<&Value> = ts.iter().copied().filter(|x| x["state"].as_str() == Some("running")).collect();
+    for list in [&mut asks, &mut review, &mut yours, &mut running] {
+        list.sort_by(|a, b| by_pos(a, b));
+    }
+
+    let needs_count = asks.len() + review.len() + yours.len();
+    let up_next = next_per_owner(&ts);
+    let mut col = div().w_full().flex().flex_col();
+
+    // Needs you section (all asks, then all review, then 1 user task + "Show N more").
+    if needs_count == 0 {
+        let clear_since = app.state.tasks_clear_since.unwrap_or_else(|| {
+            collect_tasks(data).iter().filter_map(|x| x["done_at"].as_f64()).fold(0.0_f64, f64::max).max(0.0)
+        });
+        let clear_ts = if clear_since > 0.0 { clear_since } else { now };
+        let animated_badge = shaped_badge_arrive(
+            format!("all-clear-arrive-{}", clear_ts as u64),
+            "very-sunny",
+            40.0,
+            t.ok,
+            t.on_ok,
+            Some((Icon::Check, 24.0)),
+            app.freeze_motion,
+        );
+        col = col.child(
+            div()
+                .full_mt(16.0)
+                .pad_xy(16.0, 12.0)
+                .min_h(px(68.0))
+                .rounded_bg(M3Shape::XL, t.ok_container)
+                .text_color(t.on_ok_container)
+                .row_gap(16.0)
+                .child(animated_badge)
+                .child(
+                    div()
+                        .col()
+                        .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_ok_container)).child("All clear"))
+                        .child(
+                            M3Type::BODY_MD
+                                .apply(div().font(tabular_font()).text_color(t.on_ok_container))
+                                .child(format!("Since {}", clock_local(clear_ts))),
+                        ),
+                ),
+        );
+    } else {
+        col = col.child(section_heading_with_count("Needs you", needs_count, t.warn));
+        let expanded = app.state.tasks_needs_expanded || app.state.show_all_needs;
+        let shown_yours = if expanded { yours.len() } else { yours.len().min(1) };
+        let has_more = yours.len() > shown_yours;
+        let total_rows = asks.len() + review.len() + shown_yours + usize::from(has_more);
+
+        let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
+        let mut idx = 0usize;
+        for (list, kind, label) in [(&asks, TaskKind::Ask, "question"), (&review, TaskKind::Review, "review")] {
+            for item in list {
+                let mut parts = meta_parts(item, true);
+                parts.push(SubPart::Plain(label.into()));
+                grp = grp.child(render_needs_row(app, item, kind, parts, idx, total_rows, cx));
+                idx += 1;
+            }
+        }
+        for item in yours.iter().take(shown_yours) {
+            grp = grp.child(render_needs_row(
+                app,
+                item,
+                TaskKind::You,
+                vec![SubPart::Plain("your task".into())],
+                idx,
+                total_rows,
+                cx,
+            ));
+            idx += 1;
+        }
+        if has_more {
+            let rem = yours.len() - shown_yours;
+            let hover = state_layer_hover(t.on_warn_container, t.warn_container);
+            let press = state_layer_press(t.on_warn_container, t.warn_container);
+            grp = grp.child(
+                group_radii(
+                    div().id("needs-more").w_full().min_h(px(48.0)).px(px(16.0)).bg(t.warn_container),
+                    idx,
+                    total_rows,
+                )
+                .row()
+                .type_style(14.0, FontWeight::MEDIUM, t.on_warn_container)
+                .pointer_hover_press(hover, press)
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.state.tasks_needs_expanded = true;
+                    app.state.show_all_needs = true;
+                    cx.notify();
+                }))
+                .child(format!("Show {rem} more")),
+            );
+        }
+        col = col.child(grp);
+    }
+
+    // Running section with wavy progress bar.
+    if !running.is_empty() {
+        col = col.child(section_heading_with_count("Running", running.len(), t.primary));
+        let n = running.len();
+        col = col.child(
+            v_stack(2.0).children(running.iter().enumerate().map(|(i, item)| render_running_row(app, item, i, n, cx))),
+        );
+    }
+
+    // Up next section (all shikigami's next open task; no 6-item cap).
+    if !up_next.is_empty() {
+        col = col.child(section_heading_with_count("Up next", up_next.len(), t.text_2));
+        let n = up_next.len();
+        col = col.child(v_stack(2.0).children(up_next.iter().enumerate().map(|(i, item)| {
+            let owner = item["owner"].as_str().unwrap_or("");
+            let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner.to_string())] };
+            render_task_row(app, item, TaskKind::Open, parts, "upnext", i, n, false, false, "", cx)
+        })));
+    }
+
+    col
+}
+
+struct ProjectBucket<'a> {
+    name: String,
+    paused: bool,
+    live: Vec<&'a Value>,
+    done: Vec<&'a Value>,
+    orig_idx: usize,
+    rank: u8,
+}
+
+enum BoardRowItem<'a> {
+    ProjectHeader { name: String, live_len: usize, summary_parts: Vec<SubPart>, open: bool, idx_tag: String },
+    DoneFold { name: String, done_count: usize, shown: bool, idx_tag: String },
+    Task { item: &'a Value, kind: TaskKind, parts: Vec<SubPart>, run: bool, key_prefix: String },
+}
+
+fn build_project_buckets(data: &Value) -> (Vec<ProjectBucket<'_>>, Vec<ProjectBucket<'_>>, Vec<String>) {
+    let all = collect_tasks(data);
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    if let Some(ps) = data["projects"].as_array() {
+        for p in ps {
+            let name = p["name"].as_str().or_else(|| p["id"].as_str()).unwrap_or("").to_string();
+            if !name.is_empty() && !entries.iter().any(|(n, _)| n == &name) {
+                entries.push((name, p["paused"].as_bool().unwrap_or(false)));
+            }
+        }
+    }
+    for item in &all {
+        let proj = item["project"].as_str().unwrap_or("");
+        if !proj.is_empty() && !entries.iter().any(|(n, _)| n == proj) {
+            entries.push((proj.to_string(), false));
+        }
+    }
+
+    let mut active = Vec::new();
+    let mut held = Vec::new();
+    let mut gone = Vec::new();
+
+    for (orig_idx, (name, paused)) in entries.into_iter().enumerate() {
+        let mut live: Vec<&Value> = Vec::new();
+        let mut done: Vec<&Value> = Vec::new();
+        for &item in &all {
+            if item["project"].as_str() == Some(name.as_str()) {
+                (if item["state"].as_str() == Some("done") { &mut done } else { &mut live }).push(item);
+            }
+        }
+        done.sort_by(|a, b| b["done_at"].as_f64().unwrap_or(0.0).total_cmp(&a["done_at"].as_f64().unwrap_or(0.0)));
+
+        if live.is_empty() {
+            gone.push(name);
+            continue;
+        }
+        let rank = project_rank(&live);
+        let bucket = ProjectBucket { name, paused, live, done, orig_idx, rank };
+        if bucket.paused {
+            held.push(bucket);
+        } else {
+            active.push(bucket);
+        }
+    }
+
+    active.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.orig_idx.cmp(&b.orig_idx)));
+    held.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.orig_idx.cmp(&b.orig_idx)));
+    (active, held, gone)
+}
+
+fn flatten_board_rows<'a>(
+    app: &SeimeiApp,
+    buckets: Vec<ProjectBucket<'a>>,
+    next_ids: &HashSet<&str>,
+    paused_projects: &HashSet<&str>,
+    now: f64,
+    group_tag: &str,
+) -> Vec<BoardRowItem<'a>> {
+    let mut rows = Vec::new();
+    for (pi, bucket) in buckets.into_iter().enumerate() {
+        let open = app.state.open_projects.contains(&bucket.name);
+        let name = bucket.name.clone();
+        let summary_parts = if open { Vec::new() } else { collapsed_summary_parts(&bucket.live, paused_projects, now) };
+        rows.push(BoardRowItem::ProjectHeader {
+            name: name.clone(),
+            live_len: bucket.live.len(),
+            summary_parts,
+            open,
+            idx_tag: format!("{group_tag}-p{pi}"),
+        });
+        if !open {
+            continue;
+        }
+        // Done fold sits ABOVE live tasks, oldest at top when expanded.
+        if !bucket.done.is_empty() {
+            let shown = app.state.tasks_done_open.contains(&name) || app.state.open_done_projects.contains(&name);
+            rows.push(BoardRowItem::DoneFold {
+                name: name.clone(),
+                done_count: bucket.done.len(),
+                shown,
+                idx_tag: format!("{group_tag}-p{pi}-fold"),
+            });
+            if shown {
+                for item in bucket.done.into_iter().rev() {
+                    let mut parts = meta_parts(item, false);
+                    parts.push(SubPart::Plain("done".into()));
+                    rows.push(BoardRowItem::Task {
+                        item,
+                        kind: TaskKind::Done,
+                        parts,
+                        run: false,
+                        key_prefix: format!("{group_tag}-p{pi}-done"),
+                    });
+                }
+            }
+        }
+
+        let mut plain: Vec<&'a Value> = bucket.live;
+
+        let push_live_task = |rows: &mut Vec<BoardRowItem<'a>>, item: &'a Value, key_prefix: String| {
+            let state = item["state"].as_str().unwrap_or("open");
+            let owner = item["owner"].as_str().unwrap_or("");
+            let id = item["id"].as_str().unwrap_or("");
+            let days = stale_days(item, paused_projects, now);
+            let mut parts = meta_parts(item, false);
+            let (kind, run) = if days > 0 {
+                parts.push(SubPart::Plain(if state == "paused" { "paused".into() } else { state.to_string() }));
+                parts.push(SubPart::Warn(format!("untouched {days} days")));
+                (if owner == "you" { TaskKind::You } else { TaskKind::Open }, false)
+            } else if state == "asks" {
+                parts.push(SubPart::Plain("question".into()));
+                (TaskKind::Ask, false)
+            } else if state == "review" {
+                parts.push(SubPart::Plain("review".into()));
+                (TaskKind::Review, false)
+            } else if state == "running" {
+                let step =
+                    task_steps(item).map(|(_, _, c)| c).filter(|s| !s.is_empty()).unwrap_or_else(|| "running".into());
+                parts.push(SubPart::Plain(step));
+                (TaskKind::Run, true)
+            } else if owner == "you" {
+                parts.clear();
+                parts.push(SubPart::Plain(if state == "paused" { "paused".into() } else { "your task".into() }));
+                (TaskKind::You, false)
+            } else {
+                if next_ids.contains(id) {
+                    parts.push(SubPart::Accent("next".into()));
+                } else {
+                    parts.push(SubPart::Plain(if state == "paused" { "paused".into() } else { "open".into() }));
+                }
+                (TaskKind::Open, false)
+            };
+
+            rows.push(BoardRowItem::Task { item, kind, parts, run, key_prefix });
+        };
+
+        let sort_live = |list: &mut Vec<&'a Value>| {
+            list.sort_by(|a, b| {
+                let oa = live_task_order(a["state"].as_str().unwrap_or(""));
+                let ob = live_task_order(b["state"].as_str().unwrap_or(""));
+                oa.cmp(&ob).then_with(|| by_pos(a, b))
+            });
+        };
+
+        sort_live(&mut plain);
+        for item in plain {
+            push_live_task(&mut rows, item, format!("{group_tag}-p{pi}-live"));
+        }
+    }
+    rows
+}
+
+fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let total = rows.len();
+    let reduced = is_reduced_motion();
+    div().w_full().flex().flex_col().gap(px(2.0)).children(rows.into_iter().enumerate().map(|(idx, row_item)| {
+        match row_item {
+            BoardRowItem::ProjectHeader { name, live_len, summary_parts, open, idx_tag } => {
+                let name_click = name.clone();
+                let mut hdr = group_card(format!("prow-{idx_tag}"), idx, total, t.container, t)
+                    .row_box(64.0, 16.0, 12.0)
+                    .row_gap(12.0)
+                    .focus_visible(|s| focus_ring_style(s, t))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.toggle_task_project_open(name_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .fill_gap(2.0)
+                            .child(
+                                M3Type::TITLE_MD
+                                    .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate())
+                                    .child(name),
+                            )
+                            .when(!open && !summary_parts.is_empty(), |el| {
+                                el.child(render_sub_parts(&summary_parts, None, false, t.text_3, false, t))
+                            }),
+                    );
+
+                if open && live_len > 0 {
+                    hdr = hdr.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(24.0))
+                            .size_h_px(24.0, 8.0)
+                            .full_bg(t.container_highest)
+                            .font(tabular_font())
+                            .text_color(t.text_2)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .center_row()
+                            .child(live_len.to_string()),
+                    );
+                }
+
+                hdr = hdr.child(animated_chevron(
+                    format!("tprow-chev-{idx_tag}"),
+                    open,
+                    20.0,
+                    t.text_3,
+                    app.freeze_motion,
+                ));
+                if !reduced {
+                    hdr = hdr.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+                }
+                hdr
+            }
+            BoardRowItem::DoneFold { name, done_count, shown, idx_tag } => {
+                let done_name = name.clone();
+                let label = if shown { "Hide done".to_string() } else { format!("{done_count} done") };
+                let mut fold = group_card(format!("tfold-{idx_tag}"), idx, total, t.container_high, t)
+                    .min_h_pl_pr(48.0, 24.0, 16.0)
+                    .py(px(10.0))
+                    .row_gap(16.0)
+                    .text_size(px(14.0))
+                    .text_color(t.text_3)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.state.tasks_done_open.remove(&done_name) {
+                            app.state.tasks_done_open.insert(done_name.clone());
+                        }
+                        app.state.open_done_projects.remove(&done_name);
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Check, 18.0, t.ok))
+                    .child(label);
+                if !reduced {
+                    fold = fold.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+                }
+                fold
+            }
+            BoardRowItem::Task { item, kind, parts, run, key_prefix } => {
+                render_task_row(app, item, kind, parts, &key_prefix, idx, total, true, run, "", cx)
+            }
+        }
+    }))
+}
+
+fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let now = now_secs();
+    let paused_projects = paused_project_set(data);
+    let active = active_tasks(data);
+    let next_ids: HashSet<&str> = next_per_owner(&active).into_iter().filter_map(|x| x["id"].as_str()).collect();
+
+    let (active_buckets, held_buckets, gone_names) = build_project_buckets(data);
+    let mut col = div().w_full().mt(px(12.0)).flex().flex_col();
+
+    let active_rows = flatten_board_rows(app, active_buckets, &next_ids, &paused_projects, now, "act");
+    if !active_rows.is_empty() {
+        col = col.child(render_board_group(app, active_rows, cx));
+    }
+
+    if !held_buckets.is_empty() {
+        let held_count = held_buckets.len();
+        let held_names = held_buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+        let paused_open = app.state.tasks_paused_open;
+        let title = if held_count == 1 { "1 paused project".into() } else { format!("{held_count} paused projects") };
+        let toggle = board_nav_card(
+            "tasks-paused-toggle",
+            12.0,
+            M3Type::TITLE_MD.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_2)).child(title),
+            held_names,
+            None,
+            icon(if paused_open { Icon::ChevronUp } else { Icon::ChevronDown }, 20.0, t.text_3),
+            if paused_open { M3Shape::XS } else { M3Shape::LG_INC },
+            t,
+            cx,
+            |app, cx| {
+                app.state.tasks_paused_open = !app.state.tasks_paused_open;
+                cx.notify();
+            },
+        );
+
+        col = col.child(toggle);
+        if paused_open {
+            let held_rows = flatten_board_rows(app, held_buckets, &next_ids, &paused_projects, now, "held");
+            col = col.child(div().w_full().mt(px(2.0)).child(render_board_group(app, held_rows, cx)));
+        }
+    }
+
+    let live_done_count = collect_tasks(data).iter().filter(|x| x["state"].as_str() == Some("done")).count() as u64;
+    let done_count = data["archived"].as_u64().unwrap_or(0) + live_done_count;
+    if done_count > 0 {
+        let subtitle = if !gone_names.is_empty() {
+            format!("{}: all done", gone_names.join(", "))
+        } else {
+            format!("{done_count} done")
+        };
+        col = col.child(board_nav_card(
+            "tasks-archived-entry",
+            14.0,
+            M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Archived"),
+            subtitle,
+            Some(icon_tile_round(Icon::Archive, 20.0, 40.0, t.container_high, t.text_2).into_any_element()),
+            icon(Icon::ChevronRight, 20.0, t.text_3),
+            M3Shape::LG_INC,
+            t,
+            cx,
+            |app, cx| app.open_tasks_archive(cx),
+        ));
+    }
+
+    col
+}
+
+fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let now = now_secs();
+    let all_items = merge_archive_tasks(app.state.tasks.as_ref(), app.state.tasks_archive.as_ref());
+    let query_raw = app.state.tasks_archive_query.trim();
+    let query_lower = query_raw.to_lowercase();
+    let hits: Vec<&Value> = all_items.iter().copied().filter(|item| archive_matches(item, &query_lower)).collect();
+
+    let count_text = if query_raw.is_empty() {
+        all_items.len().to_string()
+    } else {
+        format!("{} of {}", hits.len(), all_items.len())
+    };
+
+    let back_base_bg = t.text.with_alpha(0.0);
+    let back_hover = state_layer_hover(t.text, back_base_bg);
+    let header = div()
+        .full_min_h(48.0)
+        .row_gap(8.0)
+        .child(
+            div()
+                .id("tarch-back")
+                .size(px(40.0))
+                .full_bg(back_base_bg)
+                .center_row()
+                .cursor_pointer()
+                .hover(move |s| s.bg(back_hover))
+                .on_click(cx.listener(|app, _, _, cx| app.close_tasks_archive(cx)))
+                .child(icon(Icon::Back, 20.0, t.text)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .baseline_gap(8.0)
+                .child(
+                    M3Type::TITLE_MD
+                        .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                        .child("Archived"),
+                )
+                .child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(count_text)),
+        );
+
+    let mut search_bar = div()
+        .full_mt(8.0)
+        .min_h(px(44.0))
+        .px(px(14.0))
+        .full_bg(t.container)
+        .row_gap(10.0)
+        .child(icon(Icon::Search, 18.0, t.text_3))
+        .child(div().flex_1().min_w_0().child(app.tasks_archive_input.clone()));
+
+    if !query_raw.is_empty() {
+        search_bar = search_bar.child(
+            div()
+                .id("tarch-clear")
+                .size(px(28.0))
+                .rounded_full()
+                .center_row()
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.state.tasks_archive_query.clear();
+                    app.tasks_archive_input.update(cx, |i, cx| i.set_value(String::new(), cx));
+                    cx.notify();
+                }))
+                .child(icon(Icon::Close, 16.0, t.text_3)),
+        );
+    }
+
+    let mut col = div().w_full().flex().flex_col().child(header).child(search_bar);
+
+    if app.state.tasks_archive_loading && hits.is_empty() {
+        return col.child(centered_status("Loading archive...", 48.0, t));
+    }
+
+    if hits.is_empty() {
+        let msg =
+            if query_raw.is_empty() { "Nothing done yet. Done items move here a day after." } else { "No matches" };
+        return col.child(centered_status(msg, 48.0, t));
+    }
+
+    let groups =
+        group_by_day(&hits, |item| item["done_at"].as_f64().or_else(|| item["updated"].as_f64()).unwrap_or(0.0), now);
+
+    for (gi, (day, rows)) in groups.into_iter().enumerate() {
+        col = col.child(section_title(day, t).mt(px(20.0)).mb(px(8.0)).px(px(16.0)));
+        let n = rows.len();
+        let prefix = format!("arch-{gi}");
+        let grp = v_stack(2.0).children(rows.into_iter().enumerate().map(|(i, (_, item))| {
+            let item = *item;
+            let proj = item["project"].as_str().unwrap_or("");
+            let owner = item["owner"].as_str().unwrap_or("");
+            let mut parts = Vec::new();
+            if !proj.is_empty() {
+                parts.push(SubPart::Plain(proj.to_string()));
+            }
+            if !owner.is_empty() && owner != "you" && owner != proj {
+                parts.push(SubPart::Plain(owner.to_string()));
+            }
+            render_task_row(app, item, TaskKind::Done, parts, &prefix, i, n, true, false, query_raw, cx)
+        }));
+        col = col.child(grp);
+    }
+
+    col
+}
+
+fn render_needs_row(
+    app: &SeimeiApp,
+    item: &Value,
+    kind: TaskKind,
+    parts: Vec<SubPart>,
+    idx: usize,
+    total: usize,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let t = &app.theme;
+    let id = item["id"].as_str().unwrap_or("").to_string();
+    let title = item["title"].as_str().unwrap_or("Task").to_string();
+    let owner = item["owner"].as_str().unwrap_or("");
+    let state = item["state"].as_str().unwrap_or("open");
+    let nav_target = task_nav_target(item);
+
+    let leading: AnyElement = if kind == TaskKind::You {
+        render_user_tick_button(id.clone(), "need", idx, state == "done", t, cx).into_any_element()
+    } else {
+        let ic = if kind == TaskKind::Review { Icon::Review } else { Icon::Question };
+        shaped_badge(
+            shape_of(owner),
+            40.0,
+            t.warn,
+            t.on_warn,
+            Some((ic, 20.0)),
+            false,
+            phase_ms(owner),
+            app.freeze_motion,
+        )
+        .into_any_element()
+    };
+
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, kind == TaskKind::You && state != "done", &id);
+
+    let inner = apply_group_radii(
+        div().w_full().min_h(px(64.0)).px(px(16.0)).py(px(12.0)).ml(px(swipe_dx)).bg(t.warn_container),
+        idx,
+        total,
+        M3Shape::XL,
+        M3Shape::SM,
+    )
+    .row_gap(16.0)
+    .child(leading)
+    .child(
+        div()
+            .fill_gap(2.0)
+            .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_warn_container).line_clamp(2)).child(title))
+            .child(render_sub_parts(&parts, Some(item), false, t.on_warn_container.with_alpha(0.85), true, t)),
+    );
+
+    let mut row =
+        swipe_row_shell(format!("tneed-{id}-{idx}"), idx, total, t.warn_container, swiping_this, armed, inner, t);
+
+    if kind == TaskKind::You && state != "done" && !id.is_empty() {
+        row = attach_swipe_to_tick(row, id, cx);
+    }
+
+    attach_row_activation(row, nav_target, cx)
+}
+
+fn render_running_row(
+    app: &SeimeiApp,
+    item: &Value,
+    idx: usize,
+    total: usize,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let t = &app.theme;
+    let id = item["id"].as_str().unwrap_or("");
+    let title = item["title"].as_str().unwrap_or("Task").to_string();
+    let step_info = task_steps(item);
+    let mut parts = meta_parts(item, true);
+    let (frac, prog_label) = if let Some((done, of, cur)) = step_info {
+        if !cur.is_empty() {
+            parts.push(SubPart::Plain(cur));
+        }
+        let f = if of > 0 { Some(done as f32 / of as f32) } else { None };
+        let lbl = if of > 0 { format!("{done} of {of}") } else { String::new() };
+        (f, lbl)
+    } else {
+        (None, String::new())
+    };
+    let nav_target = task_nav_target(item);
+
+    let bg = t.container;
+    let hover = state_layer_hover(t.text, bg);
+    let reduced = is_reduced_motion();
+    let mut row = group_radii(
+        div().id(ElementId::Name(SharedString::from(format!("trun-{id}-{idx}")))).full_row_box(64.0, 16.0, 12.0).bg(bg),
+        idx,
+        total,
+    )
+    .col_gap(2.0)
+    .focus_visible(|s| focus_ring_style(s, t))
+    .when(nav_target.is_some(), |el| el.hover(move |s| s.bg(hover)))
+    .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
+    .when(!parts.is_empty(), |el| el.child(render_sub_parts(&parts, Some(item), false, t.text_3, false, t)))
+    .child(render_progress_bar(frac, &prog_label, app.freeze_motion, t));
+    if !reduced {
+        row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+    }
+
+    attach_row_activation(row, nav_target, cx)
+}
+
+fn render_progress_bar(frac: Option<f32>, prog_label: &str, freeze_motion: bool, t: &SeimeiTheme) -> Div {
+    div()
+        .mt(px(8.0))
+        .w_full()
+        .row_gap(12.0)
+        .child(div().flex_1().child(wavy_progress(frac, t.primary, t.container_highest, freeze_motion)))
+        .when(!prog_label.is_empty(), |el| {
+            el.child(
+                M3Type::BODY_SM
+                    .apply(div().flex_none().font(tabular_font()).text_color(t.text_3))
+                    .child(prog_label.to_string()),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_task_row(
+    app: &SeimeiApp,
+    item: &Value,
+    kind: TaskKind,
+    parts: Vec<SubPart>,
+    key_prefix: &str,
+    idx: usize,
+    total: usize,
+    in_project: bool,
+    show_bar: bool,
+    highlight_query: &str,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let t = &app.theme;
+    let id = item["id"].as_str().unwrap_or("").to_string();
+    let title = item["title"].as_str().unwrap_or("Task").to_string();
+    let owner = item["owner"].as_str().unwrap_or("");
+    let state = item["state"].as_str().unwrap_or("open");
+    let done = state == "done" || kind == TaskKind::Done;
+    let nav_target = task_nav_target(item);
+    let is_ask_in = in_project && kind == TaskKind::Ask;
+
+    let base_bg = if is_ask_in {
+        t.warn_container
+    } else if in_project {
+        t.container_high
+    } else {
+        t.container
+    };
+    let title_fg = if is_ask_in {
+        t.on_warn_container
+    } else if done {
+        t.text_3
+    } else {
+        t.text
+    };
+    let sub_fg = if is_ask_in { t.on_warn_container.with_alpha(0.85) } else { t.text_3 };
+
+    let leading: Option<AnyElement> = if owner == "you" {
+        Some(render_user_tick_button(id.clone(), key_prefix, idx, done, t, cx).into_any_element())
+    } else if in_project {
+        let (ic, ic_color) = match kind {
+            TaskKind::Ask => (Icon::Question, t.on_warn_container),
+            TaskKind::Review => (Icon::Review, t.on_warn_container),
+            TaskKind::Run => (Icon::Timer, t.primary),
+            TaskKind::Done => (Icon::Check, t.ok),
+            TaskKind::Open | TaskKind::You => (Icon::OpenDot, t.text_3),
+        };
+        Some(div().size(px(40.0)).flex_none().center_row().child(icon(ic, 18.0, ic_color)).into_any_element())
+    } else {
+        None
+    };
+
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, owner == "you" && !done, &id);
+
+    let mut tx_col =
+        div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(2.0)).child(
+            M3Type::TITLE_MD.apply(div().text_color(title_fg)).child(render_marked_text(title, highlight_query, t)),
+        );
+
+    if !parts.is_empty() || (in_project && id.starts_with('#')) {
+        tx_col = tx_col.child(render_sub_parts(&parts, Some(item), in_project, sub_fg, false, t));
+    }
+    if show_bar {
+        let step_info = task_steps(item);
+        let (frac, prog_label) = match step_info {
+            Some((d, of, _)) if of > 0 => (Some(d as f32 / of as f32), format!("{d} of {of}")),
+            _ => (None, String::new()),
+        };
+        tx_col = tx_col.child(render_progress_bar(frac, &prog_label, app.freeze_motion, t));
+    }
+
+    let hover = state_layer_hover(title_fg, base_bg);
+    let reduced = is_reduced_motion();
+    let mut inner = group_radii(
+        div()
+            .id(ElementId::Name(SharedString::from(format!("trow-in-{key_prefix}-{id}-{idx}"))))
+            .full_row_box(if in_project { 56.0 } else { 64.0 }, 16.0, 10.0)
+            .ml(px(swipe_dx))
+            .bg(base_bg),
+        idx,
+        total,
+    )
+    .when(nav_target.is_some() && !swiping_this, |el| el.hover(move |s| s.bg(hover)))
+    .row_gap(12.0)
+    .children(leading)
+    .child(tx_col);
+    if !reduced && !swiping_this {
+        inner = inner.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+    }
+
+    let mut row =
+        swipe_row_shell(format!("trow-{key_prefix}-{id}-{idx}"), idx, total, base_bg, swiping_this, armed, inner, t);
+
+    if owner == "you" && !done && !id.is_empty() {
+        row = attach_swipe_to_tick(row, id, cx);
+    }
+
+    attach_row_activation(row, nav_target, cx)
+}
+
+fn attach_swipe_to_tick(row: gpui::Stateful<Div>, tid: String, cx: &mut Context<SeimeiApp>) -> gpui::Stateful<Div> {
+    let tid_down = tid.clone();
+    let tid_move = tid.clone();
+    let tid_up = tid;
+
+    row.on_mouse_down(MouseButton::Left, move |ev, _, _| {
+        let sx: f32 = ev.position.x.into();
+        let sy: f32 = ev.position.y.into();
+        SWIPE_DRAG.with(|cell| {
+            *cell.borrow_mut() = Some(SwipeDrag { tid: tid_down.clone(), start_x: sx, start_y: sy, locked: false });
+        });
+    })
+    .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            if app.state.tasks_swipe_tid.as_deref() == Some(tid_move.as_str()) {
+                SWIPE_DRAG.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                app.state.tasks_swipe_tid = None;
+                app.state.tasks_swipe_dx = 0.0;
+                cx.notify();
+            }
+            return;
+        }
+        let px_x: f32 = ev.position.x.into();
+        let px_y: f32 = ev.position.y.into();
+        let mut next_dx: Option<f32> = None;
+        SWIPE_DRAG.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(drag) = slot.as_mut() else { return };
+            if drag.tid != tid_move {
+                return;
+            }
+            let mx = px_x - drag.start_x;
+            let my = px_y - drag.start_y;
+            if !drag.locked {
+                if my.abs() > 8.0 && my.abs() >= mx.abs() {
+                    *slot = None;
+                    return;
+                }
+                if mx < SWIPE_LOCK_PX {
+                    return;
+                }
+                drag.locked = true;
+            }
+            next_dx = Some(mx.clamp(0.0, SWIPE_MAX_PX));
+        });
+        if let Some(dx) = next_dx
+            && (app.state.tasks_swipe_tid.as_deref() != Some(tid_move.as_str())
+                || (dx - app.state.tasks_swipe_dx).abs() >= 1.5)
+        {
+            app.state.tasks_swipe_tid = Some(tid_move.clone());
+            app.state.tasks_swipe_dx = dx;
+            cx.notify();
+        }
+    }))
+    .on_mouse_up(
+        MouseButton::Left,
+        cx.listener(move |app, _ev: &MouseUpEvent, _, cx| {
+            let ended_locked = SWIPE_DRAG.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.as_ref().is_some_and(|d| d.tid == tid_up) {
+                    slot.take().is_some_and(|d| d.locked)
+                } else {
+                    false
+                }
+            });
+            if ended_locked {
+                let armed = app.state.tasks_swipe_tid.as_deref() == Some(tid_up.as_str())
+                    && app.state.tasks_swipe_dx >= SWIPE_ARM_PX;
+                app.state.tasks_swipe_tid = None;
+                app.state.tasks_swipe_dx = 0.0;
+                LAST_SWIPE_END_MS.with(|c| *c.borrow_mut() = seimei_client::format::now_ms());
+                if armed {
+                    app.tick_task_with_undo(tid_up.clone(), true, true, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }),
+    )
+}
+
+fn attach_row_activation(
+    mut row: gpui::Stateful<Div>,
+    nav_target: Option<TaskNavTarget>,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    if let Some(target) = nav_target {
+        let target_key = target.clone();
+        row = row
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let recent_swipe =
+                    LAST_SWIPE_END_MS.with(|c| seimei_client::format::now_ms().saturating_sub(*c.borrow()) < 400);
+                if recent_swipe {
+                    return;
+                }
+                open_task_target(app, &target, cx);
+            }))
+            .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, _, cx| {
+                if is_activate_key(ev) {
+                    cx.stop_propagation();
+                    open_task_target(app, &target_key, cx);
+                }
+            }));
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn task_nav_target_links_worker() {
+        let nav = |v: Value| task_nav_target(&v);
+        assert_eq!(nav(json!({ "worker": "w1", "state": "running" })), Some(TaskNavTarget::Worker("w1".into())));
+        assert_eq!(nav(json!({ "worker": "w1", "state": "done" })), Some(TaskNavTarget::Worker("w1".into())));
+        assert_eq!(nav(json!({ "owner": "you", "state": "open" })), None);
+    }
+
+    #[test]
+    fn stale_detection_matches_web() {
+        let paused = HashSet::from(["held"]);
+        let now = 1_700_500_000.0;
+        let stale_item = json!({ "project": "held", "state": "open", "updated": now - 4.0 * 86_400.0 });
+        assert_eq!(stale_days(&stale_item, &paused, now), 4);
+        let fresh_item = json!({ "project": "held", "state": "open", "updated": now - 2.0 * 86_400.0 });
+        assert_eq!(stale_days(&fresh_item, &paused, now), 0);
+    }
+
+    #[test]
+    fn project_partitioning_ranking_and_archive_merge_match_web() {
+        let board = json!({ "projects": [{ "name": "quiet", "paused": false }, { "name": "urgent", "paused": false }, { "name": "held", "paused": true }, { "name": "finished", "paused": false }], "tasks": [{ "id": "#1", "project": "quiet", "owner": "w1", "state": "open", "pos": 1 }, { "id": "#2", "project": "urgent", "owner": "w2", "state": "asks", "pos": 1 }, { "id": "#3", "project": "held", "owner": "w3", "state": "open", "pos": 1 }, { "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 }], "archived": 1 });
+        let (active, held, gone) = build_project_buckets(&board);
+        assert_eq!(active.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["urgent", "quiet"]);
+        assert_eq!(held.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), vec!["held"]);
+        assert_eq!(gone, vec!["finished"]);
+
+        let archive = json!({ "tasks": [{ "id": "#4", "project": "finished", "owner": "you", "state": "done", "done_at": 200.0 }, { "id": "#5", "project": "old", "owner": "w1", "state": "done", "done_at": 100.0 }] });
+        let merged = merge_archive_tasks(Some(&board), Some(&archive));
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["id"], "#4");
+        assert_eq!(merged[1]["id"], "#5");
+        assert_eq!(match_highlight_ranges("Fix Cache Bug", "cache"), vec![4..9]);
+    }
+}
