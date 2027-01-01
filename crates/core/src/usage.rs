@@ -1953,7 +1953,7 @@ fn push_summary_rows(
 }
 fn projected_full_week(usd_week: f64, weekly_util: Option<f64>) -> Option<f64> {
     let u = weekly_util?;
-    (u >= 0.05 && usd_week > 0.0).then(|| usd_week / u)
+    (u >= 0.05 && usd_week > 0.0).then_some(usd_week / u)
 }
 fn yield_json(usd_week: f64, weekly_util: Option<f64>) -> Value {
     let r2 = |x: f64| (x * 100.0).round() / 100.0;
