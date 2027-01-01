@@ -588,6 +588,7 @@ impl Dispatcher {
     fn post(
         &self,
         text: &str,
+        prompt: Option<&str>,
         names: &[String],
         mut images: Vec<(String, String)>,
         files: &[Value],
@@ -637,7 +638,9 @@ impl Dispatcher {
         if added.is_none() {
             return id;
         }
-        let mut body = if let Some(extra) = spoken {
+        let mut body = if let Some(prompt) = prompt {
+            prompt.to_string()
+        } else if let Some(extra) = spoken {
             if extra.is_empty() { format!("[voice call] {text}") } else { format!("[voice call] {text}\n\n{extra}") }
         } else {
             text.to_string()
@@ -702,8 +705,24 @@ impl Dispatcher {
         cid: Option<&str>,
         reply: Option<&Value>,
         from_pc: bool,
-    ) {
-        self.post(text, names, images, files, cid, reply, None, None, from_pc);
+    ) -> i64 {
+        self.post(text, None, names, images, files, cid, reply, None, None, from_pc)
+    }
+
+    /// Sends a user message whose logged text differs from the prompt delivered to the dispatcher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_prompt_from(
+        &self,
+        text: &str,
+        prompt: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) -> i64 {
+        self.post(text, Some(prompt), names, images, files, cid, reply, None, None, from_pc)
     }
 
     pub fn send_from_thread(&self, text: &str, thread: (&str, &str), reply: Option<&Value>) {
@@ -712,11 +731,11 @@ impl Dispatcher {
 
     /// Sends a project thread's message to Main, recording whether it originated from a PC client.
     pub fn send_from_thread_from(&self, text: &str, thread: (&str, &str), reply: Option<&Value>, from_pc: bool) {
-        self.post(text, &[], vec![], &[], None, reply, Some(thread), None, from_pc);
+        self.post(text, None, &[], vec![], &[], None, reply, Some(thread), None, from_pc);
     }
 
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(extra), false)
+        self.post(text, None, &[], vec![], &[], None, None, None, Some(extra), false)
     }
 
     pub fn send_spoken_audio(&self, wav_bytes: &[u8], extra: &str) -> i64 {

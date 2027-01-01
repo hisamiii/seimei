@@ -1,7 +1,10 @@
 //! Server-driven slash commands: registry, `GET /api/commands`, and inline execution for `POST /api/send`.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::{Query, State};
 use axum::response::Response;
 use seimei_core::dispatcher::CommandEvent;
 use seimei_core::permissions::MODES;
@@ -10,7 +13,7 @@ use seimei_core::util::{as_text, chars, now};
 use seimei_core::workers::{ACTIVE, NewThread, first_line, stoppable};
 use serde_json::{Value, json};
 
-use crate::{ApiError, ApiResult, App, ok};
+use crate::{ApiError, ApiResult, App, ok, skills};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
@@ -32,17 +35,69 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "help", args: "", summary: "List available slash commands" },
 ];
 
-pub fn list_json() -> Value {
-    Value::Array(COMMANDS.iter().map(|c| json!({"name": c.name, "args": c.args, "summary": c.summary})).collect())
+/// A parsed skill slash command: its name, canonical SKILL.md path, and trailing prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillInvocation {
+    pub name: String,
+    pub path: PathBuf,
+    pub args: String,
 }
-pub async fn list() -> Response {
-    ok(list_json())
+
+/// JSON array of registered built-in commands and discovered skills for GET /api/commands and bootstrap payloads.
+pub fn list_json() -> Value {
+    list_json_at(None)
+}
+
+/// JSON array for a workspace cwd: built-ins first, then skills sorted by name.
+pub fn list_json_at(cwd: Option<&Path>) -> Value {
+    let mut items: Vec<Value> = COMMANDS
+        .iter()
+        .map(|c| json!({"name": c.name, "args": c.args, "summary": c.summary, "kind": "builtin"}))
+        .collect();
+    for s in skills::discover(cwd) {
+        items.push(json!({"name": s.name, "args": "[prompt]", "summary": s.summary, "kind": "skill"}));
+    }
+    Value::Array(items)
+}
+
+/// GET /api/commands: the server's registered slash commands and skills, optionally scoped by `?thread=<id>`.
+pub async fn list(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let thread_id = q.get("thread").or_else(|| q.get("workspace")).map(|id| id.trim()).filter(|id| !id.is_empty());
+    let thread_cwd = thread_id.and_then(|id| app.pool.thread(id)).map(|w| PathBuf::from(w.with_rec(|r| r.cwd.clone())));
+    let cwd = thread_cwd.unwrap_or_else(|| app.dispatcher.config().cwd.clone());
+    ok(list_json_at(Some(&cwd)))
+}
+
+/// Whether a slash token is one of the built-in server commands.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    COMMANDS.iter().any(|c| c.name.eq_ignore_ascii_case(name))
 }
 
 pub fn parse(text: &str) -> Option<(&'static str, &str)> {
     let rest = text.trim().strip_prefix('/')?;
     let (cmd, arg) = rest.find(char::is_whitespace).map_or((rest, ""), |i| (&rest[..i], rest[i..].trim()));
     (!cmd.is_empty()).then(|| COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(cmd)).map(|s| (s.name, arg)))?
+}
+
+/// Parses `/<skill-name> [args]` against discovered skills for cwd; unmatched or path-like text returns None.
+pub fn parse_skill(text: &str, cwd: Option<&Path>) -> Option<SkillInvocation> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (raw_name, raw_arg) = match rest.find(char::is_whitespace) {
+        Some(i) => (&rest[..i], rest[i..].trim()),
+        None => (rest, ""),
+    };
+    if raw_name.is_empty() {
+        return None;
+    }
+    let skill = skills::discover(cwd).into_iter().find(|s| s.name.eq_ignore_ascii_case(raw_name))?;
+    Some(SkillInvocation { name: skill.name, path: skill.path, args: raw_arg.to_string() })
+}
+
+/// The agent prompt for a skill invocation, instructing it to read and follow the resolved SKILL.md.
+pub fn skill_prompt(inv: &SkillInvocation) -> String {
+    let header = format!("[skill: /{} - read and follow {}]", inv.name, inv.path.display());
+    if inv.args.is_empty() { header } else { format!("{header}\n\n{}", inv.args) }
 }
 
 pub(crate) async fn execute(app: &Arc<App>, said: &str, cid: Option<&str>, name: &'static str, arg: &str) -> ApiResult {
@@ -132,15 +187,30 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
         "usage" => cmd_usage(app),
         "workers" => cmd_workers(app),
         "watches" => cmd_watches(app),
-        "help" => std::iter::once("Available slash commands:".into())
-            .chain(COMMANDS.iter().map(|c| {
-                let u = if c.args.is_empty() { format!("/{}", c.name) } else { format!("/{} {}", c.name, c.args) };
-                format!("- `{u}` - {}", c.summary)
-            }))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        "help" => help_text(Some(&app.dispatcher.config().cwd)),
         _ => format!("Unknown command `/{name}`. Run `/help` to list available commands."),
     }
+}
+
+/// Full `/help` markdown for built-ins and skills discovered for cwd.
+pub fn help_text(cwd: Option<&Path>) -> String {
+    let mut lines = vec!["Available slash commands:".to_string()];
+    for c in COMMANDS {
+        let usage = if c.args.is_empty() { format!("/{}", c.name) } else { format!("/{} {}", c.name, c.args) };
+        lines.push(format!("- `{usage}` - {}", c.summary));
+    }
+    let found = skills::discover(cwd);
+    if !found.is_empty() {
+        lines.push("Skills:".into());
+        for s in found {
+            if s.summary.is_empty() {
+                lines.push(format!("- `/{}`", s.name));
+            } else {
+                lines.push(format!("- `/{}` - {}", s.name, s.summary));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn codes<S: AsRef<str>>(items: &[S]) -> String {

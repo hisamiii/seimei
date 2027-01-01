@@ -1,9 +1,12 @@
 //! Contract tests for `seimei-server`: HTTP routes, middleware security, ETag/304/gzip, SSE, slash commands, push, and themes.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::http::{HeaderValue, header};
@@ -22,6 +25,42 @@ use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest
 
 const ORIGIN: &str = "https://seimei.example.test";
 const HOST: &str = "seimei.example.test";
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Isolates global skill discovery from the user's home for the duration of a test.
+struct SkillsEnv {
+    saved: Option<OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SkillsEnv {
+    fn set(path: &Path) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("SEIMEI_SKILLS_HOME");
+        // SAFETY: every test that sets SEIMEI_SKILLS_HOME holds ENV_LOCK.
+        unsafe { std::env::set_var("SEIMEI_SKILLS_HOME", path) };
+        Self { saved, _lock: lock }
+    }
+}
+
+impl Drop for SkillsEnv {
+    fn drop(&mut self) {
+        // SAFETY: the lock is still held until this guard's fields drop.
+        unsafe {
+            match self.saved.take() {
+                Some(v) => std::env::set_var("SEIMEI_SKILLS_HOME", v),
+                None => std::env::remove_var("SEIMEI_SKILLS_HOME"),
+            }
+        }
+    }
+}
+
+fn write_skill(cwd: &Path, dir: &str, content: &str) {
+    let d = cwd.join(".agents/skills").join(dir);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("SKILL.md"), content).unwrap();
+}
 
 struct Fx {
     dir: PathBuf,
@@ -49,6 +88,8 @@ impl Fx {
             brand_s,
         );
         let plugins = Arc::new(Plugins::load(&Default::default(), &dir, &[]));
+        let mut disp = toml::Table::new();
+        disp.insert("cwd".into(), toml::Value::String(dir.display().to_string()));
         let app = Arc::new(
             App::new(Setup {
                 events,
@@ -57,7 +98,7 @@ impl Fx {
                 web: None,
                 state: dir.clone(),
                 push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "box", false),
+                dispatcher: dispatcher::Config::new(&disp, "default", "box", false),
                 shikigami: "default".into(),
                 terminal: "kitty".into(),
                 plugins,
@@ -214,6 +255,7 @@ async fn slash_commands_history_dedup_and_passthrough() {
     assert_eq!(commands::parse("/unknown"), None);
 
     let fx = Fx::new("cmd", false, None, Default::default()).await;
+    let _env = SkillsEnv::set(&fx.dir.join("home"));
     let (st, list) = fx.get_json("/api/commands", &[]).await;
     assert_eq!(st, 200);
     let names: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
@@ -232,6 +274,85 @@ async fn slash_commands_history_dedup_and_passthrough() {
 
     let (_, _, vh) = fx.post_json("/api/send", &[], json!({"text": "/help"})).await;
     assert!(vh["reply"]["text"].as_str().unwrap().contains("/compact"));
+}
+
+#[tokio::test]
+async fn skills_discovery_slash_dispatch_and_thread_help() {
+    let fx = Fx::new("skills", false, None, Default::default()).await;
+    let home = fx.dir.join("home");
+    let _env = SkillsEnv::set(&home);
+    write_skill(
+        &fx.dir,
+        "demo-skill",
+        "---\nname: demo-skill\ndescription: >-\n  Runs the demo\n  checklist\n---\n# Demo\n",
+    );
+    write_skill(&home, "global-skill", "---\nname: global-skill\ndescription: Available everywhere\n---\n");
+
+    let (st, list) = fx.get_json("/api/commands", &[]).await;
+    assert_eq!(st, 200);
+    let arr = list.as_array().unwrap();
+    let names: Vec<&str> = arr.iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(
+        names.starts_with(&[
+            "compact", "stop", "model", "task", "fork", "thread", "usage", "workers", "watches", "help"
+        ])
+    );
+    assert!(names.contains(&"demo-skill") && names.contains(&"global-skill"));
+    assert!(names.windows(2).all(|w| w[0] != w[1]));
+    assert_eq!(arr[0]["kind"], "builtin");
+    let demo = arr.iter().find(|c| c["name"] == "demo-skill").unwrap();
+    assert_eq!(demo["kind"], "skill");
+    assert_eq!(demo["args"], "[prompt]");
+    assert_eq!(demo["summary"], "Runs the demo checklist");
+    assert_eq!(arr.iter().find(|c| c["name"] == "global-skill").unwrap()["summary"], "Available everywhere");
+
+    let (_, history) = fx.get_json("/api/history?limit=0", &[]).await;
+    assert_eq!(history["commands"], list);
+
+    let (st, _, help) = fx.post_json("/api/send", &[], json!({"text": "/help"})).await;
+    assert_eq!(st, 200);
+    let help_text = help["reply"]["text"].as_str().unwrap();
+    assert!(
+        help_text.contains("Skills:")
+            && help_text.contains("/demo-skill")
+            && help_text.contains("Runs the demo checklist"),
+        "{help_text}"
+    );
+    assert!(help_text.contains("/global-skill") && help_text.contains("Available everywhere"), "{help_text}");
+
+    let (st, _, sent) =
+        fx.post_json("/api/send", &[], json!({"text": "/demo-skill review the diff", "cid": "c-skill-main"})).await;
+    assert_eq!((st, sent["mode"].as_str()), (200, Some("dispatcher")));
+    assert_eq!(sent["event"]["text"], "/demo-skill review the diff");
+    assert_eq!(sent["event"]["cid"], "c-skill-main");
+
+    // A thread scopes discovery to its own cwd and its /help lists only its local skills.
+    let thread_work = fx.dir.join("thread-work");
+    std::fs::create_dir_all(&thread_work).unwrap();
+    write_skill(&thread_work, "thread-skill", "---\nname: thread-skill\ndescription: Thread skill\n---\n");
+    let (st, _, created) = fx
+        .post_json("/api/threads", &[], json!({"name": "Skills thread", "cwd": thread_work.display().to_string()}))
+        .await;
+    assert_eq!(st, 200, "{created}");
+    let tid = created["thread"]["id"].as_str().unwrap().to_string();
+    let (st, thread_cmds) = fx.get_json(&format!("/api/commands?thread={tid}"), &[]).await;
+    assert_eq!(st, 200);
+    let thread_names: Vec<&str> = thread_cmds.as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(thread_names.contains(&"thread-skill") && !thread_names.contains(&"demo-skill"));
+    let (_, fallback_cmds) = fx.get_json("/api/commands?thread=missing", &[]).await;
+    let fallback_names: Vec<&str> =
+        fallback_cmds.as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(fallback_names.contains(&"demo-skill") && !fallback_names.contains(&"thread-skill"));
+
+    let (st, _, thread_help) =
+        fx.post_json(&format!("/api/threads/{tid}/send"), &[], json!({"text": "/help", "cid": "c-thread-help"})).await;
+    assert_eq!((st, thread_help["mode"].as_str()), (200, Some("command")));
+    let thread_help_text = thread_help["reply"]["text"].as_str().unwrap();
+    assert!(
+        thread_help_text.contains("/thread-skill") && thread_help_text.contains("Thread skill"),
+        "{thread_help_text}"
+    );
+    assert!(!thread_help_text.contains("/demo-skill"), "{thread_help_text}");
 }
 
 #[tokio::test]

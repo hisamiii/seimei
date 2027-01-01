@@ -311,6 +311,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
   val pending = chatState.pending
   var sent by chatState.sent
   var draft by chatState.draft
+  var commands by chatState.commands
   var unread by chatState.unread
   var focus by chatState.focus
   var replyTo by chatState.replyTo
@@ -587,6 +588,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     metaLoaded = true
     if (r.has("name")) applyBrand(r.optString("name"))
     setServerTheme(r.optJSONObject("theme"))
+    r.optJSONArray("commands")?.let { commands = it.objects() }
     onHistoryMeta(r)
   }
 
