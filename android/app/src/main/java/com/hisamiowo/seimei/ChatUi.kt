@@ -235,7 +235,7 @@ fun ChatTab(vm: Seimei, lane: String) {
         }
     }
     if (traj && vm.trail.isEmpty() && !vm.hasOlder)
-      Text("Nothing yet", Modifier.align(Alignment.Center).padding(horizontal = 48.dp), style = Type.bodyMedium,
+      Text("No activity yet.", Modifier.align(Alignment.Center).padding(horizontal = 48.dp), style = Type.bodyMedium,
         color = Palette.text3, textAlign = TextAlign.Center
       )
     else if (!traj && vm.items.isEmpty() && vm.pending.isEmpty() && !vm.hasOlder && vm.online)
@@ -321,10 +321,10 @@ fun FoldPill(f: Item.Fold, vm: Seimei) {
   ListRow(RoundedCornerShape(28.dp), onClick = { vm.showLane("t", f.goto) }, minHeight = 48.dp,
     padding = PaddingValues(horizontal = 20.dp),
     trailing = {
-      Text("Trajectory", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = Colors.primary)
+      Text("Trajectory", style = Type.labelLarge, color = Colors.primary)
     }
   ) {
-    Text(f.text, fontSize = 14.sp, lineHeight = 20.sp, color = Palette.text3, maxLines = 1,
+    Text(f.text, style = Type.bodyMedium, color = Palette.text3, maxLines = 1,
       overflow = TextOverflow.Ellipsis
     )
   }
@@ -443,7 +443,7 @@ fun Working() {
   Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
     Loader(40.dp)
     Spacer(Modifier.width(12.dp))
-    Text("Working...", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Palette.text2)
+    Text("Working…", style = Type.labelLarge, color = Palette.text2)
   }
 }
 
@@ -452,10 +452,8 @@ fun Away(vm: Seimei) {
   Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)
   ) {
-    Text("Can't reach the server", fontSize = 22.sp, lineHeight = 34.sp, fontWeight = FontWeight.Medium,
-      textAlign = TextAlign.Center
-    )
-    Text("Since ${clock(vm.awaySince!! / 1000.0)}. Reconnects on its own.", fontSize = 16.sp, lineHeight = 24.sp,
+    Text("Can't reach the server", style = Type.titleLarge, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+    Text("Since ${clock(vm.awaySince!! / 1000.0)}. Reconnects on its own.", style = Type.bodyLarge,
       color = Palette.text2, textAlign = TextAlign.Center
     )
     PressButton(onClick = { vm.retryNow() }) { Text("Try now") }
@@ -618,7 +616,7 @@ fun FileChip(vm: Seimei, f: FileRef, modifier: Modifier = Modifier, onUser: Bool
   FileRow(kindIcon(f.kind), f.name,
     when {
       gone -> "Expired"
-      saving -> "Saving to Downloads..."
+      saving -> "Saving to Downloads…"
       saved -> "In Downloads, tap to open"
       else -> "${sizeText(f.size)}, ${KIND_LABEL[f.kind] ?: "File"}"
     },
@@ -670,7 +668,7 @@ fun LocalChip(vm: Seimei, f: LocalRef, modifier: Modifier = Modifier) {
     kindIcon(f.kind),
     f.name.ifEmpty { "file" },
     when {
-      !open -> "Denied path"
+      !open -> "Denied by policy"
       f.size < 0 -> "$label, Missing"
       else -> "${sizeText(f.size)}, $label"
     },
@@ -728,7 +726,7 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
   val clip = LocalClipboard.current
   val scope = rememberCoroutineScope()
   val flat = m.text.replace(WHITESPACE_RE, " ").trim()
-  val preview = if (flat.length > 90) flat.take(90) + "..." else flat
+  val preview = if (flat.length > 90) flat.take(90) + "…" else flat
   SheetScaffold(done, preview, titleAnnotated = mdInline(preview)) {
     @Composable
     fun Opt(icon: ImageVector, label: String, run: () -> Unit) =
@@ -1567,7 +1565,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
   }
   val actor = actorName(a.who, vm.brand)
   Card(highlight = a.outcome == null) {
-    CardHead(Icons.key, bg, fg, "$actor requested a secret", "saved as ${s.name}", big = true)
+    CardHead(Icons.key, bg, fg, "$actor requested a secret", "Saved as ${s.name}", big = true)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
       Text(mdInline(s.label), style = Type.bodyMedium, fontWeight = FontWeight.Medium,
         color = if (a.outcome == null) Colors.onSurface else ex.text2

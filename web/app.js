@@ -1,6 +1,6 @@
 // App shell and views matching a79b697 1:1: drawer, Chat|Trajectory|Tasks, Watches, Files, Search, Usage, Settings.
 import {
-  $, h, setKids, button, btn, svg, onActivate, ICON, S, api, post, put, hooks, brand, createStream,
+  $, h, setKids, button, btn, svg, onActivate, groupHead, ICON, S, api, post, put, hooks, brand, createStream,
   enc, ls, groupBy, groupByDay, harnessList, harnessOf, relTime, when, fmtDay, fmtTime, dur,
   formatBytes, fmtPct, fmtUsd, fmtTok, passkey, unb64, initTheme, applyServerTheme, phoneTheme,
   availableThemes, themeFile, themeTokens, setThemeVars, themePrefs, setTheme, isDarkTheme,
@@ -28,8 +28,8 @@ const isRun = (t) => ['running', 'in_progress'].includes(stOf(t));
 const stepDone = (s) => s.state === 'completed' || s.status === 'done';
 const stepCur = (s) => s.state === 'in_progress' || s.status === 'in_progress';
 const setDone = (t, done) => Object.assign(t, { done, state: done ? 'done' : 'open', status: done ? 'done' : 'open' });
-const sec = (title, cls, ...rows) => [
-  h(`h2.shd.tg${cls}`, title), h(`div.grp${cls === '.ask' ? '.needs' : ''}`, ...rows),
+const sec = (title, cls, meta, ...rows) => [
+  groupHead(title, meta), h(`div.grp${cls === '.ask' ? '.needs' : ''}`, ...rows),
 ];
 
 const archTasks = createArchiveView({
@@ -40,9 +40,9 @@ const archTasks = createArchiveView({
     }));
   },
   renderItems(body, list) {
-    if (!list.length) return setKids(body, emptyCard(ICON.tasks, 'No archived tasks'));
+    if (!list.length) return setKids(body, emptyCard(ICON.tasks, 'No archived tasks', 'Finished tasks appear here.'));
     setKids(body, ...groupByDay(list, (t) => t.done_at || t.updated || t.created).flatMap(([d, rs]) => sec(
-      d, '', ...rs.map((t) => taskRow(t, 'done', [t.project], { showTile: false, inList: true })),
+      d, '', rs.length, ...rs.map((t) => taskRow(t, 'done', [t.project], { showTile: false, inList: true })),
     )));
   },
   onExit: () => renderTasks(),
@@ -55,7 +55,7 @@ async function tickTask(t, done) {
   try {
     await post(`api/tasks/${enc(String(t.id || '').replace(/^#/, ''))}/tick`, { done });
     snack(done ? 'Task done' : 'Task reopened', { action: 'Undo', onAction: () => tickTask(t, prev) });
-  } catch { (setDone(t, prev), renderTasks(), snack('Could not update task')); }
+  } catch { (setDone(t, prev), renderTasks(), snack("Couldn't update task")); }
 }
 
 function taskRow(t, kind, parts, { showTile = true, run = false, inList = false } = {}) {
@@ -91,7 +91,9 @@ function taskRow(t, kind, parts, { showTile = true, run = false, inList = false 
 function renderTasks() {
   if (archTasks.isOpen()) return setKids(tasksEl, archTasks.root);
   const tasks = S.tasks || [];
-  if (!tasks.length && !S.tasksArchived) return setKids(tasksEl, emptyCard(ICON.tasks, 'No tasks'));
+  if (!tasks.length && !S.tasksArchived) {
+    return setKids(tasksEl, emptyCard(ICON.tasks, 'No tasks', 'Tasks agents need from you appear here.'));
+  }
   const parts = [segmented({
     values: ['now', 'all'], value: T.view, labelOf: (v) => (v === 'now' ? 'Now' : 'All tasks'),
     ariaLabel: 'Tasks view', onChange: (v) => ((T.view = v), ls.set('seimei.tb.view', v), renderTasks()),
@@ -108,7 +110,7 @@ function renderTasks() {
       && !seen.has(t.owner || '') && seen.add(t.owner || ''));
     const needsN = asks.length + rev.length + yours.length;
     if (needsN) {
-      parts.push(...sec(['Needs you ', h('small', String(needsN))], '.ask',
+      parts.push(...sec('Needs you', '.ask', needsN,
         ...asks.map((t) => taskRow(t, 'ask', [t.owner, 'question'])),
         ...rev.map((t) => taskRow(t, 'review', [t.owner, 'review'])),
         ...(T.more ? yours : yours.slice(0, 1)).map((t) => taskRow(t, 'you', ['your task'])),
@@ -121,12 +123,12 @@ function renderTasks() {
         h('span', h('b', 'All clear'), h('span', since))));
     }
     if (run.length) {
-      parts.push(...sec(['Running ', h('small', String(run.length))], '.run',
+      parts.push(...sec('Running', '.run', run.length,
         ...run.map((t) => taskRow(t, 'run', [t.owner, (t.steps || []).find(stepCur)?.title],
           { showTile: false, run: true }))));
     }
     if (next.length) {
-      parts.push(...sec(['Up next ', h('small', String(next.length))], '',
+      parts.push(...sec('Up next', '', next.length,
         ...next.map((t) => taskRow(t, 'open', [t.owner], { showTile: false }))));
     }
   } else {
@@ -158,14 +160,14 @@ function renderTasks() {
       }
       return out;
     };
-    if (act.length) parts.push(h('div.grp.board', ...act.flatMap(pNodes)));
+    if (act.length) parts.push(...act.map((p) => h('div.grp.board', ...pNodes(p))));
     if (paused.length) {
       parts.push(button('tall sl', {
         'aria-expanded': String(T.paused), onClick: () => ((T.paused = !T.paused), renderTasks()),
       },
       h('span', h('b', `${paused.length} paused project${paused.length === 1 ? '' : 's'}`),
         h('small', paused.map(([n]) => n).join(', '))), svg(ICON.down, 20)),
-      T.paused && h('div.grp.board', ...paused.flatMap(pNodes)));
+      T.paused && paused.map((p) => h('div.grp.board', ...pNodes(p))));
     }
     const doneTotal = (S.tasksArchived || 0) + tasks.filter(isDone).length;
     if (doneTotal) parts.push(archRow(`${doneTotal} done`, () => (archTasks.open(), renderTasks())));
@@ -200,14 +202,14 @@ async function loadWatches() {
   renderDrawer();
 }
 function renderWatches() {
-  const parts = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'After reboot'], ['ping', 'Pings']]
+  const parts = [['time', 'Timers'], ['exits', 'On exit'], ['reboot', 'After reboot'], ['ping', 'Pings']]
     .flatMap(([g, title]) => {
       const rows = (S.watches || []).filter((w) => (w.group || 'ping') === g);
-      return rows.length ? sec(title, '', ...rows.map((w) => button(`agent sl ${w.running ? 'work' : 'done'}`, {
+      return rows.length ? sec(title, '', rows.length, ...rows.map((w) => button(`agent sl ${w.running ? 'work' : 'done'}`, {
         onClick: () => sheetMenu(w.title, [{
           label: 'Remove', icon: ICON.trash, danger: true,
           async onClick() {
-            const rm = () => post('api/panels/watches/remove', { id: w.id }).catch(() => snack('Failed'));
+            const rm = () => post('api/panels/watches/remove', { id: w.id }).catch(() => snack("Couldn't remove watch"));
             await post(`api/watches/${enc(w.id)}/remove`).catch(rm);
             S.watches = S.watches.filter((x) => x.id !== w.id);
             renderWatches();
@@ -216,17 +218,21 @@ function renderWatches() {
         }]),
       }, h(`span.tile${w.running ? '.sh.work' : '.done'}`, svg(WATCH_IC[g] || ICON.notify, 20)),
       h('span.tx', h('span.top', h('b', w.title), !!w.at && h('time', dueClock(w.at))),
-        h('span.sub', [w.sub, w.every && `Every ${w.every}`].filter(Boolean).join(', ')))))) : [];
+        h('span.sub', [w.sub, w.every && `Every ${dur(w.every)}`].filter(Boolean).join(', ')))))) : [];
     });
   setKids(watchEl, ...(parts.length ? parts
-    : [emptyCard(ICON.time, 'No watches', 'Timers and triggers appear here.')]));
+    : [emptyCard(ICON.time, 'No watches yet', 'Timers and triggers appear here.')]));
 }
 
 let galleryCache = null;
 async function renderFiles() {
   if (!galleryCache) {
     setKids(filesEl, h('div.empty', h('span.loader', h('i')), h('span', 'Loading files...')));
-    galleryCache = await api('api/gallery').then((d) => d.items || []).catch(() => []);
+    const res = await api('api/gallery').then((d) => d.items || []).catch(() => null);
+    if (res === null) {
+      return setKids(filesEl, emptyCard(ICON.alert, "Couldn't load files", 'Check your connection and try again.'));
+    }
+    galleryCache = res;
   }
   if (!galleryCache.length) {
     return setKids(filesEl, emptyCard(ICON.files, 'No files yet', 'Images and files shared in chat appear here.'));
@@ -234,7 +240,7 @@ async function renderFiles() {
   setKids(filesEl, ...groupByDay(galleryCache, (it) => it.t).flatMap(([day, items]) => {
     const [imgs, files] = [items.filter((x) => x.type === 'image'), items.filter((x) => x.type !== 'image')];
     return [
-      h('h2.shd.tg', day),
+      groupHead(day),
       imgs.length > 0 && h('div.fgrid', imgs.map((im) => imgEl(im.file, im.caption || 'image', ''))),
       files.length > 0 && h('div.grp', files.map((f) => fileEl(f.file, f.name || f.file,
         [formatBytes(f.bytes), f.from].filter(Boolean).join(', ')))),
@@ -269,11 +275,11 @@ async function runSearch(older = false) {
 function drawSearch(res) {
   if (!res) return;
   const q = SR.q.trim();
-  if (!q) return setKids(res, emptyCard(ICON.search, 'Search everything', 'Press / anywhere to search.'));
+  if (!q) return setKids(res, emptyCard(ICON.search, 'Search everything', 'Search messages, projects, and agents.'));
   if (!SR.hits.length) return setKids(res, emptyCard(ICON.search, 'No matches', `Nothing found for "${q}".`));
   const open = (hit) => (hit.in === 'thread' ? openThread(hit.log, { targetEvent: hit.id })
     : hit.in === 'worker' ? openWorker(hit.log, { targetEvent: hit.id }) : goToEvent(hit.id, hit.lane || 'c'));
-  setKids(res, ...groupByDay(SR.hits, (x) => x.t).flatMap(([day, hits]) => sec(day, '', ...hits.map((hit) => {
+  setKids(res, ...groupByDay(SR.hits, (x) => x.t).flatMap(([day, hits]) => sec(day, '', hits.length, ...hits.map((hit) => {
     const snip = (hit.parts || []).map((p, i) => (i % 2 ? `<mark>${mdInline(p)}</mark>` : mdInline(p))).join('');
     return button('agent sl', { onClick: () => open(hit) }, h('span.tx',
       h('span.top', h('b', hit.name || 'Chat'), h('time', fmtTime(hit.t))),
@@ -343,7 +349,11 @@ function renderUsage() {
     h('div.ufoot', h('span'), button('urefresh sl', { onClick: () => loadUsage(true) }, 'Refresh'))));
 
   const sessions = hToday[U.scope] || hToday.sessions || [];
+  const split = hToday[U.scope === 'week' ? 'week_split' : 'day_split'];
   const agUsd = sessions.reduce((a, s) => a + Number(s.usd || 0), 0);
+  const yoursUsd = Number(split?.yours_usd ?? sessions.filter((s) => s.who === 'yours')
+    .reduce((a, s) => a + Number(s.usd || 0), 0));
+  const agentsUsd = Number(split?.agents_usd ?? Math.max(0, agUsd - yoursUsd));
   const sessRows = (U.all ? sessions : sessions.slice(0, 5)).map((s) => {
     const [k, tok] = [s.id || s.name, s.tokens || {}];
     const [open, tot] = [U.open.has(k), Number(tok.input || 0) + Number(tok.output || 0) + Number(tok.cache_read || 0)];
@@ -362,10 +372,11 @@ function renderUsage() {
         s.thread && btn('tonal sm', 'Open project', () => openThread(s.thread))));
   });
   parts.push(h('section.usec',
-    h('div.usec-bar', h('h2.shd', 'Agents & sessions ', h('small', String(sessions.length))),
+    h('div.usec-bar', h('h2.shd', 'Agents & sessions', h('span.pmeta', String(sessions.length))),
       scope(U.scope, 'Sessions scope', (v) => ((U.scope = v), renderUsage()))),
-    h('div.usplit', h('span', '$0.00 yours'), h('span', `${fmtUsd(agUsd)} agents`)),
-    sessRows.length ? h('div.grp', ...sessRows) : emptyCard(ICON.time, 'No session usage yet')));
+    h('div.usplit', h('span', `You ${fmtUsd(yoursUsd)}`), h('span', `Agents ${fmtUsd(agentsUsd)}`)),
+    sessRows.length ? h('div.grp', ...sessRows)
+      : emptyCard(ICON.time, 'No session usage yet', 'Usage appears after a session runs.')));
 
   if (hCost.day || hCost.week || hCost.all) {
     parts.push(h('section.usec', h('div.usec-head', h('h2.shd', 'API-equivalent')), h('div.grp',
@@ -397,15 +408,28 @@ const shSub = (t) => h('p.sheet-sub', t);
 const sheetLoad = (title, viewName, run) => {
   setKids(sheet.body, shTitle(title), h('div.empty', h('span.loader', h('i'))));
   showSheet(viewName, { scroll: true });
-  run().catch((e) => setKids(sheet.body, shTitle(title), h('p', e?.message || 'Could not load.')));
+  run().catch((e) => setKids(sheet.body, shTitle(title), h('p', e?.message || "Couldn't load.")));
 };
 const confirmPost = async (q, url, next) => (await ask(q))
-  && (await post(url).catch(() => snack('Request failed')), next());
-const delList = (items, mapRow) => (items.length ? h('div.grp', ...items.map((x) => {
+  && (await post(url).catch(() => snack("Couldn't do that")), next());
+const delList = (items, mapRow, empty = 'None yet') => (items.length ? h('div.grp', ...items.map((x) => {
   const [name, sub, act, q, url, next, cls = 'text'] = mapRow(x);
   return h('div.mopt', h('span', h('b', name), sub && h('small', sub)),
     btn(cls, act, () => confirmPost(q, url, next)));
-})) : shSub('None yet'));
+})) : shSub(empty));
+
+const fieldLabel = (k) => {
+  const s = k.replace(/_/g, ' ');
+  return s.replace(/^asr/, 'ASR').replace(/^[a-z]/, (c) => c.toUpperCase());
+};
+const enumLabel = (v) => {
+  if (v === '') return 'Default';
+  const s = v.replace(/[_-]/g, ' ').replace(/^[a-z]/, (c) => c.toUpperCase());
+  return s.replace(/catppuccin/i, 'Catppuccin').replace(/rose pine/i, 'Rosé Pine')
+    .replace(/material you/i, 'Material You').replace(/accept edits/i, 'Accept edits')
+    .replace(/bypass permissions/i, 'Bypass permissions');
+};
+const sectionLabel = (k) => (k === 'asr' ? 'ASR' : k[0].toUpperCase() + k.slice(1));
 
 let themeGen = 0;
 async function themeTile(name, p) {
@@ -454,15 +478,15 @@ onTheme(() => sheet.view === 'theme' && renderThemeSheet());
 
 function renderFields(obj, pre, dirty) {
   return Object.entries(obj || {}).flatMap(([k, v]) => {
-    const [path, lbl] = [pre ? `${pre}.${k}` : k, k.replace(/_/g, ' ')];
+    const [path, labelText] = [pre ? `${pre}.${k}` : k, fieldLabel(k)];
     if (v && typeof v === 'object' && !Array.isArray(v)) return renderFields(v, path, dirty);
     if (typeof v === 'boolean') {
-      return [h('div.row.between', h('span', lbl), m3Switch(v, (c) => ((obj[k] = c), dirty()), lbl))];
+      return [h('div.row.between', h('span', labelText), m3Switch(v, (c) => ((obj[k] = c), dirty()), labelText))];
     }
     if (ENUMS[path]) {
       const sel = h('select.sfield', { onChange: () => ((obj[k] = sel.value), dirty()) },
-        ...ENUMS[path].map((o) => h('option', { value: o, selected: String(v ?? '') === o }, o || '(default)')));
-      return [h('label.lab.col', lbl, sel)];
+        ...ENUMS[path].map((o) => h('option', { value: o, selected: String(v ?? '') === o }, enumLabel(o))));
+      return [h('label.lab.col', labelText, sel)];
     }
     const [arr, num] = [Array.isArray(v), typeof v === 'number'];
     const inp = h('input.sfield', {
@@ -470,7 +494,7 @@ function renderFields(obj, pre, dirty) {
       onInput: () => ((obj[k] = arr ? inp.value.split(',').map((s) => s.trim()).filter(Boolean)
         : num ? (inp.value === '' ? null : Number(inp.value)) : inp.value), dirty()),
     });
-    return [h('label.lab.col', lbl, inp)];
+    return [h('label.lab.col', labelText, inp)];
   });
 }
 
@@ -499,7 +523,7 @@ function openConfigSheet() {
       } else {
         setKids(body, ...Object.entries(st.draft).map(([s, val], i) => {
           if (s !== 'plugins') {
-            return h('details.box', { open: i === 0 }, h('summary', s[0].toUpperCase() + s.slice(1)),
+            return h('details.box', { open: i === 0 }, h('summary', sectionLabel(s)),
               h('div.cfg-fields.col', ...renderFields(val, s, dirty)));
           }
           const en = new Set(Array.isArray(val?.enabled) ? val.enabled : PLUGINS);
@@ -507,7 +531,7 @@ function openConfigSheet() {
             const b = button(`btn sm sl ${en.has(p) ? 'filled' : 'tonal'}`, {
               onClick: () => (en.has(p) ? en.delete(p) : en.add(p),
                 (b.className = `btn sm sl ${en.has(p) ? 'filled' : 'tonal'}`), (val.enabled = [...en]), dirty()),
-            }, p);
+            }, p[0].toUpperCase() + p.slice(1));
             return b;
           })));
         }));
@@ -519,12 +543,12 @@ function openConfigSheet() {
           Object.assign(st, { draft: structuredClone(data.config || {}), toml: data.toml || '', dirty: false });
           Object.assign(banner, {
             className: `sys${data.restart_required ? ' warn' : ''}`,
-            textContent: data.restart_required ? 'Saved. Restart server to apply.' : 'Saved live.',
+            textContent: data.restart_required ? 'Saved. Restart to apply.' : 'Saved live.',
           });
           api('api/auth/me').then((me) => me.theme && applyServerTheme(me.theme)).catch(() => {});
         } catch (err) {
           Object.assign(banner, {
-            className: 'sys error', textContent: err.data?.errors?.join(', ') || err.message || 'Save failed',
+            className: 'sys error', textContent: err.data?.errors?.join(', ') || err.message || "Couldn't save",
           });
         }
         banner.hidden = save.disabled = false;
@@ -551,7 +575,7 @@ function openAuditSheet() {
             h('span.row', h('time', fmtTime(c.t)), h('b', c.who || ''), h('span', c.tool || 'tool'),
               c.failed && h('span.tag.bad', 'Failed'))), det);
         })),
-      ]) : [emptyCard(ICON.audit, 'Nothing yet')]));
+      ]) : [emptyCard(ICON.audit, 'No activity yet')]));
   });
 }
 
@@ -575,10 +599,10 @@ function openPhoneSheet() {
           navigator.clipboard?.writeText(location.host), snack('Copied')
         ))), h('div.pcode', r.code || ''), tEl);
         pairBox.hidden = false;
-      } catch (e) { snack(e.message || 'Pairing failed'); }
+      } catch (e) { snack(e.message || "Couldn't pair phone"); }
     });
     setKids(sheet.body, shTitle('Phone app'),
-      shSub(appI.available ? `Android ${appI.version || ''} (${formatBytes(appI.size)})` : 'APK not available.'),
+      shSub(appI.available ? `Android ${appI.version || ''} (${formatBytes(appI.size)})` : 'No Android build yet.'),
       h('div.row.wrap', appI.available && h('a.btn.tonal.sl', {
         href: 'api/app/seimei.apk', download: 'seimei.apk',
       }, 'Download the app'), pairBtn), pairBox, h('h3.shd', 'Paired phones'),
@@ -586,7 +610,7 @@ function openPhoneSheet() {
         d.name || d.id, d.used ? `Last seen ${fmtDay(d.used)}` : 'Paired', 'Unpair',
         { title: `Unpair ${d.name || 'device'}?`, danger: true, ok: 'Unpair' },
         `api/devices/${enc(d.id)}/revoke`, openPhoneSheet, 'text danger',
-      ]));
+      ], 'No paired phones'));
   });
 }
 
@@ -607,11 +631,12 @@ function openNotificationsSheet() {
           await post('api/push/web', sub.toJSON());
           snack('Notifications enabled');
         } else snack('Permission denied');
-      } catch (e) { snack(e.message || 'Push update failed'); }
+      } catch (e) { snack(e.message || "Couldn't update notifications"); }
       openNotificationsSheet();
     };
     setKids(sheet.body, shTitle('Notifications'),
-      shSub(`${on ? 'This browser notifies' : 'Notify this browser'} when something needs attention.`),
+      shSub(on ? 'This browser notifies when something needs attention.'
+        : 'Get notified in this browser when something needs attention.'),
       Notification.permission === 'denied' ? shSub('Notifications are blocked in browser settings.')
         : h('div.row', btn(on ? 'text' : 'filled morph', on ? 'Turn off' : 'Turn on', toggle)));
   });
@@ -619,17 +644,17 @@ function openNotificationsSheet() {
 
 function openSecretsSheet() {
   sheetLoad('Secrets', 'secrets', async () => setKids(sheet.body, shTitle('Secrets'),
-    shSub('Secrets are stored in private files on the server and never posted to chat.'),
+    shSub('Secrets stay in private files on the server, never in chat.'),
     delList((await api('api/secrets')).secrets || [], (sc) => [
-      sc.label ? `${sc.label} (${sc.name})` : sc.name, sc.t ? `Given ${fmtDay(sc.t)}` : '', 'Delete',
+      sc.label ? `${sc.label} (${sc.name})` : sc.name, sc.t ? `Added ${fmtDay(sc.t)}` : '', 'Delete',
       { title: `Delete ${sc.name}?`, danger: true, ok: 'Delete' },
       `api/secrets/${enc(sc.name)}/delete`, openSecretsSheet,
-    ])));
+    ], 'No secrets yet')));
 }
 
 const opt = (ic, lbl, onClick, chev = true, danger = false) => button(`mopt sl${danger ? ' danger' : ''}`, { onClick },
   svg(ic, 22), h('span', lbl), chev && svg(ICON.chev, 20, 'chev'));
-const grp = (title, items) => h('section', title && h('h2.shd', title), h('div.grp', ...items));
+const grp = (title, items) => h('section', title && groupHead(title), h('div.grp', ...items));
 
 function renderSettings() {
   const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -647,7 +672,7 @@ function renderSettings() {
       S.auth && passkey.supported() && opt(ICON.passkey, 'Add passkey', async () => {
         const r = await passkey.register(passkey.deviceName());
         if (r.ok) (S.passkeys++, snack('Passkey added'));
-        else if (!r.cancelled) snack(r.exists ? 'Passkey already exists' : 'Could not add passkey');
+        else if (!r.cancelled) snack(r.exists ? 'Passkey already exists' : "Couldn't add passkey");
       }, false),
       opt(ICON.key, 'Secrets', openSecretsSheet),
     ]),
@@ -692,18 +717,18 @@ function renderDrawer() {
   });
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
-    tabItem(svg(ICON.search, 22), 'Search', 'search'),
-    h('hr'), head('Projects', 'threads'),
-    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Project', {
+    tabItem(svg(ICON.search, 24), 'Search', 'search'),
+    h('div.dsep'), head('Projects', 'threads'),
+    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 24), t.name || 'Project', {
       on: open?.kind === 'thread' && open.id === t.id,
       badge: Number(t.unread || t.attn || 0),
-      trail: Number(t.worker_count || 0) > 0 && h('span.tag', String(t.worker_count)),
+      trail: Number(t.worker_count || 0) > 0 && h('time', String(t.worker_count)),
       run: () => openThread(t.id),
     })),
-    S.threadsArchived > 0 && item(svg(ICON.arch, 22), 'Archived', {
+    S.threadsArchived > 0 && item(svg(ICON.arch, 24), 'Archived', {
       cls: 'darch', run: () => (goTab('threads'), openThreadsArch()),
     }),
-    h('hr'), head('Agents', 'agents'),
+    h('div.dsep'), head('Agents', 'agents'),
     ...recentAgents(4).map((x) => {
       const proj = (x.workspaceName || x.project) !== x.name ? (x.workspaceName || x.project) : '';
       return item(tile(x, true), [h('b', x.name), proj && h('small', proj)], {
@@ -712,17 +737,17 @@ function renderDrawer() {
         run: () => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id)),
       });
     }),
-    h('hr'), head('Watches', 'watches'),
-    ...(S.watches || []).slice(0, 3).map((w) => item(svg(WATCH_IC[w.group] || ICON.notify, 22), w.title, {
+    h('div.dsep'), head('Watches', 'watches'),
+    ...(S.watches || []).slice(0, 3).map((w) => item(svg(WATCH_IC[w.group] || ICON.notify, 24), w.title, {
       trail: w.group === 'time' && !!w.at && h('time', dueClock(w.at)), run: () => goTab('watches'),
     })),
-    h('hr'), tabItem(svg(ICON.files, 22), 'Files', 'files'));
+    h('div.dsep'), tabItem(svg(ICON.files, 24), 'Files', 'files'));
 
   const w = primaryUsageWindow(S.usage);
   const pct = w ? Math.min(100, Math.max(0, Number(w.utilization || 0) * 100)) : 0;
   const uBtn = tabItem(ring(pct, 24), 'Usage', 'usage', { trail: w && h('time', fmtPct(w.utilization)) });
   uBtn.dataset.tone = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
-  setKids($('drawer-foot'), uBtn, tabItem(svg(ICON.tune, 22), 'Settings', 'settings'));
+  setKids($('drawer-foot'), uBtn, tabItem(svg(ICON.tune, 24), 'Settings', 'settings'));
 }
 hooks.drawer = renderDrawer;
 
@@ -779,7 +804,7 @@ function updateTopBar() {
   $('title').textContent = tab === 'chat' ? brand() : (TITLES[tab] || brand());
   $('talk').hidden = !(S.voice && !S.onCall && tab === 'chat');
   const st = $('status');
-  const mode = !S.connected && S.offlineSince ? ['offline', 'offline']
+  const mode = !S.connected && S.offlineSince ? ['offline', 'Offline']
     : S.session.starting ? ['starting', 'Session starting...'] : null;
   st.hidden = !mode;
   if (mode) ((st.dataset.s = mode[0]), ($('status-text').textContent = mode[1]));

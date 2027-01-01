@@ -138,7 +138,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
         }
       }
       if (vm.threadsArchived > 0)
-        DrawerItem("Archived", { Ico(Icons.shelf) }) {
+        DrawerItem("Archived projects", { Ico(Icons.shelf) }) {
           pick {
             vm.show("threads")
             vm.threadArchOpen = true
@@ -235,8 +235,8 @@ fun WatchesTab(vm: Seimei) {
     for ((g, title) in WATCH_GROUPS) {
       val rows = vm.watches.filter { it.str("group") == g }
       if (rows.isEmpty()) continue
-      GroupTitle(title, Palette.text3)
-      for ((i, w) in rows.withIndex()) WatchRow(w, i, rows.size) { menu = w }
+      GroupTitle(title, Palette.text2, trailing = "${rows.size}")
+      GroupedColumn(rows.map { w -> GroupRow(w.str("id")) { s -> WatchRow(w, s) { menu = w } } })
     }
   }
   menu?.let { w ->
@@ -244,7 +244,7 @@ fun WatchesTab(vm: Seimei) {
       ListRow(
         RoundedCornerShape(16.dp),
         bg = Color.Transparent,
-        minHeight = 56.dp,
+        minHeight = 72.dp,
         padding = PaddingValues(horizontal = 8.dp),
         onClick = {
           menu = null
@@ -260,17 +260,16 @@ fun WatchesTab(vm: Seimei) {
 }
 
 @Composable
-private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
+private fun WatchRow(w: JSONObject, shape: Shape, onClick: () -> Unit) {
   val g = w.str("group")
   val at = w.optDouble("at", 0.0).let { if (it.isNaN()) 0.0 else it }
   val running = w.optBoolean("running")
   val glyph = Icons.watch[g] ?: Icons.watch.getValue("ping")
   ListRow(
-    segment(i, n),
-    Modifier.padding(bottom = 2.dp),
+    shape,
     bg = Colors.surfaceContainer,
     onClick = onClick,
-    minHeight = 64.dp,
+    minHeight = 72.dp,
     padding = PaddingValues(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
     leading = {
       if (running)
@@ -354,9 +353,7 @@ fun FilesTab(vm: Seimei) {
     items(rows, key = { it.key }) { entry ->
       when (entry) {
         is FileRow.Day ->
-          Text(entry.label, Modifier.padding(top = 16.dp, bottom = 4.dp), fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold, color = Palette.text2
-          )
+          GroupTitle(entry.label, Palette.text2, start = 0.dp, end = 0.dp, top = 8.dp, bottom = 0.dp)
         is FileRow.Pics ->
           Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for (name in entry.names) Box(
@@ -428,7 +425,7 @@ fun SettingsTab(vm: Seimei) {
     )
   Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
     for ((title, rows) in sections) {
-      GroupTitle(title, Tk.text3)
+      GroupTitle(title, Palette.text2)
       GroupedColumn(rows.map { row -> GroupRow(row.label) { s -> SettingRow(row, s) } })
     }
     Spacer(Modifier.height(20.dp))
@@ -443,7 +440,7 @@ fun SettingsTab(vm: Seimei) {
     AlertDialog(
       onDismissRequest = { confirmLogout = false },
       title = { Text("Log out?") },
-      text = { Text("Locks this session on this device. You can sign back in with your device key or password.") },
+      text = { Text("Locks this session on this device. Sign back in with your device key or password.") },
       confirmButton = {
         TextButton({
           confirmLogout = false

@@ -28,23 +28,25 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
       Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
         Loader(36.dp, contained = false)
       }
-    else if (all.isEmpty()) Text("None yet", style = Type.bodyMedium, color = Tk.text3)
+    else if (all.isEmpty()) Text("No secrets saved yet.", style = Type.bodyMedium, color = Tk.text3)
     else
-      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for ((i, s) in all.withIndex()) {
+      GroupedColumn(
+        all.map { s ->
           val name = s.str("name")
-          ListRow(segment(i, all.size), bg = Tk.containerHigh,
-            padding = PaddingValues(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-            trailing = { TextButton({ asking = name }) { Text("Delete") } }
-          ) {
-            Text(s.str("label").let { if (it.isEmpty()) name else "$it ($name)" }, style = Type.bodyLarge,
-              fontWeight = FontWeight.Medium, color = Tk.text, maxLines = 2, overflow = TextOverflow.Ellipsis
-            )
-            val from = s.str("by").let { if (it.isEmpty()) "" else " from $it" }
-            Text("Given ${whenText(s.optDouble("t"))}$from", style = Type.bodySmall, color = Tk.text3)
+          GroupRow(name) { shape ->
+            ListRow(shape, bg = Tk.containerHigh,
+              padding = PaddingValues(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+              trailing = { TextButton({ asking = name }) { Text("Delete") } }
+            ) {
+              Text(s.str("label").let { if (it.isEmpty()) name else "$it ($name)" }, style = Type.bodyLarge,
+                fontWeight = FontWeight.Medium, color = Tk.text, maxLines = 2, overflow = TextOverflow.Ellipsis
+              )
+              val from = s.str("by").let { if (it.isEmpty()) "" else " from $it" }
+              Text("Given ${whenText(s.optDouble("t"))}$from", style = Type.bodySmall, color = Tk.text3)
+            }
           }
         }
-      }
+      )
   }
   asking?.let { name ->
     AlertDialog(
@@ -111,12 +113,10 @@ fun ActivitySheet(vm: Seimei, done: () -> Unit) {
       Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
         Loader(36.dp, contained = false)
       }
-    else if (days.isEmpty()) Text("Nothing yet", style = Type.bodyMedium, color = Tk.text3)
+    else if (days.isEmpty()) Text("No activity yet.", style = Type.bodyMedium, color = Tk.text3)
     else
       for ((label, rows) in days) Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, Modifier.padding(top = 12.dp, bottom = 4.dp), style = Type.titleSmall,
-          fontWeight = FontWeight.SemiBold, color = Tk.text2
-        )
+        GroupTitle(label, Palette.text2, start = 0.dp, end = 0.dp, top = 12.dp, bottom = 4.dp)
         for ((i, c) in rows.withIndex()) Column(
           Modifier.fillMaxWidth()
             .clip(segment(i, rows.size))

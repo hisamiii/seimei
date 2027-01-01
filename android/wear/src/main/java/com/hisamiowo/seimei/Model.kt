@@ -134,7 +134,7 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
   override fun onStreamError(e: Exception): Boolean? =
     when (e) {
       is Session.Unpaired -> {
-        snack = "This watch was unpaired on the server"
+        snack = "This watch was unpaired"
         unpair()
         false
       }
@@ -169,10 +169,10 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         if (activeTransport) connect()
       } catch (e: HttpError) {
         WatchKey.delete()
-        pairError = if (e.code == 401) "Wrong or expired code" else "The server said: ${e.message}"
+        pairError = if (e.code == 401) "Wrong or expired code" else "Server error: ${e.message}"
       } catch (_: JSONException) {
         WatchKey.delete()
-        pairError = "The server's answer made no sense"
+        pairError = "Unexpected reply from the server"
       } catch (_: IOException) {
         WatchKey.delete()
         pairError = "Couldn't reach ${server.substringAfter("://").trimEnd('/')}"

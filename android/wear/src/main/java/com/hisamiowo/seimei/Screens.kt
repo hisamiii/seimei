@@ -95,18 +95,21 @@ fun Drawer(vm: Model) {
       transformMod(spec)
         .fillMaxWidth()
         .heightIn(min = 48.dp)
-        .clip(RoundedCornerShape(24.dp))
-        .clickable { vm.go(to) }
-        .padding(horizontal = 12.dp),
-      verticalAlignment = Alignment.CenterVertically
+        .clickable(onClickLabel = "Open all ${label.lowercase()}") { vm.go(to) }
+        .padding(start = 16.dp, end = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-      T(label, Modifier.weight(1f), SMALL, t.text2, FontWeight.SemiBold, 1)
-      Ico(Icons.chev, 16.dp, t.text3)
+      SectionText(label, Modifier.weight(1f), t.text2)
+      Meta("All")
     }
   }
-  @Composable fun Time(s: String) = T(s, size = SMALL0, color = t.text3, lines = 1, tnum = true)
+  @Composable fun Time(s: String) = Meta(s)
   val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
+  val threads = vm.threads.take(3)
+  val agents = vm.recentAgents(4)
   Screen(
+    spacing = 2.dp,
     edgeButton = {
       EdgeButton(onClick = { vm.go(Screen.Settings) }, buttonSize = edgeSize) {
         Ico(Icons.tune, 18.dp, t.onPrimary, desc = "Settings")
@@ -114,46 +117,53 @@ fun Drawer(vm: Model) {
     }
   ) { spec ->
     item("seimei") {
-      WearRow(vm.brand, spec, bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) {
+      WearRow(vm.brand, spec, segment = 0 to 1, bg = t.primaryContainer, color = t.onPrimaryContainer,
+        lead = { Glyph(20.dp) }
+      ) {
         vm.go(Screen.Home)
       }
     }
-    item("r1") { Gap(8.dp) }
+    item("r1") { Gap(4.dp) }
     item("h-threads") { Head("Projects", spec, Screen.Threads) }
-    items(vm.threads.take(3), key = { "t" + it.str("id") }) { th ->
+    itemsIndexed(threads, key = { _, th -> "t" + th.str("id") }) { i, th ->
       val u = th.optInt("unread")
-      WearRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) },
-        trail = if (u > 0) ({ CountBadge(u) }) else null
+      WearRow(th.str("name"), spec, segment = i to threads.size, lead = { Ico(Icons.thread, 18.dp) },
+        trail = if (u > 0) ({ Meta("$u") }) else null
       ) {
         vm.go(Screen.Agent("thread", th.str("id")))
       }
     }
     if (vm.threadsArchived > 0)
-      item("arch") { WearRow("Archived", spec, lead = { Ico(Icons.shelf, 18.dp) }) { vm.go(Screen.Threads) } }
-    item("r2") { Gap(8.dp) }
+      item("arch") {
+        WearRow("Archived", spec, segment = 0 to 1, lead = { Ico(Icons.shelf, 18.dp) }) { vm.go(Screen.Threads) }
+      }
+    item("r2") { Gap(4.dp) }
     item("h-agents") { Head("Agents", spec, Screen.Agents) }
-    items(vm.recentAgents(4), key = { "a" + it.kind + it.id }) { a ->
-      WearRow(a.name, spec, lead = { Tile(a, 20.dp) },
+    itemsIndexed(agents, key = { _, a -> "a" + a.kind + a.id }) { i, a ->
+      WearRow(a.name, spec, segment = i to agents.size, lead = { Tile(a, 20.dp) },
         trail = { RelativeTimeText(a.since, a.state == "done", Type.labelSmall, t.text3) }
       ) {
         vm.go(Screen.Agent(a.kind, a.id))
       }
     }
-    item("r3") { Gap(8.dp) }
+    item("r3") { Gap(4.dp) }
     item("watches") {
       val wBadge =
         vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null }
           ?: vm.watches.size.takeIf { it > 0 }?.toString()
-      WearRow("Watches", spec, lead = { Ico(Icons.watch.getValue("time"), 18.dp) }, trail = wBadge?.let { { Time(it) } }
+      WearRow("Watches", spec, segment = 0 to 2, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
+        trail = wBadge?.let { { Time(it) } }
       ) {
         vm.go(Screen.Watches)
       }
     }
-    item("files") { WearRow("Files", spec, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) } }
-    item("r5") { Gap(8.dp) }
+    item("files") {
+      WearRow("Files", spec, segment = 1 to 2, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
+    }
+    item("r5") { Gap(4.dp) }
     item("usage") {
       val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
-      WearRow("Usage", spec, lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 18.dp) },
+      WearRow("Usage", spec, segment = 0 to 1, lead = { UsageRing(w?.optDouble("utilization", 0.0) ?: 0.0, 18.dp) },
         trail = w?.let { { Time(pct(it.optDouble("utilization"))) } }
       ) {
         vm.go(Screen.Usage)
@@ -188,21 +198,18 @@ fun UsageRing(util: Double, size: Dp) {
 
 @Composable
 fun Agents(vm: Model) {
-  val t = LocalT.current
   val all = vm.agents()
   fun by(st: String) = all.filter { it.state == st }.sortedByDescending { it.since }
   val groups =
-    listOf(Triple("Needs you", t.warn, by("ask")), Triple("Working", t.primary, by("work")),
-      Triple("Idle", t.text3, by("idle"))
-    )
+    listOf("Needs you" to by("ask"), "Working" to by("work"), "Idle" to by("idle"))
   Screen(top = 36.dp, spacing = 2.dp) { spec ->
     if (all.isEmpty())
-      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.agents, "No agents") } }
-    for ((title, color, list) in groups) {
+      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.agents, "No agents yet") } }
+    for ((title, list) in groups) {
       if (list.isEmpty()) continue
-      item("h$title") { Label(title, color) }
+      item("h$title") { Label(title) }
       itemsIndexed(list, key = { _, a -> a.kind + a.id }) { i, a ->
-        AgentRow(a, spec, segment(i, list.size)) { vm.open(a) }
+        AgentRow(a, spec, i, list.size) { vm.open(a) }
       }
       item("g$title") { Gap(2.dp) }
     }
@@ -210,17 +217,22 @@ fun Agents(vm: Model) {
 }
 
 @Composable
-fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec, shape: Shape, onClick: () -> Unit) {
+fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec, index: Int, count: Int,
+  onClick: () -> Unit
+) {
   val t = LocalT.current
   val ask = a.state == "ask"
   val large = isLargeWatch()
+  val src = remember { MutableInteractionSource() }
+  val pressed by src.collectIsPressedAsState()
+  val shape = segmentShape(index, count, pressed)
   Row(
     transformMod(spec)
       .fillMaxWidth()
       .heightIn(min = if (ask) 52.dp else 48.dp)
       .clip(shape)
       .background(if (ask) t.warnContainer else t.container)
-      .clickable(onClick = onClick)
+      .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
       .padding(horizontal = 10.dp, vertical = 6.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -228,7 +240,7 @@ fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec,
     Tile(a, 24.dp)
     if (ask)
       Column(Modifier.weight(1f)) {
-        T(a.name, size = BODY, color = t.onWarnContainer, weight = FontWeight.Bold, lines = 1)
+        T(a.name, size = BODY, color = t.onWarnContainer, weight = FontWeight.Bold, lines = 2)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
           T(a.line, Modifier.weight(1f), SMALL, t.onWarnContainer, lines = 1)
           RelativeTimeText(a.since, a.state == "done", Type.labelSmall, t.onWarnContainer.copy(alpha = .8f))
@@ -236,12 +248,12 @@ fun TransformingLazyColumnItemScope.AgentRow(a: Agent, spec: TransformationSpec,
       }
     else if (large && a.line.isNotEmpty()) {
       Column(Modifier.weight(1f)) {
-        T(a.name, size = BODY, color = t.text, weight = FontWeight.Medium, lines = 1)
+        T(a.name, size = BODY, color = t.text, weight = FontWeight.Medium, lines = 2)
         T(a.line, size = SMALL0, color = t.text3, lines = 1)
       }
       RelativeTimeText(a.since, a.state == "done", Type.labelSmall, t.text3)
     } else {
-      T(a.name, Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
+      T(a.name, Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 2)
       RelativeTimeText(a.since, a.state == "done", Type.labelSmall, t.text3)
     }
   }
@@ -313,23 +325,24 @@ private fun BoxScope.PageHeader(lift: Lift, a: Agent) {
       else -> "Idle"
     }
   val fade = remember {
-    Brush.verticalGradient(0f to Color.Black, .8f to Color.Black, 1f to Color.Black.copy(alpha = 0f))
+    Brush.verticalGradient(0f to Color.Black, .86f to Color.Black, 1f to Color.Black.copy(alpha = 0f))
   }
-  Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 30.dp).background(fade))
+  Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 50.dp).background(fade))
   Row(
-    Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP, start = 30.dp, end = 30.dp).graphicsLayer {
+    Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP, start = 24.dp, end = 24.dp).graphicsLayer {
       translationY = (-12).dp.toPx() * (1f - lift.fraction())
     },
-    verticalAlignment = Alignment.CenterVertically
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp)
   ) {
-    T(a.name, Modifier.weight(1f, fill = false), BODY_H, t.text, FontWeight.Medium, 1)
+    T(a.name, Modifier.weight(1f, fill = false), BODY_H, t.text, FontWeight.Medium, 2)
     val color =
       when (a.state) {
         "ask" -> t.warn
         "work" -> t.primary
         else -> t.text3
       }
-    T("  $word", size = LABEL, lines = 1, color = color)
+    T(word, size = LABEL, lines = 1, color = color)
     if (a.state != "done") RelativeTimeText(a.since, false, Type.labelSmall, color)
   }
 }
@@ -356,8 +369,11 @@ private fun Question(vm: Model, ask: JSONObject) {
       val n = i + 1
       val src = remember { MutableInteractionSource() }
       val pressed by src.collectIsPressedAsState()
+      val isFirst = i == 0
       val isLast = i == opts.lastIndex
-      val topR by animateDpAsState(if (picked == n) 16.dp else if (pressed) 12.dp else 4.dp, qCornerSpec, label = "qTop")
+      val topR by animateDpAsState(
+        if (picked == n || isFirst) 16.dp else if (pressed) 12.dp else 4.dp, qCornerSpec, label = "qTop"
+      )
       val botR by animateDpAsState(
         if (picked == n || isLast) 16.dp else if (pressed) 12.dp else 4.dp, qCornerSpec, label = "qBot"
       )
@@ -390,6 +406,12 @@ fun Usage(vm: Model) {
   Screen(top = 36.dp, spacing = 2.dp) { spec ->
     val windows = usageWindows(u)
     val active = u?.str("harness")?.ifEmpty { null } ?: u?.str("source").orEmpty()
+    if (u == null && vm.cost == null)
+      item("loading") {
+        Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
+          Loader(28.dp, contained = false)
+        }
+      }
     for ((rowIdx, pair) in windows.chunked(2).withIndex()) {
       item("rings-$rowIdx") {
         Row(transformMod(spec).fillMaxWidth().padding(top = if (rowIdx == 0) 4.dp else 2.dp),
@@ -402,7 +424,7 @@ fun Usage(vm: Model) {
       }
     }
     if (today != null && today.length() > 0) {
-      item("h-today") { Label("Agents & sessions", t.text2, Modifier.padding(top = 4.dp)) }
+      item("h-today") { Label("Agents & sessions") }
       val rows =
         today
           .keys()
@@ -426,7 +448,7 @@ fun Usage(vm: Model) {
         else c.optJSONObject("by_harness")?.optJSONObject(active) ?: c.takeIf { it.str("harness") == active }
       }
     if (cost != null) {
-      item("h-cost") { Label("Estimated cost", t.text2, Modifier.padding(top = 6.dp)) }
+      item("h-cost") { Label("Estimated cost") }
       val wkStart = cost.optDouble("week_start", 0.0)
       val since = if (wkStart > 0.0) sinceDayLabel(wkStart) else ""
       val rows =
@@ -466,8 +488,8 @@ private fun TransformingLazyColumnItemScope.UsageRow(title: String, sub: String,
     horizontalArrangement = Arrangement.spacedBy(6.dp)
   ) {
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-      T(title, size = BODY, weight = FontWeight.Medium, lines = 1)
-      T(sub, size = LABEL, color = t.text3, lines = if (isLargeWatch()) 2 else 1, tnum = true)
+      T(title, size = BODY, weight = FontWeight.Medium, lines = 2)
+      T(sub, size = LABEL, color = t.text3, lines = 2, tnum = true)
     }
     trail()
   }
@@ -494,7 +516,7 @@ private fun Gauge(util: Double, label: String, resets: Double, modifier: Modifie
       }
       T(pct(util), size = SMALL1, color = tone, weight = FontWeight.SemiBold, lines = 1, tnum = true)
     }
-    T(label, size = SMALL, weight = FontWeight.SemiBold, lines = 1, align = TextAlign.Center)
+    T(label, size = SMALL, weight = FontWeight.SemiBold, lines = 2, align = TextAlign.Center)
     if (resets > 0)
       CountdownText(resets, t.text2, size = LABEL, align = TextAlign.Center) { resetText(it).substringAfter(", ") }
   }
@@ -502,23 +524,28 @@ private fun Gauge(util: Double, label: String, resets: Double, modifier: Modifie
 
 @Composable
 fun Threads(vm: Model) {
-  val t = LocalT.current
   val all = vm.allThreads ?: vm.threads
   val (archived, open) = all.partition { it.optBoolean("archived") }
-  Screen { spec ->
-    item("h") { Label("Projects", t.text2) }
+  Screen(spacing = 2.dp) { spec ->
+    item("h") { Label("Projects") }
     if (all.isEmpty())
-      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.thread, "No projects") } }
-    items(open, key = { "o" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }
-    if (archived.isNotEmpty()) item("ha") { Label("Archived", t.text3) }
-    items(archived, key = { "a" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }
+      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.thread, "No projects yet") } }
+    itemsIndexed(open, key = { _, th -> "o" + th.str("id") }) { i, th -> ThreadRow(vm, th, spec, i, open.size) }
+    if (archived.isNotEmpty()) item("ha") { Label("Archived") }
+    itemsIndexed(archived, key = { _, th -> "a" + th.str("id") }) { i, th ->
+      ThreadRow(vm, th, spec, i, archived.size)
+    }
   }
 }
 
 @Composable
-private fun TransformingLazyColumnItemScope.ThreadRow(vm: Model, th: JSONObject, spec: TransformationSpec) {
+private fun TransformingLazyColumnItemScope.ThreadRow(vm: Model, th: JSONObject, spec: TransformationSpec,
+  index: Int, count: Int
+) {
   val u = th.optInt("unread")
-  WearRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
+  WearRow(th.str("name"), spec, segment = index to count, lead = { Ico(Icons.thread, 18.dp) },
+    trail = if (u > 0) ({ Meta("$u") }) else null
+  ) {
     vm.push(Screen.Agent("thread", th.str("id")))
   }
 }
@@ -526,18 +553,18 @@ private fun TransformingLazyColumnItemScope.ThreadRow(vm: Model, th: JSONObject,
 @Composable
 fun Watches(vm: Model) {
   val t = LocalT.current
-  val groups = listOf("time" to "Timers", "exits" to "When it exits", "reboot" to "After reboot", "ping" to "Pings")
-  Screen { spec ->
+  Screen(spacing = 2.dp) { spec ->
     if (vm.watches.isEmpty())
       item("none") {
-        Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.watch.getValue("time"), "No watches") }
+        Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.watch.getValue("time"), "No watches yet") }
       }
-    for ((g, title) in groups) {
+    for ((g, title) in WATCH_GROUPS) {
       val rows = vm.watches.filter { it.str("group") == g }
       if (rows.isEmpty()) continue
-      item("h$g") { Label(title, t.text3) }
-      items(rows, key = { "w" + it.str("id") }) { w ->
-        WearRow(w.str("title"), spec, lead = { Ico(Icons.watch[g] ?: Icons.watch.getValue("ping"), 18.dp) },
+      item("h$g") { Label(title) }
+      itemsIndexed(rows, key = { _, w -> "w" + w.str("id") }) { i, w ->
+        WearRow(w.str("title"), spec, segment = i to rows.size,
+          lead = { Ico(Icons.watch[g] ?: Icons.watch.getValue("ping"), 18.dp) },
           trail = if (g == "time") ({ CountdownText(w.optDouble("at"), t.text3, render = ::due) }) else null
         )
       }
@@ -548,30 +575,41 @@ fun Watches(vm: Model) {
 @Composable
 fun Files(vm: Model) {
   val t = LocalT.current
-  val items = vm.gallery
-  Screen { spec ->
-    if (items != null && items.isEmpty())
-      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.files, "No files yet") } }
-    items(items.orEmpty().take(40), key = { "f" + it.str("file") }) { f ->
-      Box(transformMod(spec).fillMaxWidth().padding(vertical = 2.dp)) {
-        if (f.str("type") == "image") Picture(f.str("file"), "", vm)
+  val files = vm.gallery
+  Screen(spacing = 2.dp) { spec ->
+    item("h") { Label("Files") }
+    when (files) {
+      null ->
+        item("loading") {
+          Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
+            Loader(28.dp, contained = false)
+          }
+        }
+      else ->
+        if (files.isEmpty())
+          item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.files, "No files yet") } }
         else
-          Row(
-            Modifier.fillMaxWidth()
-              .clip(RoundedCornerShape(16.dp))
-              .background(t.container)
-              .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-          ) {
-            Ico(Icons.doc, 16.dp, t.text3)
-            Column(Modifier.weight(1f)) {
-              T(f.str("name"), size = BODY, color = t.text2, lines = 2)
-              val bytes = f.optLong("bytes")
-              if (bytes > 0) T(sizeText(bytes), size = LABEL, color = t.text3, lines = 1, tnum = true)
+          items(files.take(40), key = { "f" + it.str("file") }) { f ->
+          Box(transformMod(spec).fillMaxWidth()) {
+            if (f.str("type") == "image") Picture(f.str("file"), "", vm)
+            else
+              Row(
+                Modifier.fillMaxWidth()
+                  .clip(RoundedCornerShape(16.dp))
+                  .background(t.container)
+                  .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                Ico(Icons.doc, 16.dp, t.text3)
+                Column(Modifier.weight(1f)) {
+                  T(f.str("name"), size = BODY, color = t.text2, lines = 2)
+                  val bytes = f.optLong("bytes")
+                  if (bytes > 0) T(sizeText(bytes), size = LABEL, color = t.text3, lines = 1, tnum = true)
+                }
+              }
             }
           }
-      }
     }
   }
 }
@@ -580,14 +618,16 @@ fun Files(vm: Model) {
 fun SettingsScreen(vm: Model) {
   val t = LocalT.current
   val ctx = LocalContext.current
-  Screen { spec ->
-    item("h") { Label("Theme", t.text2) }
-    items(availableThemes(vm.customTheme), key = { it }) { name ->
+  val themes = availableThemes(vm.customTheme)
+  Screen(spacing = 2.dp) { spec ->
+    item("h") { Label("Theme") }
+    itemsIndexed(themes, key = { _, name -> name }) { i, name ->
       val picked = vm.theme == name
       val label =
         if (name == CUSTOM_THEME) vm.customTheme?.optString("name")?.ifEmpty { null } ?: "Custom"
         else themeDisplayName(ctx, name)
-      WearRow(label, spec, bg = if (picked) t.primaryContainer else t.container,
+      WearRow(label, spec, segment = i to themes.size, selected = picked,
+        bg = if (picked) t.primaryContainer else t.container,
         color = if (picked) t.onPrimaryContainer else t.text,
         lead = { if (picked) Ico(Icons.check, 18.dp, t.onPrimaryContainer) }
       ) {
@@ -605,7 +645,7 @@ fun SettingsScreen(vm: Model) {
       )
     }
     item("version") {
-      T(BuildConfig.VERSION_NAME, Modifier.fillMaxWidth(), size = LABEL, color = t.text3, lines = 1,
+      T("${vm.brand} ${BuildConfig.VERSION_NAME}", Modifier.fillMaxWidth(), size = LABEL, color = t.text3, lines = 1,
         align = TextAlign.Center, tnum = true
       )
     }
@@ -620,8 +660,6 @@ fun PairScreen(vm: Model) {
   var editServer by rememberSaveable { mutableStateOf(vm.prefs.server.isEmpty()) }
   val pairEdge = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
   Screen(
-    top = 34.dp,
-    bottom = 64.dp,
     edgeButton = {
       EdgeButton(onClick = { vm.pair(server, code) }, buttonSize = pairEdge, enabled = !vm.pairBusy) {
         T(if (vm.pairBusy) "Pairing…" else "Pair", size = SMALL1, color = t.onPrimary, weight = FontWeight.SemiBold,
@@ -647,11 +685,13 @@ fun PairScreen(vm: Model) {
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .clip(CircleShape)
-            .clickable { editServer = true }
+            .clickable(onClickLabel = "Edit server address") { editServer = true }
             .padding(horizontal = 14.dp),
           contentAlignment = Alignment.Center
         ) {
-          T(server.substringAfter("://").trimEnd('/'), size = SMALL, color = t.text2, lines = 1)
+          T(server.substringAfter("://").trimEnd('/'), size = SMALL, color = t.text2, lines = 2,
+            align = TextAlign.Center
+          )
         }
       }
     item("code") {

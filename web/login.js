@@ -35,6 +35,6 @@ $('pwform').addEventListener('submit', async (e) => {
   if (r.ok) return location.reload();
   $('pw').select();
   if (r.data?.wait) say(`Too many attempts. Try again in ${r.data.wait}s.`);
-  else if (r.status === 401) say('Wrong password');
+  else if (r.status === 401) say('Wrong password. Try again.');
   else say("Couldn't reach the server");
 });

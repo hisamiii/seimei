@@ -23,7 +23,7 @@ class CallService : BaseCallService() {
     get() = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
 
   override fun onCreateChannel(nm: NotificationManager) {
-    nm.createNotificationChannel(NotificationChannel("call", "Voice call", NotificationManager.IMPORTANCE_LOW))
+    nm.createNotificationChannel(NotificationChannel("call", "Voice calls", NotificationManager.IMPORTANCE_LOW))
   }
 
   override fun notice(): Notification {

@@ -376,7 +376,7 @@ impl Pool {
     pub async fn start_thread(&self, t: NewThread) -> Result<Arc<Worker>, String> {
         let is_fork = t.forked_count.is_some() || t.fork_context.is_some();
         if t.text.trim().is_empty() && !is_fork {
-            return Err("a thread starts with a message".into());
+            return Err("Add a message to start a project.".into());
         }
         let (at, harness, reg) = (now(), self.thread_harness().map(String::from), self.registry());
         let model = match harness.as_deref().and_then(|h| reg.get(h)) {
@@ -644,7 +644,7 @@ impl Pool {
                 "type": "system",
                 "level": "warn",
                 "kind": "workspace_arrival",
-                "text": format!("{summary}\n(Could not wake project session: {e})"),
+                "text": format!("{summary}\n(Couldn't wake project session: {e})"),
             }));
         }
     }
@@ -660,7 +660,7 @@ impl Pool {
     pub async fn thread_to_shikigami(&self, w: &Arc<Worker>, mut s: Summon) -> Result<Arc<Worker>, String> {
         let name = w.with_rec(|r| r.thread.as_ref().ok_or("not a project").map(|_| r.name.clone()))?;
         if s.task.trim().is_empty() {
-            return Err("Task is required.".into());
+            return Err("Enter a task.".into());
         }
         let transcript = self.thread_transcript(w);
         if !transcript.trim().is_empty() {

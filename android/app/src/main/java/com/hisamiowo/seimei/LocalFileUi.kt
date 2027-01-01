@@ -91,16 +91,19 @@ fun LocalFileSheet(vm: Seimei, preview: Seimei.LocalPreview, onDismiss: () -> Un
       maxLines = 2, overflow = TextOverflow.Ellipsis
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      FilledTonalButton({
-        ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("path", preview.path))
-        vm.tell("Copied path", null)
-      }) {
-        Text("Copy path", fontSize = 13.sp)
-      }
+      FilledTonalButton(
+        {
+          ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("path", preview.path))
+          vm.tell("Copied path", null)
+        },
+        Modifier.heightIn(min = 48.dp)
+      ) { Text("Copy path", style = Type.labelLarge) }
       if (preview.error == null)
-        FilledTonalButton({ vm.downloadLocalFile(preview.path, preview.name) }) { Text("Download", fontSize = 13.sp) }
+        FilledTonalButton({ vm.downloadLocalFile(preview.path, preview.name) }, Modifier.heightIn(min = 48.dp)) {
+          Text("Download", style = Type.labelLarge)
+        }
     }
-    if (preview.error != null) Text(preview.error, color = Colors.error, fontSize = 14.sp)
+    if (preview.error != null) Text(preview.error, style = Type.bodyMedium, color = Colors.error)
     else {
       val hlBg = Colors.primary.copy(alpha = 0.16f)
       val gutterW = (preview.lines.size.toString().length.coerceAtLeast(3) * 8 + 8).dp

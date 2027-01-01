@@ -98,7 +98,8 @@ class MainActivity : ComponentActivity() {
 /** OLED-safe ambient display: pure black background, low-OPR muted text, zero filled blocks or animations. */
 @Composable
 private fun AmbientScreen(vm: Model) {
-  val dim = Color(0xFF8C8C8C)
+  val t = LocalT.current
+  val dim = mix(t.text, Color.Black, 0.55f)
   val waiting = vm.waiting + vm.agents().count { it.state == "ask" }
   val status =
     when {
@@ -118,11 +119,7 @@ private fun AmbientScreen(vm: Model) {
       horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
       T(vm.brand, size = TITLE, color = dim, weight = FontWeight.Normal, lines = 1, align = TextAlign.Center)
-      Box(Modifier.clip(CircleShape).background(Color(0xFF141414)).padding(horizontal = 12.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
-      ) {
-        T(status, size = SMALL, color = dim, lines = 1, align = TextAlign.Center)
-      }
+      T(status, size = SMALL, color = dim, lines = 2, align = TextAlign.Center)
     }
   }
 }
@@ -170,7 +167,8 @@ private fun Show(vm: Model, s: Screen) =
     Screen.Usage -> Usage(vm)
     Screen.Settings -> SettingsScreen(vm)
     is Screen.Agent ->
-      vm.page?.takeIf { it.kind == s.kind && it.id == s.id }?.let { AgentPage(vm, it) } ?: Box(Modifier.fillMaxSize())
+      vm.page?.takeIf { it.kind == s.kind && it.id == s.id }?.let { AgentPage(vm, it) }
+        ?: Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(32.dp, contained = false) }
   }
 
 @Composable
@@ -181,6 +179,7 @@ private fun Snack(vm: Model) {
   }
   val text = vm.snack ?: return
   val t = LocalT.current
+  val maxWidth = if (isLargeWatch()) 196.dp else 160.dp
   LaunchedEffect(text) {
     delay(3500)
     vm.snack = null
@@ -188,7 +187,7 @@ private fun Snack(vm: Model) {
   Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
     Box(
       Modifier.padding(bottom = 52.dp)
-        .widthIn(max = 160.dp)
+        .widthIn(min = 48.dp, max = maxWidth)
         .heightIn(min = 48.dp)
         .clip(RoundedCornerShape(16.dp))
         .background(t.containerHighest)

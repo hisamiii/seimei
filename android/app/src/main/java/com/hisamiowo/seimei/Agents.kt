@@ -3,7 +3,6 @@ package com.hisamiowo.seimei
 import androidx.activity.compose.*
 import androidx.activity.result.*
 import androidx.activity.result.contract.*
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
@@ -71,45 +70,25 @@ private fun harnessLabel(vm: Seimei, r: JSONObject): String {
 @Composable
 private fun ProjectHeader(name: String, active: Int, total: Int, open: Boolean, onClick: () -> Unit) {
   val still = reducedMotion()
-  val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
-  val fg by animateColorAsState(if (active > 0) Colors.primary else Palette.text2, colorSpec, label = "phFg")
-  val badgeBg by
-    animateColorAsState(
-      if (active > 0) Colors.primaryContainer else Colors.surfaceContainerHighest, colorSpec, label = "phBadgeBg"
-    )
-  val badgeFg by
-    animateColorAsState(
-      if (active > 0) Colors.onPrimaryContainer else Palette.text3, colorSpec, label = "phBadgeFg"
-    )
   val turn by
     animateFloatAsState(if (open) 180f else 0f, if (still) snap<Float>() else ExpressiveMotion.fastSpatial(),
       label = "phTurn"
     )
-  ListRow(
-    RoundedCornerShape(16.dp),
-    Modifier.padding(top = 16.dp).semantics { heading() },
-    bg = Colors.surfaceContainerHigh,
-    onClick = onClick,
-    minHeight = 48.dp,
-    padding = PaddingValues(start = 16.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
-    pressCorner = 12.dp,
-    trailing = {
-      Text(
-        if (active > 0) "$active active" else "$total",
-        Modifier.clip(RoundedCornerShape(999.dp)).background(badgeBg)
-          .padding(horizontal = 8.dp, vertical = 2.dp),
-        style = Type.labelSmall.copy(fontFeatureSettings = "tnum"),
-        fontWeight = FontWeight.SemiBold,
-        color = badgeFg
-      )
-      Spacer(Modifier.width(8.dp))
-      Icon(Icons.chev, null, Modifier.size(20.dp).rotate(turn), tint = fg)
+  val meta = if (active > 0) "$active active" else "$total ${if (total == 1) "agent" else "agents"}"
+  GroupTitle(
+    name,
+    color = Palette.text2,
+    trailing = meta,
+    modifier =
+      Modifier.clickable(onClick = onClick).semantics {
+        role = Role.Button
+        stateDescription = if (open) "Expanded" else "Collapsed"
+      },
+    trailingContent = {
+      Spacer(Modifier.width(4.dp))
+      Icon(Icons.chev, null, Modifier.size(20.dp).rotate(turn), tint = Palette.text3)
     }
-  ) {
-    Text(name, style = Type.labelLarge, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1,
-      overflow = TextOverflow.Ellipsis
-    )
-  }
+  )
 }
 
 @Composable
@@ -180,8 +159,7 @@ fun AgentsTab(vm: Seimei) {
                 }
               else AgentRow(a, shape = shape, showProject = false, onRetry = retry) { vm.open(a) }
             }
-          },
-          gap = 0.dp
+          }
         )
     }
     if (doneAgents.size > shownDone.size)
@@ -214,9 +192,9 @@ fun searchLine(a: Agent, q: String): Pair<String, Int> {
 
 @Composable
 fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(16.dp), content: @Composable () -> Unit) =
-  SwipeAction({ vm.setArchived(a, !a.archived) }, if (a.archived) "Unarchive" else "Archive", Icons.shelf, shape) {
-    content()
-  }
+  SwipeAction({ vm.setArchived(a, !a.archived) }, if (a.archived) "Unarchive" else "Archive", Icons.shelf,
+    shape = shape, gap = 0.dp
+  ) { content() }
 
 @Composable
 fun ArchivedRow(n: Int, sub: String = "$n archived ${if (n == 1) "agent" else "agents"}", onClick: () -> Unit) {
@@ -258,8 +236,7 @@ fun ArchiveList(vm: Seimei) {
         GroupRow("${a.kind}-${a.id}") { shape ->
           SwipeToArchive(a, vm, shape) { AgentRow(a, q, shape = shape, gap = false) { vm.open(a) } }
         }
-      },
-      gap = 0.dp
+      }
     )
   }
 }
@@ -353,6 +330,23 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
 ) {
   val t = Tk
   val ask = a.state == "ask" || a.card.isNotEmpty()
+  val meta =
+    buildList {
+      if (a.workerCount > 0)
+        add(
+          if (a.activeWorkers > 0) "${a.activeWorkers}/${a.workerCount} active"
+          else "${a.workerCount} ${if (a.workerCount == 1) "agent" else "agents"}"
+        )
+      if (a.cohort.isNotEmpty()) add("cohort: ${a.cohort}")
+      if (a.sent > 0) add("Sent")
+      if (a.quiet) add("Quiet")
+    }
+  val metaColor =
+    when {
+      ask -> t.onWarnContainer.copy(alpha = .8f)
+      a.bad -> t.onErrorContainer.copy(alpha = .8f)
+      else -> Palette.text3
+    }
   val bg =
     when {
       ask -> t.warnContainer
@@ -365,7 +359,7 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
     modifier = Modifier.padding(bottom = if (gap) 2.dp else 0.dp),
     bg = bg,
     onClick = onClick,
-    minHeight = 64.dp,
+    minHeight = if (meta.isNotEmpty()) 88.dp else 72.dp,
     padding =
       PaddingValues(start = 10.dp, end = 16.dp, top = if (ask) 12.dp else 10.dp, bottom = if (ask) 12.dp else 10.dp),
     leading = { AgentTile(a) },
@@ -382,63 +376,21 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
       else null
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-          a.name,
-          style = Type.bodyLarge,
-          fontWeight = if (ask || a.bad) FontWeight.Bold else FontWeight.Medium,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          color =
-            when {
-              ask -> t.onWarnContainer
-              a.bad -> t.onErrorContainer
-              a.state == "done" || a.archived -> Palette.text2
-              else -> Color.Unspecified
-            },
-          modifier = Modifier.weight(1f, fill = false)
-        )
-        if (a.workerCount > 0)
-          Text(
-            if (a.activeWorkers > 0) "${a.activeWorkers}/${a.workerCount}" else "${a.workerCount}a",
-            Modifier.padding(start = 8.dp)
-              .clip(RoundedCornerShape(8.dp))
-              .background(Colors.secondaryContainer)
-              .padding(horizontal = 6.dp, vertical = 1.dp),
-            style = Type.labelSmall,
-            color = Colors.onSecondaryContainer
-          )
-        if (a.cohort.isNotEmpty())
-          Text(
-            "cohort: ${a.cohort}",
-            Modifier.padding(start = 8.dp)
-              .clip(RoundedCornerShape(8.dp))
-              .background(Colors.tertiaryContainer)
-              .padding(horizontal = 6.dp, vertical = 1.dp),
-            style = Type.labelSmall,
-            color = Colors.onTertiaryContainer
-          )
-        if (a.sent > 0)
-          Text(
-            "Sent",
-            Modifier.padding(start = 8.dp)
-              .clip(RoundedCornerShape(8.dp))
-              .background(Colors.secondaryContainer)
-              .padding(horizontal = 6.dp, vertical = 1.dp),
-            style = Type.labelSmall,
-            color = Colors.onSecondaryContainer
-          )
-        if (a.quiet)
-          Text(
-            "Quiet",
-            Modifier.padding(start = 8.dp)
-              .clip(RoundedCornerShape(8.dp))
-              .background(Colors.surfaceContainerHigh)
-              .padding(horizontal = 6.dp, vertical = 1.dp),
-            style = Type.labelSmall,
-            color = Palette.text2
-          )
-      }
+      Text(
+        a.name,
+        Modifier.weight(1f),
+        style = Type.bodyLarge,
+        fontWeight = if (ask || a.bad) FontWeight.SemiBold else FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        color =
+          when {
+            ask -> t.onWarnContainer
+            a.bad -> t.onErrorContainer
+            a.state == "done" || a.archived -> Palette.text2
+            else -> Color.Unspecified
+          }
+      )
       Spacer(Modifier.width(8.dp))
       RelativeTimeText(
         a.since,
@@ -459,15 +411,16 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
     val mark = Colors.primary.copy(alpha = .3f)
     val rendered = mdInline(displayLine)
     val hit = if (at >= 0 && displayLine == line) rendered.text.lowercase().indexOf(query) else -1
+    val project = a.workspaceName.ifEmpty { a.project }
     Text(
       buildAnnotatedString {
-        if (showProject && a.project.isNotEmpty() && a.project != a.name)
+        if (showProject && project.isNotEmpty() && project != a.name)
           withStyle(
             SpanStyle(fontWeight = FontWeight.Medium,
               color = if (ask) t.onWarnContainer else if (a.bad) t.onErrorContainer else Palette.text2
             )
           ) {
-            append("${a.project}, ")
+            append("$project, ")
           }
         val start = length
         append(rendered)
@@ -484,6 +437,15 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
           else -> Palette.text3
         }
     )
+    if (meta.isNotEmpty())
+      Text(
+        meta.joinToString(", "),
+        Modifier.padding(top = 2.dp),
+        style = Type.labelSmall,
+        color = metaColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
   }
 }
 
@@ -631,8 +593,9 @@ fun AgentPage(vm: Seimei, pg: Page) {
             color = if (a.state == "work") Colors.primary else Palette.text3
           )
         } else Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-          if (a.project.isNotEmpty() && a.project != a.name) {
-            Text(a.project, Modifier.weight(1f, fill = false), style = Type.labelMedium, color = Palette.text2,
+          val project = a.workspaceName.ifEmpty { a.project }
+          if (project.isNotEmpty() && project != a.name) {
+            Text(project, Modifier.weight(1f, fill = false), style = Type.labelMedium, color = Palette.text2,
               fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             Text(", ", style = Type.labelMedium, color = Palette.text3)
@@ -682,7 +645,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
             val end = if (idx == wsKids.lastIndex) 20.dp else inner
             val chipShape = RoundedCornerShape(start, end, end, start)
             Row(
-              Modifier.heightIn(min = 40.dp)
+              Modifier.heightIn(min = 48.dp)
                 .clip(chipShape)
                 .background(Colors.secondaryContainer)
                 .clickable(interactionSource = src, indication = LocalIndication.current) { vm.openWorker(cid) }
@@ -739,10 +702,11 @@ fun AgentPage(vm: Seimei, pg: Page) {
 private fun AgentNotice(icon: ImageVector, text: String, action: String, onClick: () -> Unit) {
   ListRow(RoundedCornerShape(16.dp), modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
     bg = Colors.surfaceContainer, padding = PaddingValues(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+    minHeight = 56.dp,
     leading = { Icon(icon, null, Modifier.size(20.dp), tint = Palette.text3) },
     trailing = { TextButton(onClick) { Text(action) } }
   ) {
-    Text(text, Modifier.padding(vertical = 6.dp), fontSize = 14.sp, lineHeight = 19.sp, color = Palette.text2)
+    Text(text, Modifier.padding(vertical = 6.dp), style = Type.bodyMedium, color = Palette.text2)
   }
 }
 
@@ -796,41 +760,44 @@ fun QuestionCard(vm: Seimei, pg: Page, ask: JSONObject) {
         )
       }
     }
-    if (q != null && pg.reach == null)
-      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        val opts = JsonReader(q).list("options")
-        for ((i, o) in opts.withIndex()) {
+    if (q != null && pg.reach == null) {
+      val opts = JsonReader(q).list("options")
+      GroupedColumn(
+        opts.mapIndexed { i, o ->
           val n = i + 1
-          val enabled = canTap && picked == 0
-          ListRow(
-            segment(i, opts.size),
-            modifier = Modifier.alpha(if (canTap || picked == n) 1f else .7f),
-            bg = Tk.warn.copy(alpha = .10f).compositeOver(Tk.warnContainer),
-            onClick =
-              if (enabled)
-                ({
-                  picked = n
-                  vm.pageAnswer(n) { ok -> if (ok) sentAt = System.currentTimeMillis() else picked = 0 }
-                })
-              else null,
-            minHeight = 56.dp,
-            padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-          ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Text(o.str("label"), fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
-                color = Tk.onWarnContainer, modifier = Modifier.weight(1f)
-              )
-              if (picked == n && sentAt > 0) Text("Sent", fontSize = 12.sp, color = Colors.primary)
-            }
-            if (o.str("description").isNotEmpty()) {
-              Spacer(Modifier.height(3.dp))
-              Text(o.str("description"), fontSize = 12.sp, lineHeight = 16.sp,
-                color = Tk.onWarnContainer.copy(alpha = .82f)
-              )
+          GroupRow("$n") { shape ->
+            val enabled = canTap && picked == 0
+            ListRow(
+              shape,
+              modifier = Modifier.alpha(if (canTap || picked == n) 1f else .7f),
+              bg = Tk.warn.copy(alpha = .10f).compositeOver(Tk.warnContainer),
+              onClick =
+                if (enabled)
+                  ({
+                    picked = n
+                    vm.pageAnswer(n) { ok -> if (ok) sentAt = System.currentTimeMillis() else picked = 0 }
+                  })
+                else null,
+              minHeight = 56.dp,
+              padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(o.str("label"), style = Type.labelLarge, fontWeight = FontWeight.Medium,
+                  color = Tk.onWarnContainer, modifier = Modifier.weight(1f)
+                )
+                if (picked == n && sentAt > 0) Text("Sent", style = Type.labelMedium, color = Colors.primary)
+              }
+              if (o.str("description").isNotEmpty()) {
+                Spacer(Modifier.height(3.dp))
+                Text(o.str("description"), style = Type.bodySmall,
+                  color = Tk.onWarnContainer.copy(alpha = .82f)
+                )
+              }
             }
           }
         }
-      }
+      )
+    }
     if (q != null && !canTap)
       Text("Answer on the server", fontSize = 12.sp, color = Tk.onWarnContainer.copy(alpha = .82f),
         modifier = Modifier.padding(horizontal = 4.dp)
@@ -1301,7 +1268,7 @@ fun TaskRow(text: String, now: JSONObject? = null) {
       RoundedCornerShape(16.dp),
       bg = Color.Transparent,
       onClick = { open = !open },
-      minHeight = 52.dp,
+      minHeight = 72.dp,
       padding = PaddingValues(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
       leading = {
         Box(Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(Colors.secondaryContainer),

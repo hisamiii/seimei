@@ -28,7 +28,7 @@ fun CallBar(c: VoiceCall, vm: Model) {
     animateDpAsState(if (speedPressed) 12.dp else 24.dp, if (still) snap() else ExpressiveMotion.fastSpatial(),
       label = "wearSpeedR"
     )
-  Column(Modifier.fillMaxWidth(0.86f), horizontalAlignment = Alignment.CenterHorizontally,
+  Column(Modifier.fillMaxWidth(0.9f), horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(4.dp)
   ) {
     AnimatedVisibility(
@@ -50,7 +50,7 @@ fun CallBar(c: VoiceCall, vm: Model) {
       }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+      horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
     ) {
       IconToggleButton(
         c.muted,
@@ -77,14 +77,14 @@ fun CallBar(c: VoiceCall, vm: Model) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
       ) {
-        T(status, size = SMALL, color = if (c.talking) t.primary else t.text, weight = FontWeight.Medium, lines = 1,
+        T(status, size = SMALL, color = if (c.talking) t.primary else t.text, weight = FontWeight.Medium, lines = 2,
           align = TextAlign.Center, tnum = true
         )
         T(speed, size = LABEL, color = t.primary, weight = FontWeight.SemiBold, lines = 1, align = TextAlign.Center,
           tnum = true
         )
       }
-      IconButton(c::hangUp, Modifier.size(52.dp),
+      IconButton(c::hangUp, Modifier.size(48.dp),
         colors = IconButtonDefaults.filledIconButtonColors(containerColor = t.error, contentColor = t.onError),
         shapes = IconButtonDefaults.animatedShapes()
       ) {

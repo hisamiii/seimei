@@ -42,6 +42,10 @@
 
 * { box-sizing: border-box; }
 ::selection { background: color-mix(in srgb, var(--primary) 35%, transparent); }
+.sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 html { height: 100%; font-optical-sizing: auto; }
 body {
   margin: 0; height: 100dvh; font: 14px/20px var(--sans);
@@ -60,7 +64,7 @@ button, .tr.go, .fgrid img, .box summary, .m3sw, .tseed-dot input { cursor: poin
 }
 
 .bar, .ltabs, .seg, .card, .card .actions, .wcard .foot, .composer-inner, .field, .attachments, .ts-row,
-.uqpct, .uqsub, .ufoot, .usplit, .uybtn, .sheet-foot, .tbt, .viewer-bar, .usec-bar h2, .tg,
+.uqpct, .uqsub, .ufoot, .usplit, .uybtn, .sheet-foot, .tbt, .viewer-bar, .usec-bar h2,
 .ag .lbl { display: flex; }
 .btn, .tag, .re, .chip { display: inline-flex; align-items: center; }
 .row, .bar-inner, .ltabs-inner, .status, .working, .wcard .head, .call, .hop-chip, .fchip, .quote,
@@ -90,7 +94,7 @@ body.login { display: grid; place-items: center; }
 .sl::after, .btn:disabled, .ltab.on::before, .hello { pointer-events: none; }
 .sl::after, .rbtn, .m3sw input, .tseed-dot input { opacity: 0; }
 .row, .callbar, .quote, .agent .top, .usec, .usec-bar h2, .ttile, .card .actions, .wcard .foot,
-.composer-inner, .attachments, .tg, .ts-row, .sheet-foot, .btn, .chip, .hop-chip { gap: 8px; }
+.composer-inner, .attachments, .ts-row, .sheet-foot, .btn, .chip, .hop-chip { gap: 8px; }
 .col, .status, .tcard, .tbt, .arch-bar, .ag .lbl, .uqpct, .empty, .re { gap: 6px; }
 .wcard, .wcard .head, .working, .fchip, .tb, .usec-bar, .uqsub, .ufoot, .usplit, .usbtn, .uybtn,
 .ditem, .stl, .tgrid, .snack, .local-line { gap: 12px; }
@@ -99,7 +103,7 @@ body.login { display: grid; place-items: center; }
 .wrap, .wcard .foot { flex-wrap: wrap; }
 .between, .usec-bar, .uqsub, .ufoot, .usplit, .uybtn { justify-content: space-between; }
 .sheet-foot, .dlg-acts { justify-content: flex-end; }
-.tg, .ts-row, .uqpct, .uqsub, .ufoot, .usplit, .ag .lbl { align-items: baseline; }
+.ts-row, .uqpct, .uqsub, .ufoot, .usplit, .ag .lbl { align-items: baseline; }
 .composer-inner, .field, .ustrail, .uybtn { align-items: flex-end; }
 .older, .traj-empty, .sys, .field .time, .lvl { align-self: center; }
 .trunc, #title, #quote-text, .tl, .ts, .agent .top b, .agent .sub, .ditem .lbl, .ag .lbl b,
@@ -109,7 +113,7 @@ body.login { display: grid; place-items: center; }
 .field .time, .callbar .t, .pn, .agent time, .ditem time, .uqpct, .uqsub, .ufoot, .usplit,
 .ustrail { font-variant-numeric: tabular-nums; }
 .msg, .wcard .tx b, .out, .kv-v { overflow-wrap: anywhere; }
-.shd { font: 600 14px/20px var(--sans); letter-spacing: -.005em; color: var(--text-2); }
+.shd { font: 600 14px/20px var(--sans); letter-spacing: .1px; color: var(--text-2); }
 .tl, .agent .top b, .archrow .tx b, .usname, .empty b { font: 500 16px/24px var(--sans); }
 .prow .tl, .tall b, .uqtitle, .ustrail b { font: 600 16px/24px var(--sans); }
 .bar h1, .sbar h1, .sheet-title { font: 600 22px/28px var(--sans); letter-spacing: -.02em; }
@@ -127,7 +131,8 @@ body.login { display: grid; place-items: center; }
 .glyph.g40, .card .badge, .wcard .badge, .fchip .ic, .tt, .allclear .shape,
 .ustile { width: 40px; height: 40px; }
 .ltab, .btn, .choice, .away button, .tmore, .dhd { min-height: 48px; }
-.tr, .prow, .tall, .agent, .bar, .sbar { min-height: 64px; }
+.bar, .sbar { min-height: 64px; }
+.tr, .prow, .tall, .agent, .archrow, .allclear, .usbtn { min-height: 72px; }
 .choice, .call, .hop-chip, .tmore, .prow, .tall, .agent, .archrow, .usbtn, .uybtn, .mopt, .ditem,
 .dhd, .arow, .slash-item, .ttile { width: 100%; text-align: left; }
 .seg, .md table, .fgrid img, .sbar, .sheet, .sfield, .art-frame, .pwform input { width: 100%; }
@@ -143,31 +148,38 @@ body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
 .md .math-block, .md pre, .out, .calls, .att-x, .local-code { background: var(--surface-lowest); }
 .btn.tonal, .tbt span, .older, .away button, .wcard .foot .icon, .fchip .ic, .callbar .mute,
 .callbar .speed, .jump { background: var(--tonal); color: var(--on-tonal); }
-.btn.filled, .fab, .tbt .on, .nbadge, .seg button.on { background: var(--primary); color: var(--on-primary); }
+.btn.filled, .fab, .tbt .on, .seg button.on { background: var(--primary); color: var(--on-primary); }
 .loader > i, .ltab.on::before, .lvl i, .prog i::before, .tile.work::before, .ufill, .urest::after,
 .m3sw :checked + .m3sw-track { background: var(--primary); }
 .btn.danger, #mic.rec, .sys.error, .tile.bad,
 .uqrow.bad { background: var(--error-container); color: var(--on-error-container); }
-.loader, .hello-mark, .card .badge, .wcard .badge, .fab.tonal, .msg.user, .slash-item.on, .ditem.on,
-.dhd.on, .tub { background: var(--primary-container); color: var(--on-primary-container); }
+.loader, .hello-mark, .card .badge, .wcard .badge, .fab.tonal, .msg.user, .slash-item.on,
+.tub { background: var(--primary-container); color: var(--on-primary-container); }
+.ditem.on, .dhd.on { background: var(--tonal); color: var(--on-tonal); }
 .asking, .uqrow.warn { background: var(--warn-container); }
 .asking, .uqrow.warn, .asking :is(.tx b, .md), .asking .settle, .asking .foot .tonal, .needs .tl,
 .needs .tmore, .needs .agent :is(.top b, .proj, .line) { color: var(--on-warn-container); }
+.asking .sub, .uqrow.warn :is(.uqsub, .uqpct span, .uqtitle) {
+  color: color-mix(in srgb, var(--on-warn-container) 85%, transparent);
+}
+.uqrow.bad :is(.uqsub, .uqpct span, .uqtitle) {
+  color: color-mix(in srgb, var(--on-error-container) 85%, transparent);
+}
 .asking .foot .filled, .nbadge.attn, .tile.ask, .asking .badge, .tt.ask,
 .tt.review { background: var(--warn); color: var(--on-warn); }
 body, .bar .icon-btn, .ltab.on, .hello b, .empty b, .fchip, .prow .tl, .tall b, .agent.work .line,
-.asearch input, .ag .lbl b, .tprev, .dlg, .sheet .seg button { color: var(--text); }
-a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: var(--primary); }
-.status[data-s="starting"], .sec-warn, .sys.warn, .tg.ask, .ag.ask .lbl b { color: var(--warn); }
+.asearch input, .ag .lbl b, .tprev, .dlg, .sheet .seg button:not(.on) { color: var(--text); }
+a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
+.status[data-s="starting"], .sec-warn, .sys.warn, .ag.ask .lbl b { color: var(--warn); }
 .btn.text.danger, .mopt.danger, .mopt.danger > svg, .err, .agent.bad .line, .status[data-s="offline"],
-.status[data-s="away"], .out .del, .call.err b, .chip.err, .tag.bad { color: var(--error); }
+.status[data-s="away"], .out .del, .call.err b { color: var(--error); }
+.tag.bad { color: var(--on-error-container); }
 .out .add, .tt.you, .tt.slot.done, .wcard.done .badge { color: var(--ok); }
 .status, .ltab, .empty, .traj-empty, .msg .time, .re, .wcard .sub, .call b, .sys, .quote button,
 .slash-item code, .slash-item span, .ts, .ref, .pn, .tt.slot, .agent time, .agent .sub,
 .archrow .tx span, .asearch, .uqpct span, .uqsub, .ufoot, .usplit, .ustrail small, .uylbl,
 .utok-cell span, .mopt small, .mopt .chev, .ditem > svg, .ditem time, .dhd, .sbar .sub, .sheet-sub,
-.kv-k, .tlbl span, .local-ln, .tile, .field textarea::placeholder, .field .icon-btn,
-.usec-bar h2 small { color: var(--text-3); }
+.kv-k, .tlbl span, .local-ln, .tile, .field textarea::placeholder, .field .icon-btn { color: var(--text-3); }
 .icon-btn, .hello, .working, .rbtn, .md pre, .md blockquote, .settled-txt, .chip, .call, .hop-body,
 .field .time, .quote, .callbar .t, .tmore, .tall, .agent .proj, .ustile, .mopt > svg, .ditem,
 .ag .lbl small, .lab, .dlg p, .seg button, .settled .badge, .tag, .tile.idle { color: var(--text-2); }
@@ -184,7 +196,7 @@ a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: v
 .log, .page, .stl, .bottom, .sheet { border-radius: 28px 28px 0 0; }
 .glyph, .loader > i, .pic, .att-item.img img, .allclear b, .fgrid img, .mopt small, .art-frame,
 .out .add, .out .del { display: block; }
-.tg, .tmore, .asearch, .usec-head, .ufoot, .usplit, #settings .shd, .ditem, .dhd { padding: 0 16px; }
+.tmore, .asearch, .usec-head, .ufoot, .usplit, .ditem, .dhd { padding: 0 16px; }
 .tr, .prow, .tall, .allclear, .mopt, .box, .arow, .art-head, .snack { padding: 12px 16px; }
 .uqrow, .uybtn { padding: 18px 20px 16px; }
 .tall, .allclear, .archrow { margin-top: 16px; }
@@ -196,6 +208,10 @@ a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: v
 .dscroll, .stl, .sheet-body, .art-stage { flex: 1; min-height: 0; }
 .nbadge, .traj-empty, .sys, .pcode, .signin, .empty, .away { text-align: center; }
 .empty, .away, .hello, .sheet-wrap { align-items: center; }
+.empty-ic {
+  display: grid; place-items: center; width: 56px; height: 56px; border-radius: 18px;
+  background: var(--container-high); color: var(--text-2);
+}
 .prog::after, .tile.idle { background: var(--container-highest); }
 .msg.user .time, .kv-v, .local-ln { text-align: right; }
 
@@ -221,9 +237,11 @@ a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: v
 }
 :is(html.doc-hidden, html.doc-blur) .loader > i { animation-play-state: paused; }
 
-.icon-btn.sm, .quote button { width: 36px; height: 36px; }
+.icon-btn.sm, .quote button { width: 36px; height: 36px; position: relative; }
+.icon-btn.sm::before, .quote button::before { content: ""; position: absolute; inset: -6px; }
 .btn { padding: 0 24px; border-radius: 24px; justify-content: center; }
-.btn.sm { min-height: 36px; padding: 0 14px; font-size: 13px; }
+.btn.sm { min-height: 40px; padding: 0 14px; font-size: 13px; }
+.btn.sm::before { content: ""; position: absolute; inset: -4px 0; }
 .btn.text { background: none; padding: 0 14px; }
 .btn:disabled { opacity: .38; }
 .btn:active { border-radius: 12px; scale: .96; }
@@ -236,17 +254,17 @@ a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: v
 .fab .square { width: 15px; height: 15px; border-radius: 4px; background: currentColor; }
 .fab.stopping .square { animation: pulse 1s ease-in-out infinite; }
 .nbadge {
-  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
-  font: 600 11px/18px var(--sans); font-style: normal;
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: var(--error); color: var(--on-error);
+  font: 600 11px/16px var(--sans); font-style: normal;
 }
+.nbadge.attn { background: var(--warn); color: var(--on-warn); }
 .tag { padding: 2px 8px; font: 500 11px/16px var(--sans); white-space: nowrap; }
-.agent .top .tag { display: inline-block; max-width: 118px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .tag.bad { background: var(--error-container); }
-.tag.ws-active { background: var(--primary-container); color: var(--on-primary-container); }
 .tag.ws-cohort { background: var(--warn-container); color: var(--on-warn-container); }
-.seg { --r: 24px; --ri: 8px; gap: 2px; }
+.seg { --r: 999px; --ri: 8px; gap: 2px; }
 .seg button {
-  flex: 1; min-width: 0; min-height: 48px; padding: 0 14px; border-radius: var(--ri);
+  flex: 1; min-width: 0; min-height: 56px; padding: 0 16px; border-radius: var(--ri);
   transition: border-radius var(--spring-fast-spatial), background-color var(--spring-fast-effects),
     color var(--spring-fast-effects), scale var(--spring-fast-spatial);
 }
@@ -257,10 +275,11 @@ a, .btn.text, .tg.run, .tt.slot.run, .urefresh, .pcode, .signin .mark { color: v
 .seg button:first-child:active:not(.on) { border-radius: var(--r) 4px 4px var(--r); }
 .seg button:last-child:active:not(.on) { border-radius: 4px var(--r) var(--r) 4px; }
 .seg button.on { border-radius: var(--r); }
-.seg.sm { --r: 18px; display: inline-flex; width: auto; }
-.seg.sm button { flex: none; min-height: 36px; height: 36px; padding: 0 12px; font-size: 12px; line-height: 16px; }
-.cbg { display: inline-flex; flex-wrap: wrap; gap: 2px; --r: 24px; --ri: 8px; }
-.cbg > .btn { min-height: 44px; padding: 0 18px; border-radius: var(--ri); }
+.seg.sm { display: inline-flex; width: auto; }
+.seg.sm button { flex: none; min-height: 40px; height: 40px; padding: 0 12px; font-size: 12px; line-height: 16px; }
+.seg.sm button::before { content: ""; position: absolute; inset: -4px 0; }
+.cbg { display: inline-flex; flex-wrap: wrap; gap: 2px; --r: 999px; --ri: 8px; }
+.cbg > .btn { min-height: 48px; padding: 0 18px; border-radius: var(--ri); }
 .cbg > .btn:first-child { border-radius: var(--r) var(--ri) var(--ri) var(--r); }
 .cbg > .btn:last-child { border-radius: var(--ri) var(--r) var(--r) var(--ri); }
 .cbg > .btn:only-child { border-radius: var(--r); }
@@ -276,7 +295,7 @@ body > main.log { grid-row: 3; }
 body > main.page { grid-row: 3 / 5; }
 body > .bottom { grid-row: 4; }
 body:not([data-tab="chat"]) :is(.ltabs, #talk, .bottom:not(:has(#callbar:not([hidden])))),
-body:not([data-tab="chat"]):not([data-tab="threads"]) #new-thread,
+body:not([data-tab="chat"]) #new-thread,
 body[data-lane="k"] :is(.bottom:not(:has(#callbar:not([hidden]))), .composer, #working, #hello, #fp-card) {
   display: none;
 }
@@ -324,8 +343,9 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 .msg.assistant { align-self: stretch; }
 .msg .time { display: none; margin-top: 4px; }
 .msg.show-time .time { display: block; }
-.msg.user .time { color: var(--on-primary-container); opacity: .7; }
+.msg.user .time { color: var(--on-primary-container); }
 .rbtn { top: -4px; right: 0; width: 32px; height: 32px; transition: opacity var(--fx); }
+.rbtn::before { content: ""; position: absolute; inset: -8px; }
 .replyable:hover > .rbtn, .rbtn:focus-visible { opacity: 1; }
 .re { max-width: 100%; margin-bottom: 6px; padding: 4px 10px 4px 8px; }
 .pic { max-width: min(340px, 100%); max-height: 300px; cursor: zoom-in; }
@@ -365,18 +385,18 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 .choice:last-child { border-radius: 4px 4px 16px 16px; }
 .choice:only-child { border-radius: 16px; }
 @media (hover: hover) { .choice:hover { border-radius: 12px; } }
-.choice:active { border-radius: 12px; }
+.choice:active { border-radius: 16px; }
 .wcard .foot { align-items: center; margin-top: 2px; }
 .wcard .foot .btn { min-height: 52px; border-radius: 26px; }
 .wcard .foot .tonal { flex: 1 1 0; }
 .wcard .foot .filled { flex: 1.4 1 0; }
 .wcard .foot .icon { flex: none; width: 52px; height: 52px; padding: 0; }
 .asking .badge, .tt.ask, .tt.review { border-radius: 0; clip-path: var(--me, var(--shape-cookie9)); }
-.asking .settle { opacity: .8; width: 44px; height: 44px; }
+.asking .settle { opacity: .8; width: 48px; height: 48px; }
 .asking .foot .tonal { background: color-mix(in srgb, var(--warn) 16%, var(--warn-container)); }
 .wcard.done .badge { background: var(--ok-container); }
 .chip, .call, .hop-chip {
-  min-height: 44px;
+  min-height: 48px;
   transition: border-radius var(--spring-fast-spatial), background-color var(--spring-fast-effects);
 }
 .chip { padding: 8px 12px; }
@@ -385,7 +405,9 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 }
 :is(.chip, .hop-chip, .prow, .tall, .usbtn)[aria-expanded="true"] > svg:last-child,
 .prow.open > svg { transform: rotate(180deg); }
-.chip.err { background: color-mix(in srgb, var(--error) 14%, var(--container)); }
+.chip.err {
+  background: color-mix(in srgb, var(--error) 14%, var(--container)); color: var(--on-error-container);
+}
 .calls { padding: 6px; animation: expandIn var(--spring-default-spatial); }
 .call { gap: 10px; padding: 8px 10px; font: 12px/18px var(--mono); }
 .hop { border-radius: 22px; }
@@ -425,7 +447,7 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 .callbar .mute.on { background: var(--on-tonal); color: var(--tonal); }
 .callbar .end { background: var(--error); color: var(--on-error); }
 
-/* M3E segmented list: 16px outer / 4px inner corners, 2px gaps, spring morph to 12px on hover/press and 22px selected. */
+/* M3E segmented list: 16px outer / 4px inner corners, 2px gaps, spring morph to 12px on hover/press and 16px selected. */
 .grp { --gr: 16px; --gi: 4px; --gm: 12px; gap: 2px; }
 .grp > * {
   border-radius: var(--gi);
@@ -439,29 +461,24 @@ body.lifted :is(.log, .page) { border-radius: 0; }
   .grp > div:has(> button:hover) { border-radius: var(--gm); }
 }
 .grp > :is(button, a, .tr.go):active,
-.grp > div:has(> button:active) { border-radius: var(--gm); }
+.grp > div:has(> button:active) { border-radius: var(--gr); }
 .grp > :is(.on, .open, .sel),
-.grp > div:has(> [aria-expanded="true"]) { border-radius: 22px; }
-.needs { --gr: 24px; --gi: 6px; }
+.grp > div:has(> [aria-expanded="true"]) { border-radius: var(--gr); }
 .needs > * { background: var(--warn-container); }
-.needs .tl { font-weight: 700; white-space: normal; }
+.needs .tl { font-weight: 600; white-space: normal; }
 .needs .ts { color: color-mix(in srgb, var(--on-warn-container) 85%, transparent); }
-.needs .agent .top b { font-weight: 700; }
+.needs .agent .top b { font-weight: 600; }
 .grp.done > * { background: color-mix(in srgb, var(--container) 55%, var(--surface-low)); }
 .grp.done .agent .top b { color: var(--text-2); }
+.grp.board + .grp.board { margin-top: 12px; }
 
-.tg { margin-top: 20px; margin-bottom: 8px; }
-.tg small { font-weight: 400; opacity: .75; }
-.pgh { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 20px 0 8px; padding: 0 16px; }
-.pgh .tg { margin: 0; padding: 0; }
-.pbadge {
-  display: inline-flex; align-items: center; min-height: 24px; padding: 2px 10px; border-radius: 999px;
-  background: var(--container-high); color: var(--text-3); font: 600 11px/16px var(--sans);
+.pgh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 20px 0 8px; padding: 0 16px; }
+.pgh .shd { margin: 0; padding: 0; }
+.pmeta {
+  font: 500 12px/16px var(--sans); letter-spacing: .2px; color: var(--text-3);
   font-variant-numeric: tabular-nums; white-space: nowrap;
-  transition: background-color var(--spring-fast-effects), color var(--spring-fast-effects),
-    border-radius var(--spring-fast-spatial);
 }
-.pbadge.on { background: var(--primary-container); color: var(--on-primary-container); }
+.shd .pmeta { margin-left: 8px; font-weight: 500; color: var(--text-3); }
 .k-done .tl { color: var(--text-3); text-decoration: line-through; }
 .tb { margin-top: 8px; }
 .prog { flex: 1; height: 10px; }
@@ -481,7 +498,12 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 
 .agent, .archrow { padding: 10px 16px 10px 10px; }
 .agent .tx { gap: 3px; }
-.agent .top { min-width: 0; }
+.agent .top { min-width: 0; align-items: flex-start; }
+.agent .top b {
+  flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  white-space: normal; overflow: hidden; text-overflow: clip;
+}
+.agent .sub .meta { color: var(--text-3); }
 .agent time { margin-left: auto; }
 .tile.sh { border-radius: 0; clip-path: var(--me, var(--shape-cookie9)); }
 .tile.work { background: none; clip-path: none; color: var(--on-primary); }
@@ -489,8 +511,7 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 .tile.work > svg { position: relative; z-index: 1; }
 .tile.mini { width: 28px; height: 28px; }
 .tile.mini svg { width: 16px; height: 16px; }
-.archrow { min-height: 56px; }
-.asearch { gap: 10px; height: 48px; margin: 12px auto 8px; }
+.asearch { gap: 10px; height: 56px; margin: 12px auto 8px; }
 .asearch input { font: 16px var(--sans); }
 mark {
   background: color-mix(in srgb, var(--primary) 30%, transparent); color: inherit; border-radius: 3px; padding: 0 2px;
@@ -500,7 +521,6 @@ mark {
 
 #usage { gap: 24px; padding-block: 16px 48px; }
 .usec-bar { padding: 0 4px 0 16px; }
-.usec-bar h2 small { font-weight: 400; }
 .uqrow { gap: 10px; }
 .uqpct strong, .uyval { font: 650 40px/46px var(--sans); letter-spacing: -.03em; }
 .ubar { height: 10px; }
@@ -509,8 +529,8 @@ mark {
 .urest::after { right: 3px; top: 50%; width: 4px; height: 4px; border-radius: 50%; transform: translateY(-50%); }
 .uqrow.warn .ubar :is(.ufill, .urest::after) { background: var(--warn); }
 .uqrow.bad .ubar :is(.ufill, .urest::after) { background: var(--error); }
-.urefresh { font: 500 12px/16px var(--sans); padding: 4px 8px; margin: -4px -8px; }
-.usbtn { min-height: 68px; padding: 12px 14px; }
+.urefresh { font: 500 12px/16px var(--sans); min-height: 48px; padding: 0 12px; margin: -8px -12px; }
+.usbtn { padding: 12px 14px; }
 .usbtn .tx, .utok-cell { gap: 2px; }
 .usdetail {
   margin: 0 12px 12px; padding: 12px 14px; border-radius: 12px; background: var(--surface-low);
@@ -519,7 +539,7 @@ mark {
 .utok-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
 .utok-cell span { font-size: 11px; }
 #settings { padding-top: 12px; }
-#settings .shd { margin: 8px 0 6px; }
+#settings .pgh { margin-top: 16px; }
 .mopt { min-height: 56px; font: 400 16px/24px var(--sans); }
 
 .dwrap, .spage, .viewer, .sheet-wrap, .art-modal { position: fixed; inset: 0; }
@@ -532,16 +552,16 @@ mark {
   padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px);
   box-shadow: 0 6px 24px rgb(0 0 0 / .35); animation: drawerIn var(--spring-default-spatial);
 }
-.drawer hr { height: 0; background: none; margin: 10px 0; }
+.dsep { margin: 10px 0; }
 .dscroll { padding: 12px 12px 16px; }
 .dfoot { padding: 8px 12px 12px; margin-top: 4px; }
 .ditem {
-  min-height: 52px; border-radius: 26px;
+  min-height: 56px; border-radius: 28px;
   transition: border-radius var(--spring-fast-spatial), background-color var(--spring-fast-effects),
     color var(--spring-fast-effects);
 }
-.ditem:active { border-radius: 14px; }
-.ditem > .glyph { width: 22px; height: 22px; background: var(--text-2); }
+.ditem:active { border-radius: 12px; }
+.ditem > .glyph { width: 24px; height: 24px; background: var(--text-2); }
 .ditem.on > .glyph { background: currentColor; }
 .ditem.on > svg { color: inherit; }
 .ag .lbl small { flex: 1 1 0; min-width: 36px; }
@@ -572,8 +592,9 @@ mark {
 .lab { gap: 4px; }
 .cfg-fields { gap: 10px; margin-top: 10px; }
 .pcode { font: 600 32px/40px var(--mono); letter-spacing: .1em; padding: 10px; }
-.m3sw { display: inline-flex; }
+.m3sw { display: inline-flex; min-height: 48px; align-items: center; }
 .m3sw input { width: 0; height: 0; }
+.m3sw input:focus-visible + .m3sw-track { outline: 2px solid var(--primary); outline-offset: 2px; }
 .m3sw-track {
   width: 52px; height: 32px; box-shadow: inset 0 0 0 2px var(--outline); padding: 4px;
   transition: background-color var(--spring-fast-effects), box-shadow var(--spring-fast-effects);
@@ -593,7 +614,8 @@ mark {
 .tcard { margin-top: auto; padding: 8px; border-radius: 11px; }
 .tbt span { padding: 3px 10px; font-size: 11px; }
 .tlbl { padding: 0 6px 4px; }
-.tdot { width: 32px; height: 32px; }
+.tdot { width: 32px; height: 32px; position: relative; }
+.tdot::before { content: ""; position: absolute; inset: -8px; }
 .tdot.on { box-shadow: 0 0 0 2px var(--container), 0 0 0 4px var(--text); }
 
 .dlg { padding: 24px; max-width: 340px; width: calc(100% - 48px); }
@@ -605,7 +627,7 @@ mark {
   bottom: var(--snack-bottom); z-index: 30;
   background: var(--text); color: var(--surface); box-shadow: 0 4px 16px rgb(0 0 0 / .35);
 }
-.snack button { color: var(--inverse-primary); min-height: 36px; padding: 0 8px; }
+.snack button { color: var(--inverse-primary); min-height: 48px; padding: 0 8px; }
 .jump { bottom: 96px; z-index: 5; height: 48px; padding: 0 18px 0 14px; box-shadow: 0 2px 8px rgb(0 0 0 / .28); }
 .viewer { z-index: 20; background: rgb(0 0 0 / .92); }
 .viewer-bar { top: 10px; right: 10px; z-index: 2; }
@@ -619,13 +641,21 @@ mark {
 .local-line.hl { background: color-mix(in srgb, var(--primary) 16%, transparent); }
 .local-ln { min-width: 36px; }
 .arch-bar { margin-top: 8px; }
-.arch-bar h2 { font: 500 20px/26px var(--sans); }
+.arch-bar h2 { font: 600 22px/28px var(--sans); letter-spacing: -.02em; }
 .arow { gap: 4px; }
 body.login { padding: 24px; }
 .signin { width: min(360px, 100%); }
 .signin h1 { font: 650 32px/38px var(--sans); letter-spacing: -.025em; }
+.signin .mark {
+  display: grid; place-items: center; width: 72px; height: 72px; border-radius: 20px;
+  background: var(--primary-container); color: var(--on-primary-container);
+}
+.signin .mark .glyph { width: 44px; height: 44px; }
 .pwform { gap: 10px; }
 .pwform input { padding: 16px 20px; }
+.or { display: flex; align-items: center; gap: 10px; color: var(--text-3); font-size: 12px; }
+.or::before, .or::after { content: ""; flex: 1; height: 2px; border-radius: 2px; background: var(--outline-variant); }
+.signin .err { min-height: 20px; font-size: 13px; }
 
 .flash { animation: flashBg 1.1s ease; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -675,6 +705,8 @@ body.login { padding: 24px; }
     position: static; width: 100%; height: 100%; border-radius: 0; animation: none;
     background: var(--surface); box-shadow: none;
   }
+  .dscroll { padding-top: 44px; }
+  .dfoot { padding-bottom: 20px; }
   .spage { left: 280px; }
   .jump, .snack { left: calc(50% + 140px); }
 }

@@ -26,7 +26,7 @@ fun ThreadsTab(vm: Seimei) {
       Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
     }
   if (open.isEmpty() && vm.threadsArchived == 0) {
-    EmptyState(Icons.thread, "No projects yet", "Start a project to keep side work out of main chat.",
+    EmptyState(Icons.thread, "No projects yet", "Start a project to keep side work out of Chat.",
       "New project" to { vm.openDraft() }
     )
     return
@@ -53,18 +53,17 @@ fun ThreadsTab(vm: Seimei) {
         Text("New project")
       }
     }
-    for ((title, color, rows) in listOf(Triple("Working", 0, work), Triple("Idle", 1, idle))) {
+    for ((title, rows) in listOf("Working" to work, "Idle" to idle)) {
       if (rows.isEmpty()) continue
-      item("h-$title") { GroupTitle(title, if (color == 0) MAUVE else Palette.text3) }
+      item("h-$title") { GroupTitle(title, Palette.text2, trailing = "${rows.size}") }
       grouped(
         "t$title",
         rows.map { a ->
           GroupRow(a.id) { s ->
             if (a.state == "idle") SwipeToArchive(a, vm, s) { AgentRow(a, shape = s, gap = false) { vm.open(a) } }
-            else AgentRow(a, shape = s) { vm.open(a) }
+            else AgentRow(a, shape = s, gap = false) { vm.open(a) }
           }
-        },
-        gap = 0.dp
+        }
       )
     }
     if (vm.threadsArchived > 0)
@@ -96,8 +95,7 @@ private fun ThreadArchive(vm: Seimei) {
       "ta",
       hits.map { a ->
         GroupRow(a.id) { s -> SwipeToArchive(a, vm, s) { AgentRow(a, q, shape = s, gap = false) { vm.open(a) } } }
-      },
-      gap = 0.dp
+      }
     )
   }
 }
@@ -110,7 +108,7 @@ private fun SheetButtons(ok: String, enabled: Boolean, cancel: () -> Unit, run: 
     Button(run, enabled = enabled) { Text(ok) }
   }
 
-@Composable private fun Label(text: String) = Text(text, fontSize = 13.sp, color = Palette.text3)
+@Composable private fun Label(text: String) = Text(text, style = Type.labelLarge, color = Palette.text3)
 
 @Composable
 fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
@@ -132,7 +130,7 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
       textStyle = Type.bodyLarge, shape = RoundedCornerShape(16.dp), colors = fieldColors(),
       keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
     )
-    error?.let { Text(it, fontSize = 13.sp, color = Colors.error) }
+    error?.let { Text(it, style = Type.bodySmall, color = Colors.error) }
     SheetButtons("Send", ready && !busy && text.isNotBlank(), done) {
       busy = true
       scope.launch {
@@ -155,8 +153,8 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
     else ->
       SheetScaffold(close, r.str("name")) {
         val forkedCount = r.optInt("forked_count")
-        val subText = if (forkedCount > 0) "Project (forked from $forkedCount messages)" else "Project"
-        Text(subText, fontSize = 13.sp, color = Palette.text3)
+        val subText = if (forkedCount > 0) "Forked from $forkedCount messages" else "Project"
+        Text(subText, style = Type.bodySmall, color = Palette.text3)
         val tunableModel = vm.modelsFor(r, thread = true).isNotEmpty()
         val children = remember(r) {
           val arr = r.optJSONArray("workers")
@@ -216,10 +214,8 @@ private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
   SheetScaffold(back, "Change ${pg.row.str("name")}") {
     Label("Model")
     Pills(models, model) { model = it }
-    Text("From its next message. A new model rebuilds the cache once.", fontSize = 13.sp, lineHeight = 18.sp,
-      color = Palette.text3
-    )
-    error?.let { Text(it, fontSize = 13.sp, color = Colors.error) }
+    Text("From its next message. A new model rebuilds the cache once.", style = Type.bodySmall, color = Palette.text3)
+    error?.let { Text(it, style = Type.bodySmall, color = Colors.error) }
     SheetButtons("Apply", !busy, back) {
       if (model == pg.row.str("model")) return@SheetButtons back()
       busy = true
@@ -263,7 +259,7 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
     if (models.isNotEmpty() && model !in models) model = models.first()
     if (efforts.isNotEmpty() && effort !in efforts) effort = efforts.first()
   }
-  SheetScaffold(back, "Spawn project agent") {
+  SheetScaffold(back, "Spawn agent") {
     FormField("Name", name, { name = it })
     FormField("Folder", cwd, { folder = it }, mono = true)
     if (harnessList.size > 1) {
@@ -279,7 +275,7 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
       Pills(efforts, effort) { effort = it }
     }
     FormField("Task", task, { task = it }, placeholder = "What it should do", lines = 3)
-    error?.let { Text(it, fontSize = 13.sp, color = Colors.error) }
+    error?.let { Text(it, style = Type.bodySmall, color = Colors.error) }
     SheetButtons("Start", !busy && task.isNotBlank(), back) {
       busy = true
       val body =
@@ -312,9 +308,7 @@ fun TonalPill(text: String, onClick: () -> Unit) {
       .background(t.tonal)
       .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
       .padding(horizontal = 16.dp, vertical = 14.dp),
-    fontSize = 14.sp,
-    lineHeight = 20.sp,
-    fontWeight = FontWeight.Medium,
+    style = Type.labelLarge,
     color = t.onTonal
   )
 }

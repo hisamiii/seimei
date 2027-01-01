@@ -103,7 +103,7 @@
         <service
             android:name="com.hisamiowo.seimei.CaffeineTile"
             android:exported="true"
-            android:label="caffeine"
+            android:label="Caffeine"
             android:description="@string/caffeine_tile_description"
             android:icon="@drawable/ic_launcher"
             android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">

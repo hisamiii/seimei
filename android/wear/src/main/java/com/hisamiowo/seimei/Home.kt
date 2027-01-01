@@ -112,7 +112,7 @@ fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
       desc = if (count > 0) "Menu, $count waiting" else "Menu"
     )
     title()
-    if (count > 0) CountBadge(count)
+    if (count > 0) Meta("$count", color = t.text2)
   }
 }
 
@@ -363,7 +363,7 @@ fun Composer(text: String, onChange: (String) -> Unit, hint: String, target: Str
         onChange,
         Modifier.weight(1f).focusRequester(focus).let {
           if (!grown) it.heightIn(min = 48.dp).padding(start = 12.dp, top = 14.dp, bottom = 14.dp)
-          else it.padding(start = 12.dp, end = 12.dp, top = 8.dp)
+          else it.heightIn(min = 48.dp).padding(start = 12.dp, end = 12.dp, top = 8.dp)
         },
         textStyle = MaterialTheme.typography.bodyMedium.copy(color = t.text),
         cursorBrush = SolidColor(t.primary),

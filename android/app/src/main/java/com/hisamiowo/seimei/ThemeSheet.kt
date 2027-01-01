@@ -130,7 +130,7 @@ private fun Tile(name: String, sub: String, t: Tokens, picked: Boolean, usable: 
         }
     }
     Column(Modifier.padding(start = 6.dp, end = 6.dp, bottom = 4.dp)) {
-      Text(name, style = Type.titleSmall, fontWeight = FontWeight.Bold)
+      Text(name, style = Type.titleSmall, fontWeight = FontWeight.SemiBold)
       Text(sub, style = Type.bodySmall, color = Palette.text3)
     }
   }

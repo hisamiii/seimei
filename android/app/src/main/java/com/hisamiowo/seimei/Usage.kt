@@ -80,12 +80,10 @@ private fun ScopeToggle(scope: String, weekLabel: String, onScope: (String) -> U
   ConnectedButtonGroup(listOf("day" to "Today", "week" to weekLabel), scope, onScope, fillWidth = false, compact = true)
 
 @Composable
-private fun SectionHead(title: String, trailing: @Composable (() -> Unit)? = null) {
-  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-    GroupTitle(title, Tk.text2)
-    Spacer(Modifier.weight(1f))
-    Box(Modifier.padding(end = 4.dp)) { trailing?.invoke() }
-  }
+private fun SectionHead(title: String, trailing: String = "",
+  trailingContent: (@Composable RowScope.() -> Unit)? = null
+) {
+  GroupTitle(title, Palette.text2, trailing = trailing, trailingContent = trailingContent)
 }
 
 private fun usageHarnesses(u: JSONObject?, today: JSONObject?, cost: JSONObject?, registry: Map<String, HarnessCaps>
@@ -359,7 +357,7 @@ private fun QuotaCardBody(w: JSONObject, compact: Boolean) {
   val leftFoot =
     when {
       resets > 0.0 && remSec > 0.0 -> "Resets in ${fmtDur(remSec)}"
-      resets > 0.0 || w.optBoolean("stale") -> "Window reset, awaiting update"
+      resets > 0.0 || w.optBoolean("stale") -> "Reset, awaiting update"
       detail.isNotEmpty() -> detail
       else -> "No active window"
     }
@@ -452,8 +450,13 @@ private fun SessionsSection(vm: Seimei, today: JSONObject?, hToday: JSONObject?,
       }
     }
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    SectionHead(if (rows.isEmpty()) "Agents & sessions" else "Agents & sessions  ${rows.size}",
-      trailing = { ScopeToggle(scope, weekLabel, onScope) }
+    SectionHead(
+      "Agents & sessions",
+      trailing = if (rows.isEmpty()) "" else "${rows.size}",
+      trailingContent = {
+        Spacer(Modifier.width(8.dp))
+        ScopeToggle(scope, weekLabel, onScope)
+      }
     )
     if (today == null) return EmptySeg("Calculating usage…")
     if (rows.isEmpty()) {
@@ -510,7 +513,7 @@ private fun SessionRowContent(vm: Seimei, s: JSONObject, isOpen: Boolean, onTogg
       RoundedCornerShape(0.dp),
       bg = Color.Transparent,
       onClick = onToggle,
-      minHeight = 68.dp,
+      minHeight = 72.dp,
       padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
       leading = { SessionTile(s) },
       trailing = {
@@ -646,13 +649,7 @@ private fun EstimatedCostSection(cost: JSONObject?, hCost: JSONObject?, weekLabe
     }
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     val meta = if (hCost.optBoolean("has_weekly_quota", false)) sinceDayLabel(wkStart) else sinceDateLabel(wkStart)
-    SectionHead(
-      "Estimated cost",
-      trailing = {
-        if (meta.isNotEmpty())
-          Text(meta, style = Type.labelMedium.copy(fontFeatureSettings = "tnum"), color = Tk.text3)
-      }
-    )
+    SectionHead("Estimated cost", trailing = meta)
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
       SegBlock(segShape(0, 3, expandedIndex)) {
         WeekCard(wk, wkModels, weekLabel, expandedIndex == 0, wkModels.size > 1) { onTogglePeriod("week") }
@@ -742,7 +739,7 @@ private fun WeekCard(
           )
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text("$rightLabel  $rightValue", style = rightStyle.copy(fontFeatureSettings = "tnum"),
+          Text("$rightLabel: $rightValue", style = rightStyle.copy(fontFeatureSettings = "tnum"),
             fontWeight = if (canProj) FontWeight.SemiBold else null, color = rightColor
           )
           if (expandable) ExpandChevron(isOpen)
@@ -768,7 +765,7 @@ private fun PeriodRowContent(label: String, since: String, p: JSONObject, models
       RoundedCornerShape(0.dp),
       bg = Color.Transparent,
       onClick = if (expandable) onToggle else null,
-      minHeight = 64.dp,
+      minHeight = 72.dp,
       padding = PaddingValues(start = 20.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
       trailing = {
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -832,7 +829,7 @@ private fun CacheSection(hCost: JSONObject?, cacheScope: String, weekLabel: Stri
   val count = if (flagged.isNotEmpty()) 3 else 2
   val expandedIndex = if (openRow in 1 until count) openRow else -1
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    SectionHead("Cache", trailing = { ScopeToggle(cacheScope, weekLabel, onScope) })
+    SectionHead("Cache", trailingContent = { ScopeToggle(cacheScope, weekLabel, onScope) })
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
       SegBlock(segShape(0, count, expandedIndex)) {
         val ttl = c.optJSONObject("ttl_display")
@@ -896,7 +893,7 @@ private fun CacheSection(hCost: JSONObject?, cacheScope: String, weekLabel: Stri
                 for (f in flagged) {
                   val fm = f.str("display_model").ifEmpty { fmtModel(f.str("model")) }
                   ListRow(RoundedCornerShape(12.dp), bg = Tk.containerHigh, onClick = { onFocusSession(f.str("id")) },
-                    minHeight = 48.dp, padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                    minHeight = 56.dp, padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                   ) {
                     Text("${f.str("name")}  ${f.str("cache_pct")}",
                       style = Type.bodyMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium,

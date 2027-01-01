@@ -191,7 +191,7 @@ export async function initMic({ input, onResize }) {
         method: 'POST', headers: { 'Content-Type': 'audio/wav', 'X-Seimei-Asr': meta }, body: encodeWav(frs),
       });
       s.slots.set(seq, r.ok ? ((await r.json()).text || '').trim() : '');
-    } catch { (s.slots.set(seq, ''), snack('Dictation chunk failed')); }
+    } catch { (s.slots.set(seq, ''), snack("Couldn't transcribe audio")); }
     while (s.slots.has(s.nx)) { const t = s.slots.get(s.nx); s.slots.delete(s.nx++); if (t) s.fin.push(t); }
     draw();
   };
@@ -257,7 +257,7 @@ export async function initMic({ input, onResize }) {
           else if (m.type === 'partial') ((s.part = m.text || ''), draw());
           else if (m.type === 'final') (m.text && s.fin.push(m.text.trim()), (s.part = ''), draw());
           else if (m.type === 'done') s.done?.();
-          else if (m.type === 'error') snack(m.text || 'Dictation error');
+          else if (m.type === 'error') snack(m.text || 'Dictation failed');
         },
         err: () => !s.ready && s.on && (mkPh(), s.pre.forEach((f) => s.ph.push(f)), (s.pre = [])),
       });
@@ -307,7 +307,7 @@ export async function initVoice({ onCallChange }) {
   };
   const dial = (resume = false) => {
     s.ws = openWs(`api/voice/ws?speed=${speed}&${resume ? 'resume' : 'call'}=${enc(s.id)}`, {
-      open: () => ((s.tries = 0), (who.textContent = 'Listening')),
+      open: () => ((s.tries = 0), (who.textContent = 'Listening...')),
       bin(buf) {
         s.rn++;
         const ctx = s.cap?.ctx;
@@ -331,7 +331,7 @@ export async function initVoice({ onCallChange }) {
           if (m.state === 'ended') endCall(false);
         } else if (m.type === 'flush') flush();
         else if (m.type === 'mute') setMuted(!!m.muted);
-        else if (m.type === 'error') snack(m.text || 'Voice call error');
+        else if (m.type === 'error') snack(m.text || 'Voice call lost');
       },
       close: () => S.onCall && (s.tries >= RECONN.length ? endCall(false)
         : ((who.textContent = 'Reconnecting...'), setTimeout(() => S.onCall && dial(true), RECONN[s.tries++]))),
@@ -360,7 +360,7 @@ export async function initVoice({ onCallChange }) {
     setMuted(false);
     comp.hidden = true;
     bar.hidden = false;
-    who.textContent = 'Connecting';
+    who.textContent = 'Connecting...';
     time.textContent = '0:00';
     onCallChange?.();
     navigator.wakeLock?.request?.('screen').then((w) => (s.wake = w)).catch(() => {});
@@ -371,7 +371,7 @@ export async function initVoice({ onCallChange }) {
     if (s.cap?.ctx?.state === 'suspended') s.cap.ctx.resume().catch(() => {});
   });
   talk.onclick = async () => (await ask({
-    title: `Call ${brand()}?`, body: 'Starts a live voice call.', ok: 'Call',
+    title: `Call ${brand()}?`, body: `Start a live voice call with ${brand()}.`, ok: 'Call',
   })) && startCall();
   mute.onclick = () => (setMuted(!s.muted), sendWs(s.ws, { type: 'mute', muted: s.muted }));
   spd.onclick = () => {

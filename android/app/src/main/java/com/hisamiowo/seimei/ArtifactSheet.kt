@@ -49,7 +49,7 @@ private fun artifactError(e: Exception) =
   when ((e as? HttpError)?.code) {
     404 -> "Artifact not found on server"
     401 -> "Authentication required"
-    else -> "Could not load artifact"
+    else -> "Couldn't load artifact"
   }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -128,7 +128,10 @@ fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
       IconButton(::close) { Icon(Icons.close, "Close", Modifier.size(20.dp), tint = Colors.onSurface) }
     }
     Box(
-      Modifier.fillMaxWidth().height((LocalConfiguration.current.screenHeightDp * 0.58f).dp).background(Colors.surface),
+      Modifier.fillMaxWidth()
+        .height((LocalConfiguration.current.screenHeightDp * 0.58f).dp)
+        .clip(RoundedCornerShape(16.dp))
+        .background(Colors.surface),
       contentAlignment = Alignment.Center
     ) {
       when {

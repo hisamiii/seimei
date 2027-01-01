@@ -25,7 +25,6 @@ import androidx.wear.compose.material3.lazy.*
 import com.hisamiowo.seimei.shared.R
 
 val BODY = 14.sp
-val BODY_LH = 18.sp
 val SMALL = 12.sp
 val TITLE = 16.sp
 val SMALL1 = 13.sp
@@ -36,11 +35,30 @@ val LABEL = 11.sp
 /** The theme's tokens; the watch is always dark. */
 val LocalT = staticCompositionLocalOf { MOCHA }
 private val WearTypography = Typography(defaultFontFamily = Sans)
+private val MobileBase = androidx.compose.material3.Typography()
+private val MobileTypography =
+  androidx.compose.material3.Typography(
+    displayLarge = WearTypography.displayLarge,
+    displayMedium = WearTypography.displayMedium,
+    displaySmall = WearTypography.displaySmall,
+    headlineLarge = MobileBase.headlineLarge.copy(fontFamily = Sans),
+    headlineMedium = MobileBase.headlineMedium.copy(fontFamily = Sans),
+    headlineSmall = MobileBase.headlineSmall.copy(fontFamily = Sans),
+    titleLarge = WearTypography.titleLarge,
+    titleMedium = WearTypography.titleMedium,
+    titleSmall = WearTypography.titleSmall,
+    bodyLarge = WearTypography.bodyLarge,
+    bodyMedium = WearTypography.bodyMedium,
+    bodySmall = WearTypography.bodySmall,
+    labelLarge = WearTypography.labelLarge,
+    labelMedium = WearTypography.labelMedium,
+    labelSmall = WearTypography.labelSmall
+  )
 
 @Composable
 fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Composable () -> Unit) {
   val ctx = LocalContext.current
-  val t = remember(name, custom) { resolveTheme(ctx, name, true, custom = custom, materialYou = false) }
+  val t = remember(name, custom) { resolveTheme(ctx, name, true, custom = custom, materialYou = true) }
   val dyn = if (name == "material-you") dynamicColorScheme(ctx) else null
   val cs =
     remember(t, dyn) {
@@ -61,13 +79,26 @@ fun WearTheme(name: String, custom: org.json.JSONObject? = null, content: @Compo
         )
       }
     }
+  // Shared components (markdown, fields, empty states, loaders) use the phone MaterialTheme:
+  // map it to the same dark tokens and keep its surfaces pure black for OLED.
+  val mcs =
+    remember(t) {
+      schemeOf(t, true).copy(
+        background = Color.Black,
+        surface = Color.Black,
+        surfaceContainerLow = Color.Black,
+        surfaceContainerLowest = Color.Black
+      )
+    }
   MaterialTheme(colorScheme = cs, typography = WearTypography, motionScheme = MotionScheme.expressive()) {
-    CompositionLocalProvider(
-      LocalT provides t,
-      LocalTokens provides t,
-      LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3),
-      content = content
-    )
+    androidx.compose.material3.MaterialTheme(colorScheme = mcs, typography = MobileTypography) {
+      CompositionLocalProvider(
+        LocalT provides t,
+        LocalTokens provides t,
+        LocalExtra provides Extra(t.ok, t.warn, t.text2, t.text3),
+        content = content
+      )
+    }
   }
 }
 
@@ -154,10 +185,55 @@ fun Modifier.crown(state: ScrollableState, reverse: Boolean = false, active: Boo
 }
 
 @Composable
-fun Label(text: String, color: Color, modifier: Modifier = Modifier) =
-  ListHeader(modifier = modifier, contentColor = color) {
-    T(text, size = LABEL, color = color, weight = FontWeight.SemiBold, lines = 1, align = TextAlign.Center)
+fun SectionText(text: String, modifier: Modifier = Modifier, color: Color = LocalT.current.text2,
+  align: TextAlign? = null
+) {
+  Text(
+    text,
+    modifier,
+    color = color,
+    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+    maxLines = 2,
+    overflow = TextOverflow.Ellipsis,
+    textAlign = align
+  )
+}
+
+@Composable
+fun Label(text: String, color: Color = LocalT.current.text2, modifier: Modifier = Modifier) {
+  val large = isLargeWatch()
+  ListHeader(
+    modifier = modifier,
+    contentColor = color,
+    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)
+  ) {
+    SectionText(
+      text,
+      modifier = if (large) Modifier.fillMaxWidth() else Modifier,
+      color = color,
+      align = if (large) TextAlign.Start else TextAlign.Center
+    )
   }
+}
+
+@Composable
+fun Meta(text: String, modifier: Modifier = Modifier, color: Color = LocalT.current.text3) =
+  T(text, modifier, LABEL, color, FontWeight.Medium, 1, tnum = true)
+
+/** M3E segmented list corner geometry: 16dp outer, 4dp inner, 16dp all around when pressed or selected. */
+@Composable
+fun segmentShape(i: Int, n: Int, pressed: Boolean = false, selected: Boolean = false): Shape {
+  val spec: FiniteAnimationSpec<Dp> = if (reducedMotion()) snap<Dp>() else ExpressiveMotion.fastSpatial()
+  val top by
+    animateDpAsState(
+      if (selected || pressed) 16.dp else if (i == 0) 16.dp else 4.dp, spec, label = "segTop"
+    )
+  val bottom by
+    animateDpAsState(
+      if (selected || pressed) 16.dp else if (n <= 1 || i == n - 1) 16.dp else 4.dp, spec, label = "segBottom"
+    )
+  return RoundedCornerShape(top, top, bottom, bottom)
+}
 
 @Composable
 fun TransformingLazyColumnItemScope.transformMod(spec: TransformationSpec): Modifier =
@@ -165,20 +241,16 @@ fun TransformingLazyColumnItemScope.transformMod(spec: TransformationSpec): Modi
 
 @Composable
 fun TransformingLazyColumnItemScope.WearRow(name: String, spec: TransformationSpec, modifier: Modifier = Modifier,
-  height: Dp = 48.dp, bg: Color = LocalT.current.container, shape: Shape = RoundedCornerShape(24.dp),
-  lead: (@Composable () -> Unit)? = null, trail: (@Composable RowScope.() -> Unit)? = null,
-  weight: FontWeight = FontWeight.Medium, color: Color = LocalT.current.text, onClick: (() -> Unit)? = null
+  height: Dp = 48.dp, bg: Color = LocalT.current.container, segment: Pair<Int, Int>? = null,
+  selected: Boolean = false, lines: Int = 2, lead: (@Composable () -> Unit)? = null,
+  trail: (@Composable RowScope.() -> Unit)? = null, weight: FontWeight = FontWeight.Medium,
+  color: Color = LocalT.current.text, onClick: (() -> Unit)? = null
 ) {
   val src = if (onClick != null) remember { MutableInteractionSource() } else null
   val pressed = src?.collectIsPressedAsState()?.value ?: false
   val resolvedShape =
-    if (onClick != null && shape is RoundedCornerShape) {
-      val r by
-        animateDpAsState(if (pressed) 14.dp else 24.dp,
-          if (reducedMotion()) snap() else ExpressiveMotion.fastSpatial(), label = "wearRowR"
-        )
-      RoundedCornerShape(r)
-    } else shape
+    if (segment != null) segmentShape(segment.first, segment.second, pressed, selected)
+    else RoundedCornerShape(16.dp)
   Row(
     modifier
       .then(transformMod(spec))
@@ -196,20 +268,8 @@ fun TransformingLazyColumnItemScope.WearRow(name: String, spec: TransformationSp
     horizontalArrangement = Arrangement.spacedBy(8.dp)
   ) {
     if (lead != null) Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { lead() }
-    T(name, Modifier.weight(1f), BODY, color, weight, 1)
+    T(name, Modifier.weight(1f), BODY, color, weight, lines)
     trail?.invoke(this)
-  }
-}
-
-@Composable
-fun CountBadge(n: Int) {
-  val t = LocalT.current
-  Box(Modifier.clip(CircleShape).background(t.primary).padding(horizontal = 6.dp, vertical = 2.dp),
-    contentAlignment = Alignment.Center
-  ) {
-    T(if (n > 99) "99+" else "$n", size = LABEL, color = t.onPrimary, weight = FontWeight.SemiBold, lines = 1,
-      tnum = true
-    )
   }
 }
 

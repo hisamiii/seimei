@@ -50,7 +50,7 @@ fun SearchTab(vm: Seimei) {
       )
     }
     for ((day, hits) in days) {
-      item("d$day") { GroupTitle(dayLabel(hits.first().optDouble("t")), Palette.text3) }
+      item("d$day") { GroupTitle(dayLabel(hits.first().optDouble("t")), Palette.text2, trailing = "${hits.size}") }
       grouped(
         "h$day",
         hits.map { h ->
@@ -107,27 +107,17 @@ private fun HitRow(h: JSONObject, shape: Shape, brand: String, onClick: () -> Un
     }
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (where == "chat") brand else h.str("name"), Modifier.weight(1f, fill = false), style = Type.bodyLarge,
-          fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis
-        )
-        val tag =
-          when (where) {
-            "thread" -> "Project"
-            "worker" -> "Agent"
-            else -> if (h.str("lane") == "t") "Trajectory" else ""
-          }
-        if (tag.isNotEmpty())
-          Text(
-            tag,
-            Modifier.padding(start = 8.dp)
-              .clip(CircleShape)
-              .background(Colors.surfaceContainerHigh)
-              .padding(horizontal = 7.dp, vertical = 1.dp),
-            style = Type.labelSmall,
-            color = Palette.text2
-          )
-      }
+      Text(if (where == "chat") brand else h.str("name"), Modifier.weight(1f), style = Type.bodyLarge,
+        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis
+      )
+      val tag =
+        when (where) {
+          "thread" -> "Project"
+          "worker" -> "Agent"
+          else -> if (h.str("lane") == "t") "Trajectory" else ""
+        }
+      if (tag.isNotEmpty())
+        Text(tag, Modifier.padding(start = 8.dp), style = Type.labelMedium, color = Palette.text3, maxLines = 1)
       Text(clock(h.optDouble("t")), Modifier.padding(start = 8.dp),
         style = Type.labelMedium.copy(fontFeatureSettings = "tnum"), color = Palette.text3
       )

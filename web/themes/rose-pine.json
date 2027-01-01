@@ -1,5 +1,5 @@
 {
- "name": "Rosé Pine",
+ "name": "Ros\u00e9 Pine",
  "dark": {
   "label": "Main",
   "surface": "#191724",
@@ -53,7 +53,7 @@
   "container": "#fffaf3",
   "container-high": "#faf3eb",
   "container-highest": "#e8dfd8",
-  "primary": "#7f6c96",
+  "primary": "#6f5c86",
   "on-primary": "#ffffff",
   "primary-container": "#e9e0e2",
   "on-primary-container": "#4f435d",

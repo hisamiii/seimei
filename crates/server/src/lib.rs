@@ -1939,7 +1939,7 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     }
     let (said_txt, shown, files) = said(&app, &b).await?;
     if said_txt.is_empty() {
-        return Err(ApiError::bad("a thread starts with a message"));
+        return Err(ApiError::bad("Add a message to start a project."));
     }
     let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
         None => None,

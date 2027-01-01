@@ -37,6 +37,8 @@ export const btn = (cls, label, onClick, props) => button(`btn ${cls} sl`.trim()
 export const ibtn = (cls, ic, label, onClick, props, sz = 20) => button(
   `icon-btn ${cls} sl`.trim(), { 'aria-label': label, onClick, ...props }, svg(ic, sz),
 );
+export const groupHead = (title, meta = null) => h('div.pgh',
+  h('h2.shd', title), meta != null && meta !== '' && h('span.pmeta', String(meta)));
 export const onActivate = (fn) => (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), fn(e));
 export function svgEl(tag, attrs = {}, ...kids) {
   const el = document.createElementNS(NS, tag);

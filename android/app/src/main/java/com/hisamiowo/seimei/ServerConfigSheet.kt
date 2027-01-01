@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.unit.*
 import java.io.IOException
@@ -46,7 +47,7 @@ private val SERVER_FIELDS =
   listOf(
     text("server.name", "Brand name", "seimei"),
     text("server.port", "Port", "8417", "8417"),
-    text("server.origin", "Origin", "https://..."),
+    text("server.origin", "Origin", "https://example.org"),
     text("server.adb", "Watch ADB port (0 to disable)", "5590", "5590"),
     text("host.about", "Host description", "computer", "computer"),
     text("sessions.terminal", "Session terminal", "auto"),
@@ -117,13 +118,13 @@ private fun parseDraft(cfg: JSONObject): Map<String, String> {
 private fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JSONObject> {
   val port =
     d["server.port"].orEmpty().trim().toIntOrNull()
-      ?: return Result.failure(IllegalArgumentException("[server] port must be a number"))
+      ?: return Result.failure(IllegalArgumentException("Server port must be a number."))
   val adb =
     d["server.adb"].orEmpty().trim().toIntOrNull()
-      ?: return Result.failure(IllegalArgumentException("[server] adb must be a number"))
+      ?: return Result.failure(IllegalArgumentException("Watch ADB port must be a number."))
   val speed =
     d["voice.audio_speed"].orEmpty().trim().toDoubleOrNull()
-      ?: return Result.failure(IllegalArgumentException("[voice] audio_speed must be a number"))
+      ?: return Result.failure(IllegalArgumentException("Voice speed must be a number."))
   val enabled = buildList {
     for (p in BUILTIN_PLUGINS) if (p in d["plugins.enabled"].orEmpty().split(",")) add(p)
     for (x in d["plugins.extra"].orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }) if (x !in this)
@@ -220,7 +221,7 @@ private fun PluginsField(draft: Map<String, String>, onDraft: (Map<String, Strin
       val bg by animateColorAsState(if (on) cs.primaryContainer else cs.surfaceContainer, colorSpec, label = "plugBg")
       val fg by animateColorAsState(if (on) cs.onPrimaryContainer else cs.onSurfaceVariant, colorSpec, label = "plugFg")
       Box(
-        Modifier.heightIn(min = 40.dp)
+        Modifier.heightIn(min = 48.dp)
           .clip(RoundedCornerShape(r))
           .background(bg)
           .clickable(interactionSource = src, indication = LocalIndication.current) {
@@ -306,7 +307,7 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
       if (mode == "toml") JSONObject().put("toml", rawToml)
       else
         buildPayload(draft, baseCfg).getOrElse {
-          saveError = it.message ?: "Invalid configuration"
+          saveError = it.message ?: "Invalid configuration."
           return
         }
     scope.launch {
@@ -374,8 +375,8 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
         Loader(36.dp, contained = false)
       }
     else if (loadError != null) {
-      Text(loadError ?: "Could not load config", style = Type.bodyMedium, color = Colors.error)
-      FilledTonalButton({ reloadRound++ }) { Text("Retry") }
+      Text(loadError ?: "Couldn't load config.", style = Type.bodyMedium, color = Colors.error)
+      FilledTonalButton({ reloadRound++ }, Modifier.heightIn(min = 48.dp)) { Text("Retry") }
     } else {
       ConnectedButtonGroup(
         listOf("form" to "Sections", "toml" to "Source"),
@@ -455,16 +456,19 @@ private fun ConfigSection(title: String, expanded: Boolean, shape: Shape, toggle
   content: @Composable () -> Unit
 ) {
   val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.defaultSpatial()
+  val turn by
+    animateFloatAsState(if (expanded) 180f else 0f,
+      if (reducedMotion()) snap<Float>() else ExpressiveMotion.fastSpatial(), label = "cfgChev"
+    )
   Column(Modifier.fillMaxWidth().clip(shape).background(Colors.surfaceContainerHigh).animateContentSize(sizeSpec)) {
     ListRow(
       RoundedCornerShape(0.dp),
+      Modifier.semantics { heading() },
       bg = Color.Transparent,
       onClick = toggle,
-      minHeight = 52.dp,
+      minHeight = 56.dp,
       padding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-      trailing = {
-        Text(if (expanded) "Hide" else "Edit", style = Type.labelLarge, color = Colors.primary)
-      }
+      trailing = { Icon(Icons.expand, null, Modifier.size(20.dp).rotate(turn), tint = Palette.text3) }
     ) {
       Text(title, style = Type.titleSmall, fontWeight = FontWeight.Medium, color = Colors.onSurface)
     }

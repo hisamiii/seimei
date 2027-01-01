@@ -1624,7 +1624,7 @@ impl Session {
                 session: r.session_id.clone(),
                 fresh: !r.started,
                 account: r.account.clone(),
-                plugin_who: if is_thread { format!("workspace {}", r.name) } else { format!("shikigami {}", r.name) },
+                plugin_who: if is_thread { format!("project {}", r.name) } else { format!("shikigami {}", r.name) },
                 worker_id: Some(self.w.id.clone()),
                 granted_tools: (!is_thread).then(|| self.w.granted()),
                 handler,

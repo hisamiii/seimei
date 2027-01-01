@@ -132,11 +132,46 @@ fun GroupedColumn(rows: List<GroupRow>, modifier: Modifier = Modifier, outer: Dp
   }
 }
 
+/** M3E section header: Title Small 14/20, weight 600, 16dp leading inset, quiet trailing metadata. */
 @Composable
-fun GroupTitle(title: String, color: Color) =
-  Text(title, color = color, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
-    modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 8.dp).semantics { heading() }
-  )
+fun GroupTitle(
+  title: String,
+  color: Color = Palette.text2,
+  trailing: String = "",
+  modifier: Modifier = Modifier,
+  start: Dp = 16.dp,
+  end: Dp = 16.dp,
+  top: Dp = 20.dp,
+  bottom: Dp = 8.dp,
+  trailingContent: (@Composable RowScope.() -> Unit)? = null
+) {
+  Row(
+    modifier.fillMaxWidth().padding(start = start, end = end, top = top, bottom = bottom)
+      .semantics { heading() },
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Text(
+      title,
+      Modifier.weight(1f),
+      color = color,
+      fontSize = 14.sp,
+      lineHeight = 20.sp,
+      fontWeight = FontWeight.SemiBold,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis
+    )
+    if (trailing.isNotEmpty())
+      Text(
+        trailing,
+        Modifier.padding(start = 8.dp),
+        style = Type.labelMedium.copy(fontFeatureSettings = "tnum"),
+        color = Palette.text3,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+    trailingContent?.invoke(this)
+  }
+}
 
 @Composable
 fun Fact(key: String, value: String, mono: Boolean = false, shape: Shape = RoundedCornerShape(16.dp)) {
@@ -427,7 +462,7 @@ fun SwipeAction(onAction: () -> Unit, actionLabel: String, icon: ImageVector, sh
 /** A standard list row: M3E spring corner morph on hover/press/select, background, click, leading/trailing slots. */
 @Composable
 fun ListRow(shape: Shape, modifier: Modifier = Modifier, bg: Color = Colors.surfaceContainer,
-  onClick: (() -> Unit)? = null, minHeight: Dp = 64.dp,
+  onClick: (() -> Unit)? = null, minHeight: Dp = 72.dp,
   padding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
   selected: Boolean = false, pressCorner: Dp? = null,
   leading: (@Composable () -> Unit)? = null, trailing: (@Composable RowScope.() -> Unit)? = null,
@@ -439,17 +474,18 @@ fun ListRow(shape: Shape, modifier: Modifier = Modifier, bg: Color = Colors.surf
   val src = if (onClick != null) remember { MutableInteractionSource() } else null
   val pressed = src?.collectIsPressedAsState()?.value ?: false
   val hovered = src?.collectIsHoveredAsState()?.value ?: false
+  val focused = src?.collectIsFocusedAsState()?.value ?: false
   val resolvedShape =
     when {
       seg != null && shape == seg.shape && (onClick != null || selected) -> {
         val targetTop = when {
-          selected -> 24.dp
-          pressed || hovered -> 12.dp
+          selected || pressed || focused -> 16.dp
+          hovered -> 12.dp
           else -> seg.top
         }
         val targetBot = when {
-          selected -> 24.dp
-          pressed || hovered -> 12.dp
+          selected || pressed || focused -> 16.dp
+          hovered -> 12.dp
           else -> seg.bottom
         }
         val top by animateDpAsState(targetTop, cornerSpec, label = "segTop")
@@ -478,7 +514,7 @@ fun ListRow(shape: Shape, modifier: Modifier = Modifier, bg: Color = Colors.surf
   ) {
     if (leading != null) {
       leading()
-      Spacer(Modifier.width(14.dp))
+      Spacer(Modifier.width(12.dp))
     }
     Column(Modifier.weight(1f), content = content)
     trailing?.invoke(this)
@@ -884,7 +920,7 @@ fun ChipRow(label: String, options: List<String>, selected: String, labelOf: (St
         val bg by animateColorAsState(if (on) cs.primaryContainer else cs.surfaceContainerHigh, colorSpec, label = "chipBg")
         val fg by animateColorAsState(if (on) cs.onPrimaryContainer else cs.onSurfaceVariant, colorSpec, label = "chipFg")
         Box(
-          Modifier.heightIn(min = 40.dp)
+          Modifier.heightIn(min = 48.dp)
             .clip(RoundedCornerShape(r))
             .background(bg)
             .selectable(selected = on, interactionSource = src, indication = LocalIndication.current,

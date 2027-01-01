@@ -88,7 +88,7 @@ object Notify {
   private fun accent(ctx: Context): Int =
     runCatching {
         val p = Prefs(ctx)
-        resolveTheme(ctx, p.theme, true, custom = p.customTheme, materialYou = false).primary.toArgb()
+        resolveTheme(ctx, p.theme, true, custom = p.customTheme).primary.toArgb()
       }
       .getOrElse { MOCHA.primary.toArgb() }
 }
@@ -127,7 +127,7 @@ class Decide : BroadcastReceiver() {
     Notify.show(
       ctx,
       mapOf("kind" to "approval", "tag" to "approval:$aid", "title" to "Couldn't send your answer",
-        "body" to "Tap to answer in ${Prefs(ctx).brand}", "test" to "1"
+        "body" to "Tap to try again", "test" to "1"
       )
     )
 }

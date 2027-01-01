@@ -1027,7 +1027,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
   fun workerRetry(id: String) {
     launchPost("api/workers/$id/send", JSONObject().put("text", "Please retry.").put("files", JSONArray()),
-      onOk = { snack = "Retrying" }
+      onOk = { snack = "Retrying…" }
     )
   }
 
@@ -1666,7 +1666,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             403 -> "Path is denied by server policy"
             404 -> "File not found on host"
             400 -> "Not a regular file"
-            else -> "Could not load file"
+            else -> "Couldn't load file"
           }
         localPreview = LocalPreview(fallbackName, target.path, emptyList(), error = msg)
       }

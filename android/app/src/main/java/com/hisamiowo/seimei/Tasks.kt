@@ -210,7 +210,7 @@ private fun row(vm: Seimei, t: Task, kind: String, open: ((Task) -> Unit)? = nul
 private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, onMore: () -> Unit, onDetail: (Task) -> Unit
 ) {
   if (n.needs > 0) {
-    item("needs") { GroupTitle("Needs you  ${n.needs}", Tk.warn) }
+    item("needs") { GroupTitle("Needs you", Palette.text2, trailing = "${n.needs}") }
     val mine = if (moreMine) n.mine else n.mine.take(1)
     val rows = buildList {
       n.asks.forEach { add(row(vm, it, "ask", onDetail)) }
@@ -222,7 +222,7 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, onMore
     grouped("n", rows)
   } else item("clear") { AllClear(vm) }
   if (n.running.isNotEmpty()) {
-    item("running") { GroupTitle("Running  ${n.running.size}", Colors.primary) }
+    item("running") { GroupTitle("Running", Palette.text2, trailing = "${n.running.size}") }
     grouped("r", n.running.map { row(vm, it, "run", onDetail) })
   }
   if (n.next.isNotEmpty()) {
@@ -303,7 +303,7 @@ private fun TaskArchive(vm: Seimei, b: Board?) {
     }
   ArchiveScreen("Archived", vm.taskArchQuery, { vm.taskArchQuery = it },
     if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}",
-    if (q.isEmpty()) "Nothing done yet. Done items move here a day after." else "No matches", close,
+    if (q.isEmpty()) "Nothing done yet. Done items move here after a day." else "No matches", close,
     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)
   ) {
     for ((day, ts) in hits.groupBy { dayLabel(it.doneAt) }) {
@@ -372,7 +372,7 @@ private fun StepRow(step: Step, shape: Shape) {
   ListRow(
     shape,
     bg = if (active) Colors.primaryContainer else Colors.surfaceContainerHigh,
-    minHeight = 48.dp,
+    minHeight = 56.dp,
     padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
     leading = {
       Icon(if (done) Icons.check else if (active) Icons.pulse else Icons.clock, null, Modifier.size(18.dp),
@@ -409,7 +409,7 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, inset: Bool
   val title = mdInline(t.title)
   val at = if (q.isEmpty()) -1 else title.text.lowercase().indexOf(q)
   val content: @Composable () -> Unit = {
-    ListRow(shape, bg = bg, onClick = click, minHeight = if (inset) 56.dp else 64.dp,
+    ListRow(shape, bg = bg, onClick = click, minHeight = 72.dp,
       padding = PaddingValues(start = pad, end = 16.dp, top = 12.dp, bottom = 12.dp),
       leading = if (tile || t.you) ({ TaskLeading(vm, t, kind) }) else null
     ) {
@@ -501,7 +501,7 @@ private fun ProjectRow(p: Project, open: Boolean, shape: Shape, sub: String? = n
     },
     bg = if (open && sub == null) Colors.surfaceContainerHigh else Colors.surfaceContainer,
     onClick = onClick,
-    minHeight = 64.dp,
+    minHeight = 72.dp,
     padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     selected = open && sub == null,
     trailing = { Icon(Icons.expand, null, Modifier.size(20.dp).rotate(deg), tint = Palette.text3) }
@@ -557,7 +557,7 @@ private fun AllClear(vm: Seimei) {
     RoundedCornerShape(16.dp),
     Modifier.padding(top = 16.dp),
     bg = Tk.okContainer,
-    minHeight = 68.dp,
+    minHeight = 72.dp,
     padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     leading = {
       Box(
@@ -574,7 +574,7 @@ private fun AllClear(vm: Seimei) {
       }
     }
   ) {
-    Text("All clear", style = Type.titleMedium, fontWeight = FontWeight.Bold, color = Tk.onOkContainer)
+    Text("All clear", style = Type.titleMedium, fontWeight = FontWeight.SemiBold, color = Tk.onOkContainer)
     Text("Since ${clock(since)}", style = Type.bodyMedium.copy(fontFeatureSettings = "tnum"), color = Tk.onOkContainer)
   }
 }

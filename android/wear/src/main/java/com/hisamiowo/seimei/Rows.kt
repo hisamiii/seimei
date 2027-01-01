@@ -34,6 +34,7 @@ fun Chip(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = 
   val t = LocalT.current
   Row(
     Modifier.heightIn(min = if (onClick != null) 48.dp else 36.dp)
+      .widthIn(min = if (onClick != null) 48.dp else 0.dp)
       .clip(RoundedCornerShape(16.dp))
       .background(t.container)
       .let { if (onClick != null) it.clickable(onClick = onClick) else it }
@@ -127,10 +128,11 @@ fun Bubble(text: String, dim: Boolean = false, failed: Boolean = false, onClick:
   Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
     Box(
       Modifier.fillMaxWidth(0.88f)
+        .then(if (onClick != null) Modifier.heightIn(min = 48.dp) else Modifier)
         .alpha(if (dim) .6f else 1f)
         .clip(RoundedCornerShape(12.dp, 12.dp, 4.dp, 12.dp))
         .background(if (failed) t.errorContainer else t.primaryContainer)
-        .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+        .let { if (onClick != null) it.clickable(onClickLabel = "Retry", onClick = onClick) else it }
         .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
       T(text, size = BODY, color = if (failed) t.onErrorContainer else t.onPrimaryContainer)
@@ -237,7 +239,8 @@ private val pictures =
   }
 
 @Composable
-fun Picture(name: String, caption: String, vm: Model, width: Dp = 158.dp) {
+fun Picture(name: String, caption: String, vm: Model, width: Dp? = null) {
+  val w = width ?: if (isLargeWatch()) 196.dp else 158.dp
   val img by
     produceState(pictures.get(name), name) {
       if (value != null) return@produceState
@@ -253,8 +256,8 @@ fun Picture(name: String, caption: String, vm: Model, width: Dp = 158.dp) {
   Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
     val b = img
     if (b != null)
-      Image(b, caption, Modifier.width(width).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.FillWidth)
-    else Box(Modifier.size(width, width * .6f).clip(RoundedCornerShape(12.dp)).background(LocalT.current.container))
+      Image(b, caption, Modifier.width(w).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.FillWidth)
+    else Box(Modifier.size(w, w * .6f).clip(RoundedCornerShape(12.dp)).background(LocalT.current.container))
     if (caption.isNotEmpty()) T(caption, size = SMALL, color = LocalT.current.text2, lines = 3)
   }
 }

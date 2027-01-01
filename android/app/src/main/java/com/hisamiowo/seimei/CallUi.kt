@@ -103,40 +103,39 @@ fun CallBar(vm: Seimei, c: VoiceCall) {
         )
       }
     }
+    val pill = RoundedCornerShape(26.dp)
+    Row(
+      Modifier.fillMaxWidth()
+        .heightIn(min = 52.dp)
+        .clip(pill)
+        .background(Colors.surfaceContainerHigh)
+        .then(if (c.talking && !c.muted) Modifier.border(2.dp, Colors.primary, pill) else Modifier)
+        .padding(horizontal = 16.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+      Text(c.label, style = Type.labelLarge, fontWeight = FontWeight.Medium, color = Colors.onSurface, maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      LevelBars(c.levels, if (c.playing && !c.talking) Colors.secondary else Colors.primary,
+        Modifier.weight(1f).height(30.dp).clipToBounds(), alignEnd = true, minHeight = 4.dp, maxHeight = 28.dp
+      )
+      Text("%d:%02d".format(c.seconds / 60, c.seconds % 60),
+        style = Type.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium, color = Tk.text2
+      )
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp)
+      horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
     ) {
       Round(if (c.muted) Colors.errorContainer else Tk.tonal, if (c.muted) "Unmute" else "Mute", c::toggleMute) {
         Icon(if (c.muted) Icons.micOff else Icons.mic, null, Modifier.size(22.dp),
           tint = if (c.muted) Colors.onErrorContainer else Tk.onTonal
         )
       }
-      val pill = RoundedCornerShape(28.dp)
-      val them = c.playing && !c.talking
-      Row(
-        Modifier.weight(1f)
-          .height(52.dp)
-          .clip(pill)
-          .background(Colors.surfaceContainerHigh)
-          .then(if (c.talking && !c.muted) Modifier.border(2.dp, Colors.primary, pill) else Modifier)
-          .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-      ) {
-        Text(c.label, style = Type.labelLarge, fontWeight = FontWeight.Medium, color = Colors.onSurface, maxLines = 1,
-          overflow = TextOverflow.Ellipsis
+      Round(Tk.tonal, "Change speed, ${Voice.speedText(vm.voiceSpeed)}", vm::nextSpeed) {
+        Text(Voice.speedText(vm.voiceSpeed), style = Type.labelLarge.copy(fontFeatureSettings = "tnum"),
+          color = Tk.onTonal
         )
-        LevelBars(c.levels, if (them) Colors.secondary else Colors.primary,
-          Modifier.weight(1f).height(30.dp).clipToBounds(), alignEnd = true, minHeight = 4.dp, maxHeight = 28.dp
-        )
-        Text("%d:%02d".format(c.seconds / 60, c.seconds % 60),
-          style = Type.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium, color = Tk.text2
-        )
-      }
-      PressButton(onClick = vm::nextSpeed,
-        modifier = Modifier.size(52.dp).semantics { contentDescription = "Speed ${Voice.speedText(vm.voiceSpeed)}" }
-      ) {
-        Text(Voice.speedText(vm.voiceSpeed), style = Type.labelLarge.copy(fontFeatureSettings = "tnum"))
       }
       Round(Colors.error, "Hang up", c::hangUp) {
         Icon(Icons.hangUp, null, Modifier.size(30.dp, 23.3.dp), tint = Colors.onError)

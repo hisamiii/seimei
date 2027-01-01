@@ -53,7 +53,7 @@
   "container": "#e6e9ef",
   "container-high": "#dce0e8",
   "container-highest": "#ccd0da",
-  "primary": "#8839ef",
+  "primary": "#7a2fde",
   "on-primary": "#ffffff",
   "primary-container": "#dfd4f4",
   "on-primary-container": "#4b1f83",
@@ -232,7 +232,7 @@
     "tint": "#efeaf2"
    },
    "mauve": {
-    "primary": "#8839ef",
+    "primary": "#7a2fde",
     "on-primary": "#ffffff",
     "primary-container": "#dfd4f4",
     "on-primary-container": "#4b1f83",

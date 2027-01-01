@@ -193,7 +193,7 @@ fun FirstRun(title: String, line: String, content: @Composable ColumnScope.() ->
 @Composable
 fun ServerScreen(vm: Seimei) {
   var typed by remember { mutableStateOf(vm.lastServer.removePrefix("https://")) }
-  FirstRun("Server address", "Find this in web settings under Phone app.") {
+  FirstRun("Server address", "In the web app, open Settings, then Phone app.") {
     TextField(
       typed,
       {
@@ -239,7 +239,7 @@ fun PairScreen(vm: Seimei, activity: Activity) {
   var name by remember { mutableStateOf(Build.MODEL ?: "phone") }
   val line =
     if (withPassword) "Your password is never saved on this device."
-    else "In web settings: Phone app, then Pair a device."
+    else "In the web app, open Settings, then Phone app and Pair a device."
   FirstRun("Pair this device", line) {
     ServerChip(vm)
     Spacer(Modifier.height(20.dp))

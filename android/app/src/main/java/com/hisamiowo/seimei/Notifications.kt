@@ -38,7 +38,7 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
       val tone = if (route.ok) Palette.ok else Palette.warn
       ListRow(
-        RoundedCornerShape(20.dp),
+        RoundedCornerShape(16.dp),
         bg = Colors.surfaceContainerHigh,
         padding = PaddingValues(16.dp),
         leading = {
@@ -110,7 +110,7 @@ fun NotificationsSheet(vm: Seimei, done: () -> Unit) {
 
 @Composable
 private fun SheetRow(icon: ImageVector, title: String, sub: String, chevron: Boolean = true, onClick: () -> Unit) {
-  ListRow(RoundedCornerShape(12.dp), bg = Color.Transparent, onClick = onClick, minHeight = 48.dp,
+  ListRow(RoundedCornerShape(12.dp), bg = Color.Transparent, onClick = onClick,
     padding = PaddingValues(horizontal = 4.dp, vertical = 12.dp),
     leading = { Icon(icon, null, Modifier.size(22.dp), tint = Palette.text2) },
     trailing = { if (chevron) Icon(Icons.chev, null, Modifier.size(20.dp), tint = Palette.text2) }
