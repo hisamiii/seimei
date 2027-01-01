@@ -115,8 +115,9 @@ private fun HealthStrip(rows: List<Agent>, modifier: Modifier = Modifier) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HealthPills(rows: List<Agent>) {
+private fun HealthPills(rows: List<Agent>, modifier: Modifier = Modifier) {
   val h = agentHealth(rows)
   val items =
     listOfNotNull(
@@ -126,7 +127,7 @@ private fun HealthPills(rows: List<Agent>) {
       if (h.idle > 0) Triple("${h.idle} idle", Colors.surfaceContainerHigh, Palette.text3) else null,
       if (h.done > 0) Triple("${h.done} ok", Tk.okContainer, Tk.onOkContainer) else null
     )
-  Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+  FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
     for ((label, bg, fg) in items)
       Text(label, Modifier.clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 7.dp, vertical = 1.dp),
         style = Type.labelSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold, color = fg,
@@ -157,7 +158,7 @@ private fun AgentGroupHeader(title: String, sub: String, rows: List<Agent>, open
         if (sub.isNotEmpty())
           Text(sub, style = Type.labelSmall, color = Palette.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
-      HealthPills(rows)
+      HealthPills(rows, Modifier.widthIn(max = 170.dp))
     }
     IconButton(onSelect, Modifier.size(40.dp)) {
       Icon(Icons.select, "Select group $title", Modifier.size(18.dp), tint = Palette.text3)
@@ -202,10 +203,13 @@ private fun AgentFloatingToolbar(vm: Seimei, selected: List<Agent>, onPeekAll: (
   val lead = selected.firstOrNull { it.role == "lead" }
   var menu by remember { mutableStateOf(false) }
   Box(Modifier.fillMaxSize().padding(bottom = 16.dp), contentAlignment = Alignment.BottomCenter) {
-    Row(
-      Modifier.clip(RoundedCornerShape(999.dp)).background(Colors.surfaceContainerHighest).padding(6.dp),
-      verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)
+    Row(Modifier.padding(horizontal = 8.dp).clip(RoundedCornerShape(999.dp))
+      .background(Colors.surfaceContainerHighest)
     ) {
+      Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)
+      ) {
       ToolbarButton(if (allQuiet) "Quiet on" else "Quiet", on = allQuiet) {
         if (workers.isEmpty()) {
           vm.snack = "Select a worker to quiet"
@@ -249,18 +253,20 @@ private fun AgentFloatingToolbar(vm: Seimei, selected: List<Agent>, onPeekAll: (
               list.distinctBy { "${it.kind}:${it.id}" }.forEach { vm.workerStop(it.id, it.kind) }
             }
           )
-          if (lead != null)
-            DropdownMenuItem({ Text("Open lead") }, {
-              menu = false
-              vm.openWorker(lead.id)
-            })
         }
       }
+      if (lead != null)
+        ToolbarButton("Open lead") {
+          Haptics.segment(view)
+          vm.openWorker(lead.id)
+        }
       IconButton(onClear, Modifier.size(48.dp)) { Icon(Icons.close, "Clear selection", Modifier.size(18.dp)) }
+      }
     }
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AgentPeekPanel(vm: Seimei, a: Agent, view: android.view.View) {
   val text = a.summary.ifEmpty { a.question }.ifEmpty { a.line }
@@ -280,7 +286,7 @@ private fun AgentPeekPanel(vm: Seimei, a: Agent, view: android.view.View) {
     Text("Seen ${short(a.since)} ago${if (a.quiet) ", quiet" else ""}", style = Type.labelSmall,
       color = Palette.text3
     )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       if (a.kind == "session" || (a.kind == "worker" && a.state != "done"))
         TextButton({
           Haptics.reject(view)

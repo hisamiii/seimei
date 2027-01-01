@@ -86,7 +86,7 @@ private val PLUGIN_FIELDS = listOf(text("plugins.extra", "External plugins (comm
 
 private val ALL_FIELDS = SERVER_FIELDS + HARNESS_FIELDS + VOICE_FIELDS + PLUGIN_FIELDS
 
-private fun parseDraft(cfg: JSONObject): Map<String, String> {
+internal fun parseDraft(cfg: JSONObject): Map<String, String> {
   val r = JsonReader(cfg)
   val out = mutableMapOf<String, String>()
   val readers = mutableMapOf<String, JsonReader>()
@@ -122,7 +122,7 @@ private fun parseDraft(cfg: JSONObject): Map<String, String> {
       out[pre + "model"] = a.optString("model", "")
       out[pre + "default_effort"] = a.optString("default_effort", "")
       out[pre + "account_command"] = a.optString("account_command", "")
-      out[pre + "protocol"] = a.optString("protocol", "acp")
+      out[pre + "protocol"] = a.optString("protocol", "")
       out[pre + "command"] = a.optString("command", "")
       out[pre + "usage_command"] =
         a.optJSONArray("usage_command")?.strList()?.joinToString(" ") ?: a.optString("usage_command", "")
@@ -133,7 +133,7 @@ private fun parseDraft(cfg: JSONObject): Map<String, String> {
   return out
 }
 
-private fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JSONObject> {
+internal fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JSONObject> {
   val port =
     d["server.port"].orEmpty().trim().toIntOrNull()
       ?: return Result.failure(IllegalArgumentException("Server port must be a number."))
@@ -181,31 +181,46 @@ private fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JS
       Triple("voice", "tts_voice", d["voice.tts_voice"].orEmpty().trim())
     )
   val root = JSONObject(baseCfg.toString())
+  root.remove("agents")
   for ((key, group) in pairs.groupBy { it.first }) {
     val base = baseCfg.optJSONObject(key) ?: JSONObject()
     root.put(key, base.copyWith(*group.map { it.second to it.third }.toTypedArray()))
   }
-  val agentKeys = d.keys.filter { it.startsWith("agents.") }
-  if (agentKeys.isNotEmpty()) {
-    val agents = JSONObject(baseCfg.optJSONObject("agents")?.toString() ?: "{}")
-    for ((name, keys) in agentKeys.groupBy { it.removePrefix("agents.").substringBeforeLast(".") }) {
-      val obj = JSONObject(agents.optJSONObject(name)?.toString() ?: "{}")
-      for (key in keys) {
-        val field = key.removePrefix("agents.$name.")
-        val raw = d[key].orEmpty().trim()
-        when (field) {
-          "models", "efforts" ->
-            obj.put(field, JSONArray(raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }))
-          "usage_command" -> obj.put(field, raw)
-          else -> {
-            if (raw.isNotEmpty() || obj.has(field)) obj.put(field, raw)
-          }
-        }
-      }
-      agents.put(name, obj)
+  val agents = JSONObject()
+  val baseAgents = baseCfg.optJSONObject("agents")
+  if (baseAgents != null) {
+    for (name in baseAgents.keys()) {
+      val source = baseAgents.optJSONObject(name) ?: continue
+      val clean = JSONObject(source.toString())
+      // Drop effective view defaults so untouched entries keep their original TOML shape.
+      if (clean.optString("label").isEmpty()) clean.remove("label")
+      if (clean.optString("command").isEmpty()) clean.remove("command")
+      if (clean.optString("model").isEmpty()) clean.remove("model")
+      if (clean.optString("default_effort").isEmpty()) clean.remove("default_effort")
+      val proto = clean.optString("protocol")
+      if (proto.isEmpty() || proto == "acp") clean.remove("protocol")
+      if (clean.optJSONArray("args")?.length() == 0) clean.remove("args")
+      if (clean.optJSONArray("models")?.length() == 0) clean.remove("models")
+      if (clean.optJSONArray("efforts")?.length() == 0) clean.remove("efforts")
+      if (clean.opt("usage") == true) clean.remove("usage")
+      if (clean.length() > 0) agents.put(name, clean)
     }
-    root.put("agents", agents)
   }
+  val original = parseDraft(baseCfg)
+  for (key in d.keys.filter { it.startsWith("agents.") && d[it] != original[it] }) {
+    val rest = key.removePrefix("agents.")
+    val (name, field) = rest.substringBeforeLast(".") to rest.substringAfterLast(".")
+    if (name.isEmpty() || field.isEmpty()) continue
+    val obj = JSONObject(agents.optJSONObject(name)?.toString() ?: "{}")
+    val raw = d[key].orEmpty().trim()
+    when (field) {
+      "models", "efforts" ->
+        obj.put(field, JSONArray(raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }))
+      else -> obj.put(field, raw)
+    }
+    agents.put(name, obj)
+  }
+  if (agents.length() > 0) root.put("agents", agents)
   return Result.success(JSONObject().put("config", root))
 }
 
@@ -237,10 +252,28 @@ private fun Fields(fields: List<FieldSpec>, draft: Map<String, String>, onDraft:
         if (vm != null) {
           val current = value.ifEmpty { vm.defaultHarness.ifEmpty { vm.harnesses.keys.firstOrNull().orEmpty() } }
           val dispatcher = f.path == "dispatcher.harness"
+          val pickHarness = { id: String ->
+            if (dispatcher) {
+              val caps = vm.harnesses[id]
+              val models = caps?.models.orEmpty()
+              val nextModel =
+                caps?.defaultModel?.takeIf { it.isNotEmpty() && it in models } ?: models.firstOrNull().orEmpty()
+              val efforts = if (caps?.effort == false) emptyList() else caps?.efforts.orEmpty().ifEmpty { EFFORTS }
+              val nextEffort =
+                caps?.defaultEffort?.takeIf { it.isNotEmpty() && it in efforts } ?: efforts.firstOrNull().orEmpty()
+              onDraft(
+                draft + mapOf(
+                  f.path to id,
+                  "dispatcher.model" to nextModel,
+                  "dispatcher.effort" to nextEffort
+                )
+              )
+            } else set(id)
+          }
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(f.label, style = Type.labelMedium, color = Palette.text3)
             HarnessPicker(
-              vm, current, { id -> set(id) },
+              vm, current, pickHarness,
               model = if (dispatcher) draft["dispatcher.model"].orEmpty() else "",
               onModel = if (dispatcher) ({ m -> onDraft(draft + ("dispatcher.model" to m)) }) else null,
               effort = if (dispatcher) draft["dispatcher.effort"].orEmpty() else "",

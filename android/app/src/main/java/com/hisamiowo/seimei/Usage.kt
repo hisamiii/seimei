@@ -101,29 +101,28 @@ private fun usageHarnesses(u: JSONObject?, today: JSONObject?, cost: JSONObject?
         return it
       }
     for (src in sources) {
-      src
-        .optJSONObject(k)
-        ?.str("title")
-        ?.takeIf { it.isNotEmpty() }
-        ?.let {
-          return it.removePrefix("acp:")
-        }
+      (src.optJSONObject(k) ?: src.optJSONObject("acp:$clean"))?.str("title")?.takeIf { it.isNotEmpty() }?.let {
+        return it.removePrefix("acp:")
+      }
     }
     return clean.cap()
   }
-  fun present(k: String) = sources.any { it.has(k) }
+  fun present(k: String) = sources.any { it.has(k) || it.has("acp:$k") }
   val out = linkedMapOf<String, String>()
   for (ord in listOf(u?.optJSONArray("order"), today?.optJSONArray("order"), cost?.optJSONArray("order"))) {
     if (ord == null) continue
     for (i in 0 until ord.length()) {
-      val k = ord.optString(i)
+      val k = ord.optString(i).removePrefix("acp:")
       if (k.isNotEmpty() && present(k) && k !in out) out[k] = titleFor(k)
     }
   }
   for (src in sources) {
-    for (k in src.keys()) if (k !in out) out[k] = titleFor(k)
+    for (raw in src.keys()) {
+      val k = raw.removePrefix("acp:")
+      if (k.isNotEmpty() && k !in out) out[k] = titleFor(k)
+    }
   }
-  val c = cost?.str("harness").orEmpty()
+  val c = cost?.str("harness").orEmpty().removePrefix("acp:")
   if (c.isNotEmpty() && c !in out && (cost?.optJSONObject("all")?.optLong("messages") ?: 0L) > 0) {
     out[c] = titleFor(c)
   }
@@ -139,8 +138,10 @@ fun UsageTab(vm: Seimei) {
   LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
   val harnesses = usageHarnesses(u, today, cost, vm.harnesses)
   val defaultKey =
-    u?.str("harness")?.takeIf { k -> harnesses.any { it.first == k } } ?: harnesses.firstOrNull()?.first.orEmpty()
-  val active = vm.usageHarness.takeIf { p -> p != "all" && harnesses.any { it.first == p } } ?: defaultKey
+    u?.str("harness")?.removePrefix("acp:")?.takeIf { k -> harnesses.any { it.first == k } }
+      ?: harnesses.firstOrNull()?.first.orEmpty()
+  val active =
+    vm.usageHarness.removePrefix("acp:").takeIf { p -> p != "all" && harnesses.any { it.first == p } } ?: defaultKey
   var scope by remember(active) { mutableStateOf("day") }
   var cacheScope by remember(active) { mutableStateOf("day") }
   var openSessionId by remember(active) { mutableStateOf<String?>(null) }
@@ -154,7 +155,7 @@ fun UsageTab(vm: Seimei) {
   val byUsage =
     u?.optJSONObject("by_harness")
       ?: if (u?.optJSONObject("windows") != null) JSONObject().put(u.str("harness"), u) else JSONObject()
-  val hUsage = byUsage.optJSONObject(active)
+  val hUsage = byUsage.optJSONObject(active) ?: byUsage.optJSONObject("acp:$active")
   val hToday = today?.optJSONObject("by_harness")?.optJSONObject(active)
   val hCost = cost?.optJSONObject("by_harness")?.optJSONObject(active) ?: cost?.takeIf { it.str("harness") == active }
   val weekLabel =

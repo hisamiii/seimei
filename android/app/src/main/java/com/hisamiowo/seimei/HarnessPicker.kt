@@ -135,7 +135,11 @@ fun HarnessPicker(
   val selectedId = entries.firstOrNull { it.first == cleaned }?.first ?: vm.defaultHarness.ifEmpty { entries.first().first }
   val caps = vm.harnesses[selectedId]
   val models = caps?.models.orEmpty()
-  val efforts = if (caps?.effort == false) emptyList() else caps?.efforts.orEmpty().ifEmpty { EFFORTS }
+  val efforts =
+    when {
+      caps == null || caps.effort == false -> emptyList()
+      else -> caps.efforts.ifEmpty { EFFORTS }
+    }
   var accounts by remember(selectedId) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
   LaunchedEffect(selectedId, caps?.account) {
     accounts = emptyList()

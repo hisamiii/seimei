@@ -110,6 +110,7 @@ data class Agent(
   val workerCount: Int = 0,
   val activeWorkers: Int = 0,
   val parentId: String = "",
+  val threadId: String = "",
   val role: String = "",
   val cwd: String = "",
   val summary: String = "",
@@ -165,6 +166,7 @@ fun fromWorker(w: JSONObject): Agent {
     workspaceId = w.str("workspace_id"),
     workspaceName = w.str("workspace_name"),
     parentId = w.str("parent_id"),
+    threadId = w.str("thread_id"),
     role = w.str("role"),
     cwd = w.str("cwd"),
     summary = w.str("summary"),
@@ -201,6 +203,7 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
     archived = s.optBoolean("archived"),
     find = listOf(displayName, rawName, project, rawLine),
     untitled = untitledIdle,
+    threadId = s.str("thread_id"),
     cwd = s.str("cwd"),
     summary = s.str("line"),
     question = if (q) s.str("ask") else ""
