@@ -161,10 +161,7 @@ private fun Show(vm: Model, s: Screen) =
     Screen.Home -> Home(vm)
     Screen.Drawer -> Drawer(vm)
     Screen.Agents -> Agents(vm)
-    Screen.Threads -> Threads(vm)
-    Screen.Watches -> Watches(vm)
     Screen.Tasks -> Tasks(vm)
-    Screen.Files -> Files(vm)
     Screen.Usage -> Usage(vm)
     Screen.Settings -> SettingsScreen(vm)
     is Screen.Agent ->

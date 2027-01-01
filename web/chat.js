@@ -526,7 +526,7 @@ const quoteChip = (txt, onClick) => button('re sl', { onClick }, svg(ICON.reply,
 const mdEl = (t) => h('div.md', { html: md(t || '') });
 const postSnack = (url, msg, close = false) => () => post(url)
   .then(() => (snack(msg), close && closeSheet())).catch(() => snack("Couldn't do that"));
-const shFoot = (...bs) => h('div.sheet-foot.row.wrap', ...bs);
+const shFoot = (...bs) => h('div.sheet-foot.wide.row.wrap', ...bs);
 const listItem = (title, { sub = '', trail = null, onClick = null, mono = false, cls = '', after = '' } = {}) => {
   const node = h(onClick ? 'button' : 'div', {
     class: `mopt listitem${onClick ? ' sl' : ''}${cls ? ` ${cls}` : ''}`,
@@ -729,14 +729,8 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
     const id = ev.worker;
     const card = wcard('asking', { ...ds, worker: id || '' },
       h('span.badge', { style: { '--me': wearShape(ev.name || id) } }, svg(ICON.ask, 20)),
-      h('b', ev.name || id || 'Agent'), null,
-      button('settle icon-btn sl', {
-        'aria-label': 'Mark settled',
-        onClick: () => post(`api/workers/${enc(id)}/settle`).then(() => card.classList.add('settled'))
-          .catch(() => snack("Couldn't do that")),
-      }, svg(ICON.check, 18)), mdEl(ev.text || 'Needs your input'),
-      h('div.foot', btn('tonal morph', 'Open', () => openWorker(id)),
-        btn('filled morph', 'Answer', () => openWorker(id, { focus: true }))));
+      h('b', ev.name || id || 'Agent'), null, null, mdEl(ev.text || 'Needs your input'),
+      h('div.foot', btn('filled morph', 'Answer', () => openWorker(id, { focus: true }))));
     return card;
   }
   if (t === 'worker' && ev.event === 'cohort_settled' && ev.text) {
@@ -770,7 +764,7 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
       `${ev.window || 'Quota'} ${Math.round((ev.utilization || 0) * 100)}% (${ev.status || 'limited'})`),
     peer_message: () => hopCard(ev),
     channel_message: () => hopCard(ev),
-    offer: () => button('btn tonal sm sl', { dataset: ds, onClick: () => openDraftThread(ev.re) },
+    offer: () => button('offerpill tonal sl', { dataset: ds, onClick: () => openDraftThread(ev.re) },
       svg(ICON.thread, 15), 'Ask on the side'),
   };
   return simple[t]?.() || null;
@@ -863,15 +857,16 @@ const C = {
   stream: null, delta: null, deltaT: 0, reply: null, slashIdx: 0, unread: 0, awayT: 0,
   cached: [], approvals: new Map(),
 };
-const jumpBtn = button('jump row sl', { hidden: true, onClick: jumpToLatest }, svg(ICON.down, 18), h('b.jcnt'));
-document.body.append(jumpBtn);
+const jumpBtn = button('jump row sl', { onClick: jumpToLatest }, svg(ICON.down, 18), h('b.jcnt'));
+const jumpRow = h('div.jump-row', { hidden: true }, jumpBtn);
+$('bottom').prepend(jumpRow);
 export const nearEnd = () => logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 96;
 export const toEnd = () => { logEl.scrollTop = logEl.scrollHeight; };
 
 function updateJump() {
   const show = S.tab === 'chat' && S.lane !== 'k'
     && logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight >= logEl.clientHeight * 0.5;
-  jumpBtn.hidden = !show;
+  jumpRow.hidden = !show;
   if (!show) C.unread = 0;
   const cnt = jumpBtn.querySelector('.jcnt');
   cnt.textContent = C.unread ? String(C.unread) : '';
@@ -1356,20 +1351,68 @@ function threadRow(t) {
       x.line && h('span.line', { html: mdInline(x.line) }))));
 }
 
+const THR = { closed: ls.get('seimei.thr.closed', {}) || {}, arch: { open: false, loading: false, items: null } };
+function threadGroup(key, title, rows) {
+  const open = THR.closed[key] !== true;
+  const body = h(`div.thr-body${open ? ' open' : ''}`, { inert: open ? null : true, 'aria-hidden': String(!open) },
+    h('div.thr-inner', h('div.grp', ...rows.map(threadRow))));
+  const head = button('pgh-toggle sl', {
+    'aria-expanded': String(open),
+    onClick: () => {
+      const next = !body.classList.contains('open');
+      body.classList.toggle('open', next);
+      body.inert = !next;
+      body.setAttribute('aria-hidden', String(!next));
+      head.setAttribute('aria-expanded', String(next));
+      THR.closed[key] = !next;
+      ls.set('seimei.thr.closed', THR.closed);
+    },
+  }, h('h2.shd', title), h('span.pmeta', String(rows.length)), svg(ICON.down, 18));
+  return [head, body];
+}
+function archivedThreadsGroup(count) {
+  const open = THR.arch.open;
+  const inner = h('div.thr-inner', h('div',
+    THR.arch.loading ? h('div.empty', h('span.loader', h('i')), h('span', 'Loading...'))
+      : THR.arch.items?.length ? h('div.grp.done', ...THR.arch.items.map(threadRow))
+        : THR.arch.items ? emptyCard(ICON.thread, 'No archived projects', 'Archived projects appear here.') : null));
+  const body = h(`div.thr-body${open ? ' open' : ''}`, { inert: open ? null : true, 'aria-hidden': String(!open) }, inner);
+  const head = button('pgh-toggle sl', {
+    'aria-expanded': String(open),
+    onClick: async () => {
+      const next = !body.classList.contains('open');
+      THR.arch.open = next;
+      body.classList.toggle('open', next);
+      body.inert = !next;
+      body.setAttribute('aria-hidden', String(!next));
+      head.setAttribute('aria-expanded', String(next));
+      if (next && !THR.arch.items && !THR.arch.loading) {
+        THR.arch.loading = true;
+        inner.replaceChildren(h('div.empty', h('span.loader', h('i')), h('span', 'Loading...')));
+        try {
+          const d = await api('api/threads').catch(() => null);
+          THR.arch.items = d ? (d.threads || d.workspaces || []).filter((t) => t.archived) : [];
+        } catch { THR.arch.items = []; }
+        THR.arch.loading = false;
+        renderThreads();
+      }
+    },
+  }, h('h2.shd', 'Archived'), h('span.pmeta', String(count)), svg(ICON.down, 18));
+  return [head, body];
+}
+
 export function renderThreads() {
   if (archThreads.isOpen()) return setKids(thrEl, archThreads.root);
   const live = S.threads.filter((t) => !t.archived);
   const isWork = (t) => ACT.has(t.state) || Number(t.active_workers || 0) > 0;
   const [work, idle] = [live.filter(isWork), live.filter((t) => !isWork(t))];
-  const parts = [h('div.cbg.ws-bar',
-    button('btn filled sl', { onClick: () => openDraftThread() }, svg(ICON.newthread, 18), 'New project'))];
-  if (work.length) parts.push(groupHead('Working', work.length), h('div.grp', ...work.map(threadRow)));
-  if (idle.length) parts.push(groupHead('Idle', idle.length), h('div.grp', ...idle.map(threadRow)));
+  const parts = [];
+  if (work.length) parts.push(...threadGroup('active', 'Active', work));
+  if (idle.length) parts.push(...threadGroup('idle', 'Idle', idle));
   if (!live.length) {
     parts.push(emptyCard(ICON.thread, 'No projects', 'Start a project to keep side work out of Chat.'));
   }
-  if (S.threadsArchived) parts.push(archRow(`${S.threadsArchived} ${S.threadsArchived === 1 ? 'project' : 'projects'}`,
-    openThreadsArch));
+  if (S.threadsArchived) parts.push(...archivedThreadsGroup(S.threadsArchived));
   setKids(thrEl, ...parts);
 }
 
@@ -1599,19 +1642,18 @@ function openInfoSheet(kind, id, m, onUpdate) {
     tokens: h('span.stat-s', isW ? 'Loading' : 'No session data'),
     time: h('span.stat-s', m.started ? `Since ${fmtTime(m.started)}` : relTime(m.updated || m.active || m.started)),
   };
-  const trio = h('div.stat-trio',
+  const trio = isW ? h('div.stat-trio',
     h('div.stat-card', h('span.stat-k', 'Cost'), statV.cost, statS.cost),
     h('div.stat-card', h('span.stat-k', 'Tokens'), statV.tokens, statS.tokens),
-    h('div.stat-card', h('span.stat-k', 'Time'), statV.time, statS.time));
+    h('div.stat-card', h('span.stat-k', 'Time'), statV.time, statS.time)) : null;
 
   const taskTitle = m.now?.title || m.task || '';
   const taskHead = m.now?.id ? `Now on ${m.now.id}` : 'Task';
+  const taskPrompt = m.now && m.task && m.task !== m.now.title ? m.task : '';
   const taskCard = taskTitle ? h('section.task-card.col',
-    h('div.task-head.row.between', h('span.task-k', taskHead),
-      m.now && m.task && m.task !== m.now.title && h('span.task-note', 'Current task')),
+    h('div.task-head.row.between', h('span.task-k', taskHead)),
     mdEl(taskTitle),
-    m.now && m.task && m.task !== m.now.title && h('details.task-extra',
-      h('summary', 'Task prompt'), mdEl(m.task))) : null;
+    taskPrompt && h('div.task-prompt', h('span.task-prompt-k', 'Task prompt'), mdEl(taskPrompt))) : null;
 
   const ctrls = [];
   if (isW && m.state !== 'released' && m.state !== 'laptop') {
@@ -1722,9 +1764,7 @@ function openInfoSheet(kind, id, m, onUpdate) {
     foot.push(btn('tonal', 'Take over', postSnack(`${url}/adopt`, 'Takeover requested', true)),
       splitStop(false));
   } else {
-    foot.push(
-      btn('tonal', 'Send to seimei', () => openSendSheet(id)),
-      btn('filled morph', 'Spawn agent', () => openPromoteSheet(id, m, onUpdate)));
+    foot.push(btn('filled morph', 'Spawn agent', () => openPromoteSheet(id, m, onUpdate)));
   }
 
   setKids(sheet.body, hero, trio, taskCard,
@@ -1733,7 +1773,7 @@ function openInfoSheet(kind, id, m, onUpdate) {
   showSheet('info', { scroll: true });
   if (isW) {
     api(`${url}/metrics`).then(({ metrics: mt }) => {
-      if (!mt || sheet.view !== 'info') return;
+      if (!mt || sheet.view !== 'info') { trio?.remove(); return; }
       const tok = mt.tokens || {};
       const total = Number(tok.input || 0) + Number(tok.output || 0)
         + Number(tok.cache_read || 0) + Number(tok.cache_write || 0);
@@ -1744,9 +1784,7 @@ function openInfoSheet(kind, id, m, onUpdate) {
       statV.time.textContent = dur(mt.busy || mt.wall || 0);
       statS.time.textContent = m.started ? `Since ${fmtTime(m.started)}` : `Wall ${dur(mt.wall || 0)}`;
     }).catch(() => {
-      statS.cost.textContent = 'Unavailable';
-      statS.tokens.textContent = 'Unavailable';
-      statS.time.textContent = 'Unavailable';
+      trio?.remove();
     });
   }
 }

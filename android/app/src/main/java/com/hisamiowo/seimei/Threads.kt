@@ -163,7 +163,6 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
         }
       val forkedCount = r.optInt("forked_count")
       val createdAt = r.optDouble("created")
-      val startedText = if (createdAt > 0) "Since ${clock(createdAt)}" else "No start time"
       val facts =
         buildList {
           if (!tunableModel && r.str("model").isNotEmpty()) add("Model" to r.str("model"))
@@ -210,7 +209,6 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
           }
         }
       ) {
-        SheetStatTrio("--", "Session total", "--", "No tokens yet", "--", startedText)
         val task = r.str("task")
         if (task.isNotEmpty())
           Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Colors.surfaceContainerHigh)

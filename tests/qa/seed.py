@@ -57,10 +57,10 @@ def seed():
         "model": "gemini-4-neon-low", "input_tokens": 3000, "cache_read_tokens": 40000 + i * 2000, "output_tokens": 1200}) + "\n" for i in range(6)))
     # Workers
     recs = []
-    def worker(name, st, cwd=f"{HOME}/src/seimei", model="opus", summary="", question=None, age=600, tokens=None, evs=(), wid=None):
+    def worker(name, st, cwd=f"{HOME}/src/seimei", model="opus", summary="", question=None, age=600, tokens=None, evs=(), wid=None, task=None):
         wid = wid or uuid.uuid4().hex[:8]
         sid = str(uuid.uuid4())
-        r = {"id": wid, "name": name, "task": f"Task for {name}: do the thing carefully and report back.\nSecond line of task.",
+        r = {"id": wid, "name": name, "task": task or f"Task for {name}: do the thing carefully and report back.\nSecond line of task.",
              "cwd": cwd, "model": model, "effort": "high", "context_cap": "400k", "subagents": "haiku", "session_id": sid,
              "state": st, "created": now - age - 300, "updated": now - age, "summary": summary, "started": bool(tokens)}
         if question:
@@ -77,7 +77,7 @@ def seed():
         log.write_text("".join(json.dumps({**e, "id": i + 1, "t": now - age - 300 + i * 5}) + "\n" for i, e in enumerate(rows)))
         return r
     md = "Done. Summary:\n\n- **3 bugs** fixed in `chat.js`\n- added a test\n\n```bash\nuv run pytest -q tests/test_chat.py::test_optimistic_send_reconciles_with_server_echo\n```"
-    worker("app-tester", "done", summary="QA report written to tmp/qa-report.md", tokens=120000,
+    worker("app-tester", "done", summary="QA report written to reports/qa-report.md", tokens=120000,
            evs=[{"type": "update", "text": "Starting the dev server to check the chat's send path."},
                 {"type": "tool", "tool_id": "t1", "name": "Bash", "summary": "uv run python -m seimei --dev"},
                 {"type": "tool_result", "tool_id": "t1", "error": False, "text": "dev server up\n" * 30},
@@ -92,6 +92,7 @@ def seed():
                 {"type": "tool_result", "tool_id": "t2", "error": True, "text": "Traceback (most recent call last):\n  File bench.py, line 3\nRuntimeError: hipErrorOutOfMemory"}])
     worker("wallpaper-grade-final-pass-very-long-name-x", "asking", cwd=f"{HOME}/wallpaper/shards", summary="",
            question="Should the glass plane stay at 1.6x lift (q2), or do you want the darker q1? I rendered both into final/ and the difference is mostly in the top-left corner where the blue shard catches the light.",
+           task="Review the q1 and q2 wallpaper glass plane renders at 1.6x lift and report the lighting differences in the top-left corner.",
            tokens=380000, age=60, wid="3905ef87")  # the default board's #55 runs on it: no drift line
     worker("stopped-one", "stopped", summary="Stopped.", age=3000)
     worker("interrupted-one", "interrupted", summary="Interrupted by a restart", age=4000)
@@ -131,7 +132,7 @@ def seed():
     add({"type": "voice", "who": "partner", "text": "Done, it's called orchard now, and the old name still works.", "cut": True}, 5690)
     add({"type": "voice_end", "secs": 372}, 5520)
     add({"type": "voice_summary", "call": len(ev), "summary": "Went over this week's board. seimei renamed the garden repo to orchard."}, 5515)
-    add({"type": "worker", "worker": recs[1]["id"], "name": "asr-bench", "event": "failed", "text": "GPU open timed out behind claude-queue after 3 retries.\n\nLog: /tmp/x.log", "lane": "t"}, 5000)
+    add({"type": "worker", "worker": recs[1]["id"], "name": "asr-bench", "event": "failed", "text": "GPU open timed out behind claude-queue after 3 retries.\n\nLog: reports/asr-bench.log", "lane": "t"}, 5000)
     add({"type": "system", "level": "warn", "text": "5-hour limit at 80%, resets 23:50", "lane": "t"}, 4000)
     add({"type": "system", "level": "error", "text": "Session stopped (Claude Code exited), reconnecting.", "lane": "t"}, 3990)
     add({"type": "system", "text": "Session is back.", "lane": "t"}, 3980)
@@ -253,12 +254,14 @@ def seed():
     session("yesterdays-notes", "idle", [prompt, said], cwd=f"{HOME}/src/tmc", idle=15 * 3600)
 
 seed()
-if FRESH:
+if FRESH and not EMPTY:
     # The board as it stood on 2026-10-21 (the board cases' fixture): new boards start empty.
     b = json.loads((Path(__file__).resolve().parents[1] / "cases/tasks.json").read_text())["seed"]
     for t in b["tasks"]:  # the fixture's fixed times, moved to now
         t["done_at"] = t["done_at"] and time.time() - (t["created"] - t["done_at"])
         t["created"] = t["updated"] = time.time()
+        if t["id"] == "#55":
+            t["title"] = "Finish the task board filters"
     if BOARD:
         # #58: every state, a queue and steps, for the Tasks lane tests.
         byid = {t["id"]: t for t in b["tasks"]}

@@ -52,13 +52,7 @@ sealed interface Screen {
 
   data object Agents : Screen
 
-  data object Threads : Screen
-
-  data object Watches : Screen
-
   data object Tasks : Screen
-
-  data object Files : Screen
 
   data object Usage : Screen
 
@@ -246,14 +240,8 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
   fun push(s: Screen) {
     stack = stack + s
     when (s) {
-      Screen.Threads -> loadThreads()
-      Screen.Watches -> loadWatches()
-      Screen.Drawer -> {
-        loadWatches()
-        loadTasks()
-      }
+      Screen.Drawer -> loadTasks()
       Screen.Tasks -> loadTasks()
-      Screen.Files -> loadGallery()
       Screen.Usage ->
         throttledCost {
           val r = api.get("api/cost")

@@ -464,6 +464,14 @@ const ENUMS = {
 };
 const shTitle = (t) => h('h2.sheet-title', t);
 const shSub = (t) => h('p.sheet-sub', t);
+const displayConfigPath = (p) => {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  if (raw.includes('/tmp/') || raw.startsWith('/tmp') || raw.startsWith('/private/')) {
+    return '~/.config/seimei/config.toml';
+  }
+  return raw.replace(/^\/(?:home|Users)\/[^/]+/, '~');
+};
 const sheetLoad = (title, viewName, run) => {
   setKids(sheet.body, shTitle(title), h('div.empty', h('span.loader', h('i'))));
   showSheet(viewName, { scroll: true });
@@ -528,7 +536,7 @@ async function renderThemeSheet() {
   }
   if (gen !== themeGen || sheet.view !== 'theme') return;
   setKids(sheet.body, shTitle('Theme'), segmented({
-    values: modN, value: p.mode, labelOf: (m) => modL[m], ariaLabel: 'Color mode',
+    values: modN, value: p.mode, labelOf: (m) => modL[m], ariaLabel: 'Color mode', cls: 'seg sm fill',
     onChange: (mode) => setTheme({ mode }),
   }), h('div.tgrid', ...tiles), extra);
 }
@@ -568,6 +576,7 @@ function openConfigSheet() {
     const draw = () => {
       const seg = segmented({
         values: ['form', 'toml'], value: st.mode, labelOf: (v) => (v === 'form' ? 'Form' : 'Raw TOML'),
+        cls: 'seg sm fill',
         async onChange(v) {
           if (!(await guard())) return seg.setValue(st.mode);
           Object.assign(st, { dirty: false, mode: v });
@@ -614,7 +623,7 @@ function openConfigSheet() {
       });
       const red = data.meta?.redacted?.length;
       setKids(sheet.body, h('div', shTitle('Server config'),
-        shSub([data.meta?.config_path, red && `${red} redacted`].filter(Boolean).join(', '))),
+        shSub([displayConfigPath(data.meta?.config_path), red && `${red} redacted`].filter(Boolean).join(', '))),
       seg, banner, body, h('div.sheet-foot', btn('text', 'Close', () => closeSheet()), save));
     };
     draw();
@@ -732,7 +741,7 @@ function renderSettings() {
         const r = await passkey.register(passkey.deviceName());
         if (r.ok) (S.passkeys++, snack('Passkey added'));
         else if (!r.cancelled) snack(r.exists ? 'Passkey already exists' : "Couldn't add passkey");
-      }, false),
+      }),
       opt(ICON.key, 'Secrets', openSecretsSheet),
     ]),
     S.auth && grp(null, [opt(ICON.logout, 'Log out', () => confirmPost(
@@ -767,23 +776,22 @@ function renderDrawer() {
     }, ic, h('span.lbl', label),
     badge > 0 && h(`i.nbadge${attn ? '.attn' : ''}`, onBadge(badge)), trail,
   );
-  const subItem = (ic, label, { on = false, run, unread = false }) => button(
-    `dsub sl${on ? ' on' : ''}${unread ? ' unread' : ''}`, {
-      'aria-current': on ? 'page' : undefined, onClick: () => pick(run),
-    }, ic, h('span.lbl', label),
-  );
   const tabItem = (ic, label, tab, extra = {}) => item(ic, label, {
     on: S.tab === tab && !open, run: () => goTab(tab), ...extra,
   });
+  const section = (title, count, tab, active) => h('div.dsec',
+    h('span.dsec-title', title),
+    button(`dsec-act sl${active ? ' on' : ''}`, {
+      'aria-label': `Open all ${title.toLowerCase()}`,
+      onClick: () => pick(() => goTab(tab)),
+    }, h('span', onBadge(count)), svg(ICON.chev, 16)));
 
   const liveThreads = S.threads.filter((t) => !t.archived);
-  const projUnread = liveThreads.reduce((a, t) => a + Number(t.unread || t.attn || 0), 0);
   const topProjects = [...liveThreads].sort((a, b) => {
     const au = Number(a.unread || a.attn || 0) > 0 ? 1 : 0;
     const bu = Number(b.unread || b.attn || 0) > 0 ? 1 : 0;
     return bu - au || Number(b.updated || b.since || b.t || 0) - Number(a.updated || a.since || a.t || 0);
   }).slice(0, 3);
-  const topProjIds = new Set(topProjects.map((t) => t.id));
 
   const liveWorkers = S.workers.filter((w) => !w.archived && w.state !== 'released');
   const activeAgents = [
@@ -806,7 +814,6 @@ function renderDrawer() {
   const agentsAsking = activeAgents.filter((a) => a.ask).length;
   const agentsActive = activeAgents.length;
   const topAgents = activeAgents.slice(0, 3);
-  const topAgentKeys = new Set(topAgents.map((a) => `${a.kind}:${a.id}`));
   const openKey = open ? `${open.kind}:${open.id}` : '';
   const liveTasks = (S.tasks || []).filter((t) => !isDone(t));
   const taskAsks = liveTasks.filter((t) => ['asks', 'review'].includes(stOf(t))
@@ -815,31 +822,24 @@ function renderDrawer() {
 
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
-    tabItem(svg(ICON.thread, 24), 'Projects', 'threads', {
-      on: (S.tab === 'threads' && !open) || open?.kind === 'draft'
-        || (open?.kind === 'thread' && !topProjIds.has(open.id)),
-      badge: projUnread,
-      trail: !projUnread && liveThreads.length > 0 && h('time', String(liveThreads.length)),
-    }),
-    ...topProjects.map((t) => subItem(
-      svg(ICON.thread, 15),
-      t.name || t.id,
-      {
-        on: open?.kind === 'thread' && open.id === t.id, run: () => openThread(t.id),
-        unread: Number(t.unread || t.attn || 0) > 0,
-      },
-    )),
-    tabItem(svg(ICON.agents, 24), 'Agents', 'agents', {
-      on: (S.tab === 'agents' && !open)
-        || ((open?.kind === 'worker' || open?.kind === 'session') && !topAgentKeys.has(openKey)),
-      badge: agentsAsking,
-      attn: agentsAsking > 0,
-      trail: !agentsAsking && agentsActive > 0 && h('time', String(agentsActive)),
-    }),
-    ...topAgents.map((a) => subItem(
-      svg(a.ask ? ICON.ask : ICON.agents, 15, a.ask ? 'ask' : 'work'),
+    section('Projects', liveThreads.length, 'threads',
+      (S.tab === 'threads' && !open) || open?.kind === 'draft'),
+    ...topProjects.map((t) => item(svg(ICON.thread, 20), t.name || t.id, {
+      on: open?.kind === 'thread' && open.id === t.id,
+      cls: `rail-sub${Number(t.unread || t.attn || 0) > 0 ? ' unread' : ''}`,
+      badge: Number(t.unread || t.attn || 0),
+      run: () => openThread(t.id),
+    })),
+    section('Agents', agentsActive, 'agents', S.tab === 'agents' && !open),
+    ...topAgents.map((a) => item(
+      svg(a.ask ? ICON.ask : ICON.agents, 20, a.ask ? 'ask' : 'work'),
       a.name,
-      { on: openKey === `${a.kind}:${a.id}`, run: a.run },
+      {
+        on: openKey === `${a.kind}:${a.id}`, cls: 'rail-sub',
+        badge: a.ask ? 1 : 0, attn: a.ask,
+        trail: !a.ask && h('time', relTime(a.ts)),
+        run: a.run,
+      },
     )),
     tabItem(svg(ICON.tasks, 24), 'Tasks', 'tasks', {
       badge: taskAsks,

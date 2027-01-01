@@ -483,7 +483,7 @@ data class PressSpec(val label: String, val onClick: () -> Unit, val icon: Image
 
 /** Two or more buttons whose widths and corners morph together while one is pressed. */
 @Composable
-fun PressButtonGroup(specs: List<PressSpec>, modifier: Modifier = Modifier, gap: Dp = 8.dp) {
+fun PressButtonGroup(specs: List<PressSpec>, modifier: Modifier = Modifier, gap: Dp = 2.dp) {
   val sources = remember(specs.size) { List(specs.size) { MutableInteractionSource() } }
   val downs = sources.map { it.collectIsPressedAsState().value }
   val still = reducedMotion()
@@ -1151,8 +1151,10 @@ fun Loader(size: Dp = 48.dp, contained: Boolean = true, color: Color = Colors.pr
   val activeColor = if (contained && color == Colors.primary) Colors.onPrimaryContainer else color
   val flow = remember { Animatable(0f) }
   LaunchedEffect(active) {
-    if (active) flow.animateTo(LOADER_SHAPES.size.toFloat(), tween(2200, easing = LinearEasing))
-    else flow.snapTo(0f)
+    if (active) {
+      flow.animateTo(LOADER_SHAPES.size.toFloat(), tween(2200, easing = LinearEasing))
+      flow.snapTo(0f)
+    } else flow.snapTo(0f)
   }
   val progress = flow.value
   val deg = if (LOADER_SHAPES.isEmpty()) 0f else progress / LOADER_SHAPES.size * 720f

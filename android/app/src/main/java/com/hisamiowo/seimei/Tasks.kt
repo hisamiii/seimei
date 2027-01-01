@@ -568,22 +568,17 @@ private fun Tick(vm: Seimei, t: Task, modifier: Modifier) {
 
 @Composable
 private fun StepBar(t: Task) {
+  if (t.steps.isEmpty()) return
   val track = Tk.containerHighest
   Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
     val bar = Modifier.weight(1f).height(6.dp)
-    if (t.steps.isEmpty())
-      LinearProgressIndicator(progress = { 0.35f }, color = Colors.primary, trackColor = track,
-        strokeCap = StrokeCap.Round, gapSize = 4.dp, modifier = bar
-      )
-    else {
-      LinearProgressIndicator(progress = { (t.stepsDone.toFloat() / t.steps.size).coerceIn(0.06f, 1f) },
-        color = Colors.primary, trackColor = track, strokeCap = StrokeCap.Round, gapSize = 4.dp, modifier = bar
-      )
-      Spacer(Modifier.width(12.dp))
-      Text("${t.stepsDone} of ${t.steps.size}", style = Type.labelMedium.copy(fontFeatureSettings = "tnum"),
-        color = Palette.text3
-      )
-    }
+    LinearProgressIndicator(progress = { (t.stepsDone.toFloat() / t.steps.size).coerceIn(0.06f, 1f) },
+      color = Colors.primary, trackColor = track, strokeCap = StrokeCap.Round, gapSize = 4.dp, modifier = bar
+    )
+    Spacer(Modifier.width(12.dp))
+    Text("${t.stepsDone} of ${t.steps.size}", style = Type.labelMedium.copy(fontFeatureSettings = "tnum"),
+      color = Palette.text3
+    )
   }
 }
 

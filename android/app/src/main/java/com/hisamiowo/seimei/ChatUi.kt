@@ -889,7 +889,7 @@ fun LivePill(a: Item.Activity, vm: Seimei, live: JSONObject, open: Boolean, togg
           Modifier.fillMaxWidth()
             .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Colors.surface)
+            .background(Colors.surfaceContainerLowest)
             .sideScroll(rememberScrollState())
             .padding(horizontal = 10.dp, vertical = 7.dp)
       )
@@ -1145,7 +1145,7 @@ fun WorkerCard(w: Item.Worker, vm: Seimei) {
         if (w.text.isNotEmpty())
           Clipped(w.key, RoundedCornerShape(16.dp), Colors.surfaceContainer) { Md(w.text, 14, Colors.onSurface) }
       }
-    else -> QuestionCard(w, open) { vm.workerSettle(w.worker) }
+    else -> QuestionCard(w, open)
   }
 }
 
@@ -1183,10 +1183,10 @@ fun Clipped(key: String, shape: Shape, bg: Color, content: @Composable () -> Uni
 }
 
 @Composable
-fun QuestionCard(w: Item.Worker, open: () -> Unit, settle: () -> Unit) {
+fun QuestionCard(w: Item.Worker, open: () -> Unit) {
   val t = Tk
   val asked = w.settled != null
-  Card(bg = if (asked) Colors.surfaceContainer else t.warnContainer, onClick = open) {
+  Card(bg = if (asked) Colors.surfaceContainer else t.warnContainer) {
     Row(verticalAlignment = Alignment.CenterVertically) {
       ShapeTile(w.name, 40.dp, if (asked) Colors.surfaceContainerHighest else t.warn) {
         Icon(Icons.question, null, Modifier.size(22.dp), tint = if (asked) Palette.text3 else t.onWarn)
@@ -1197,10 +1197,6 @@ fun QuestionCard(w: Item.Worker, open: () -> Unit, settle: () -> Unit) {
       )
       val settled = w.settled
       if (settled != null) Text(settled, style = Type.labelMedium, color = Palette.text3)
-      else
-        IconButton(settle, Modifier.size(48.dp).offset(x = 8.dp)) {
-          Icon(Icons.check, "Mark done", Modifier.size(20.dp), tint = t.onWarnContainer.copy(alpha = .7f))
-        }
     }
     if (w.text.isNotEmpty()) {
       if (asked) Box(Modifier.heightIn(max = 60.dp).clipToBounds()) { Md(w.text, 14, Palette.text3) }
@@ -1423,7 +1419,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         modifier =
           box
             .clip(RoundedCornerShape(12.dp))
-            .background(Colors.surface)
+            .background(Colors.surfaceContainerLowest)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .verticalScroll(rememberScrollState())
             .then(if (isDiff) Modifier.sideScroll(rememberScrollState()) else Modifier)
