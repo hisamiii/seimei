@@ -321,7 +321,7 @@ final class PairingTests: XCTestCase {
         let session = Stub.session(["/api/hello": (200, helloBody)])
         let info = try await Pairing(api: Api(server: server, session: session)).hello()
         XCTAssertEqual(info.brand, "Kuro Lab")
-        XCTAssertEqual(info.harnesses.defaultHarness, "acp:codex")
+        XCTAssertEqual(info.harnesses.defaultHarness, "codex")
         XCTAssertEqual(info.harnesses.threadHarness, "builtin")
         XCTAssertEqual(
             info.harnesses.modelsFor(harness: "builtin", model: "opus"),

@@ -199,6 +199,16 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(LiveActivityRoute.parse(URL(string: "SEIMEI://AGENTS")!), .agents)
         XCTAssertNil(LiveActivityRoute.parse(URL(string: "https://example.com/chat")!))
         XCTAssertNil(LiveActivityRoute.parse(URL(string: "seimei://unknown")!))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://")!), .chat(threadId: nil))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat")!), .chat(threadId: nil))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat?thread=338b0d0c")!), .chat(threadId: "338b0d0c"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat#thread=cba03419")!), .chat(threadId: "cba03419"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://thread/338b0d0c")!), .chat(threadId: "338b0d0c"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "SEIMEI://AGENTS")!), .agents)
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://tasks")!), .tasks)
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://watches")!), .watches)
+        XCTAssertNil(DeepLinkRoute.parse(URL(string: "https://example.com/chat")!))
+        XCTAssertNil(DeepLinkRoute.parse(URL(string: "seimei://unknown")!))
 
         let snap = LiveActivitySnapshot(
             title: "seimei", detail: "Running tests", runningCount: 2, needsApproval: false, approvalCount: 0,
@@ -314,7 +324,7 @@ final class LiveActivityTests: XCTestCase {
 
         let s2 = makeSession(pid: 502, name: "Fix island", status: "busy", project: "seimei", kind: "terminal", model: "agent-sonnet-4-6")
         let snap2 = try derive(LiveActivityInput(sessions: [s2]))
-        XCTAssertEqual(snap2.detail, "seimei \u{00B7} sonnet-4-6")
+        XCTAssertEqual(snap2.detail, "seimei, sonnet-4-6")
     }
 
     func testFromHistoryJSONExtractsActiveChatToolDetail() throws {

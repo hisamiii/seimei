@@ -34,6 +34,46 @@ public enum LiveActivityRoute: String, Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// App-wide `seimei://` deep-link target opened from notifications, widgets, or Live Activities.
+public enum DeepLinkRoute: Equatable, Hashable, Sendable {
+    case chat(threadId: String? = nil)
+    case agents
+    case tasks
+    case watches
+
+    public static func parse(_ url: URL) -> DeepLinkRoute? {
+        guard url.scheme?.lowercased() == "seimei" else { return nil }
+        let host = (url.host ?? "").lowercased()
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryThread = components?.queryItems?
+            .first(where: { $0.name == "thread" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fragmentThread: String? = {
+            guard let frag = components?.fragment, frag.hasPrefix("thread=") else { return nil }
+            let raw = String(frag.dropFirst("thread=".count))
+            return (raw.removingPercentEncoding ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        let threadParam = [queryThread, fragmentThread].compactMap { $0 }.first(where: { !$0.isEmpty })
+        switch host {
+        case "", "chat":
+            return .chat(threadId: threadParam)
+        case "thread":
+            let pathId = url.pathComponents.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tid = [pathId, threadParam].compactMap { $0 }.first(where: { !$0.isEmpty })
+            return .chat(threadId: tid)
+        case "agents":
+            return .agents
+        case "tasks":
+            return .tasks
+        case "watches":
+            return .watches
+        default:
+            return nil
+        }
+    }
+}
+
 /// Compact per-task row shown in the expanded Dynamic Island and Lock Screen banner.
 public struct LiveActivityTaskItem: Identifiable, Equatable, Hashable, Codable, Sendable {
     public let id, name, detail: String
@@ -548,7 +588,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
 
             let allNames = runningWorkers.map(\.name) + runningSessions.map(\.name) + runningThreads.map(\.name)
             let route: LiveActivityRoute = agentRunningCount > 0 ? .agents : .chat
-            let title = agentRunningCount > 0 ? "\(runningCount) agents running" : "\(runningCount) threads running"
+            let title = agentRunningCount > 0 ? "\(runningCount) agents running" : "\(runningCount) projects running"
             return snap(title, summarizeNames(allNames), route: route)
         }
 
@@ -809,7 +849,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         if !session.doing.isEmpty { return session.doing }
         let project = (!session.project.isEmpty && session.project != session.name) ? session.project : ""
         let model = shortModelName(session.model)
-        if !project.isEmpty && !model.isEmpty { return "\(project) \u{00B7} \(model)" }
+        if !project.isEmpty && !model.isEmpty { return "\(project), \(model)" }
         return firstNonEmpty([project, model, session.line, "Running\u{2026}"])
     }
 

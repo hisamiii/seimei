@@ -245,7 +245,7 @@ final class ChatTests: XCTestCase {
         log.add(["id": 3, "type": "tool", "tool_id": "t2", "name": "Bash", "summary": "swift test"])
         log.add(["id": 4, "type": "tool_result", "tool_id": "t2", "error": false, "text": "ok"])
         if case .activity(_, let steps) = log.items.first {
-            XCTAssertEqual(activitySummary(steps: steps), "Read a file, ran a command")
+            XCTAssertEqual(activitySummary(steps: steps), "2 tools")
         } else {
             XCTFail("Expected activity item")
         }
@@ -552,7 +552,7 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(doingPhrase("mcp__seimei__show_artifact"), "Showing an artifact")
 
         let th = ThreadInfo(json: ["id": "t7", "name": "side", "state": "idle", "model": "gpt-5.3-codex", "harness": "acp:codex"])
-        XCTAssertEqual(th?.harness, "acp:codex")
+        XCTAssertEqual(th?.harness, "codex")
     }
 
     // MARK: - v0.3.2 parity
@@ -571,56 +571,66 @@ final class ChatTests: XCTestCase {
         XCTAssertTrue(dayKeys[0].contains("-"))
     }
 
-    func testPeerMessageRendersAsHop() {
+    func testPeerMessageCollapsesIntoActivityPill() {
         let log = ChatLog(lane: "c")
         log.add([
             "id": 1, "type": "peer_message", "from_worker": "w1", "from_name": "scout",
             "to_worker": "w2", "to_name": "builder", "text": "go ahead", "t": 1_700_000_000.0,
         ])
-        XCTAssertEqual(log.items.count, 2) // day + hop
-        if case .hop(_, let from, let to, let text, _, let isChannel, _, _, _, _) = log.items[1] {
-            XCTAssertEqual(from, "scout")
-            XCTAssertEqual(to, "builder")
-            XCTAssertEqual(text, "go ahead")
-            XCTAssertFalse(isChannel)
-        } else {
-            XCTFail("Expected hop item")
+        XCTAssertEqual(log.items.count, 2) // day + activity
+        guard case .activity(_, let steps) = log.items[1], case .hop(let from, let to, let text, let isChannel) = steps.first else {
+            return XCTFail("Expected hop step in activity pill")
         }
+        XCTAssertEqual(from, "scout")
+        XCTAssertEqual(to, "builder")
+        XCTAssertEqual(text, "go ahead")
+        XCTAssertFalse(isChannel)
+        XCTAssertEqual(activitySummary(steps: steps), "1 handoff")
     }
 
-    func testChannelMessageRendersAsHop() {
+    func testChannelMessageCollapsesIntoActivityPill() {
         let log = ChatLog(lane: "c")
         log.add([
             "id": 1, "type": "channel_message", "from_worker": "w1", "from_name": "scout",
             "channel": "dev", "text": "standup", "recipients": ["w2", "w3"],
             "hop": 1, "cap": 3, "t": 1_700_000_000.0,
         ])
-        if case .hop(_, let from, let to, let text, let channel, let isChannel, let recipients, let hop, let cap, _) = log.items[1] {
-            XCTAssertEqual(from, "scout")
-            XCTAssertEqual(to, "#dev")
-            XCTAssertEqual(text, "standup")
-            XCTAssertEqual(channel, "dev")
-            XCTAssertTrue(isChannel)
-            XCTAssertEqual(recipients, ["w2", "w3"])
-            XCTAssertEqual(hop, 1)
-            XCTAssertEqual(cap, 3)
-        } else {
-            XCTFail("Expected hop item")
+        guard case .activity(_, let steps) = log.items[1], case .hop(let from, let to, let text, let isChannel) = steps.first else {
+            return XCTFail("Expected hop step")
         }
+        XCTAssertEqual(from, "scout")
+        XCTAssertEqual(to, "#dev")
+        XCTAssertEqual(text, "standup")
+        XCTAssertTrue(isChannel)
     }
 
-    func testFromWorkerUserMessageRendersAsHop() {
+    func testFromWorkerUserMessageCollapsesIntoActivityPill() {
         let log = ChatLog(lane: "c")
         log.add([
             "id": 1, "type": "user", "from_worker": "w1", "from_name": "scout",
             "text": "[from peer scout]\nhello there", "t": 1_700_000_000.0,
         ])
-        if case .hop(_, let from, _, let text, _, _, _, _, _, _) = log.items[1] {
-            XCTAssertEqual(from, "scout")
-            XCTAssertEqual(text, "hello there")
-        } else {
-            XCTFail("Expected hop item for from_worker user message")
+        guard case .activity(_, let steps) = log.items[1], case .hop(let from, _, let text, _) = steps.first else {
+            return XCTFail("Expected hop step for from_worker user message")
         }
+        XCTAssertEqual(from, "scout")
+        XCTAssertEqual(text, "hello there")
+    }
+
+    func testContiguousToolsThoughtsButWorkersAndHopsCollapseIntoOnePill() {
+        let log = ChatLog(lane: "c")
+        log.add(["id": 1, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "a.swift", "t": 1_700_000_000.0])
+        log.add(["id": 2, "type": "tool_result", "tool_id": "t1", "text": "ok", "error": false, "t": 1_700_000_001.0])
+        log.add(["id": 3, "type": "update", "text": "checking", "t": 1_700_000_002.0])
+        log.add(["id": 4, "type": "worker", "worker": "w1", "name": "builder", "event": "done", "text": "built", "t": 1_700_000_003.0])
+        log.add(["id": 5, "type": "peer_message", "from_worker": "w1", "from_name": "builder", "to_worker": "w2", "to_name": "reviewer", "text": "done", "t": 1_700_000_004.0])
+        let activities = log.items.compactMap { item -> [ActivityStep]? in
+            if case .activity(_, let steps) = item { return steps }
+            return nil
+        }
+        XCTAssertEqual(activities.count, 1)
+        XCTAssertEqual(activities.first?.count, 4)
+        XCTAssertEqual(activities.first.map(activitySummary(steps:)), "1 agent finished, 1 tool, 1 handoff")
     }
 
     func testStripPeerHeader() {

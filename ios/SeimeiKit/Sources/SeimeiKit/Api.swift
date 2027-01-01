@@ -46,18 +46,81 @@ public struct Post {
     }
 }
 
+/// The v1.0 `POST /api/send` payload: text, images, files, cid, and optional reply only.
+public enum SendPayload {
+    public static let path = "api/send"
+
+    public static func body(
+        text: String, images: [[String: String]] = [], files: [String] = [], cid: String, reply: Int64? = nil
+    ) -> [String: Any] {
+        var out: [String: Any] = ["text": text, "images": images, "files": files, "cid": cid]
+        if let reply, reply > 0 { out["reply"] = reply }
+        return out
+    }
+}
+
+/// Conditional GET cache keyed by server, credentials, and path; stores weak ETags and bodies.
+public final class ETagStore: @unchecked Sendable {
+    public static let shared = ETagStore()
+
+    private struct Entry {
+        let etag: String
+        let data: Data
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    public init() {}
+
+    func etag(for key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]?.etag
+    }
+
+    func data(for key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]?.data
+    }
+
+    func store(key: String, etag: String, data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[key] = Entry(etag: etag, data: data)
+    }
+
+    func remove(key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeValue(forKey: key)
+    }
+
+    public func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
+    }
+}
+
 /// The server's HTTP API as the app calls it: JSON both ways, with the bearer token or page session cookie once logged in.
 public struct Api {
     public let server: String
     public let token: String?
     public let cookie: String?
     let session: URLSession
+    let etags: ETagStore
 
-    public init(server: String, token: String? = nil, cookie: String? = nil, session: URLSession) {
+    public init(
+        server: String, token: String? = nil, cookie: String? = nil,
+        session: URLSession, etags: ETagStore = .shared
+    ) {
         self.server = server
         self.token = token
         self.cookie = cookie
         self.session = session
+        self.etags = etags
     }
 
     public func get(_ path: String) async throws -> [String: Any] {
@@ -79,6 +142,25 @@ public struct Api {
         guard (200..<300).contains(http.statusCode) else { throw ApiError.of(status: http.statusCode, body: data) }
         guard let raw = try? JSONSerialization.jsonObject(with: data) else { throw ApiError.badAnswer }
         return SlashCommand.list(from: raw)
+    }
+
+    /// Fetches declarative plugin panels (`GET /api/panels`).
+    public func panels() async throws -> [Panel] {
+        Panel.list(from: try await get("api/panels"))
+    }
+
+    /// Fetches the v1.0 state snapshot (`GET /api/state`).
+    public func state() async throws -> [String: Any] {
+        try await get("api/state")
+    }
+
+    /// Invokes a declarative panel action (`POST /api/panels/{panel}/{action}`) with `{"id": ...}`.
+    public func panelAction(
+        panel: String, action: String, id: String, body: [String: Any] = [:]
+    ) async throws -> [String: Any] {
+        var payload = body
+        if payload["id"] == nil { payload["id"] = id }
+        return try await post("api/panels/\(Api.escape(panel))/\(Api.escape(action))", payload)
     }
 
     /// Fetches a UTF-8 text body (such as an HTML/SVG artifact from `api/artifacts/{id}`).
@@ -104,11 +186,22 @@ public struct Api {
         return (object, pair)
     }
 
-    /// Fetches raw bytes (an image, an uploaded file, or a host file via `/api/local`), throwing on non-2xx responses.
+    /// Fetches raw bytes (an image, an uploaded file, or a host file via `/api/local`).
+    /// Sends `If-None-Match` when a weak ETag is cached and serves the cached bytes on `304`.
     public func bytes(_ path: String) async throws -> (Data, HTTPURLResponse) {
-        let request = try buildRequest(path, method: "GET", timeout: 60)
+        var request = try buildRequest(path, method: "GET", timeout: 60)
+        let key = cacheKey(path, method: "GET")
+        if let etag = etags.etag(for: key) {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
         let (data, http) = try await sendRaw(request)
+        if http.statusCode == 304, let cached = etags.data(for: key) {
+            return (cached, http)
+        }
         guard (200..<300).contains(http.statusCode) else { throw ApiError.of(status: http.statusCode, body: data) }
+        if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+            etags.store(key: key, etag: etag, data: data)
+        }
         return (data, http)
     }
 
@@ -133,7 +226,7 @@ public struct Api {
         onEvent: @Sendable ([String: Any]) async -> Void
     ) async throws {
         // Server sends a ping every 15s; 45s detects a silent half-open TCP drop quickly.
-        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
+        var request = try buildRequest(Api.streamPath(after: after), method: "GET", timeout: 45)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
         let (bytes, response) = try await session.bytes(for: request)
@@ -173,6 +266,25 @@ public struct Api {
         segment.addingPercentEncoding(withAllowedCharacters: unreserved) ?? segment
     }
 
+    /// SSE stream path with the v1.0 `cap=250` replay cap and 45s server ping.
+    public static func streamPath(after: Int64) -> String {
+        "api/stream?after=\(after)&ping=45&cap=250"
+    }
+
+    /// Relative `/api/local` path; raw image thumbnails request `w=thumb` like `/api/files/{f}`.
+    public static func localPath(_ path: String, raw: Bool = true, thumb: Bool = false, download: Bool = false) -> String {
+        var out = "api/local?path=" + Api.escape(path)
+        if raw { out += "&raw=1" }
+        if thumb && raw && !download { out += "&w=thumb" }
+        if download { out += "&download=1" }
+        return out
+    }
+
+    /// Relative image path for `/api/files/{f}`, optionally a thumbnail.
+    public static func filePath(_ file: String, thumb: Bool = false) -> String {
+        "api/files/" + Api.escape(file) + (thumb ? "?w=thumb" : "")
+    }
+
     private static let unreserved = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
@@ -194,17 +306,40 @@ public struct Api {
 
     private func call(_ path: String, method: String, body: [String: Any]?) async throws -> [String: Any] {
         var request = try buildRequest(path, method: method, timeout: 30)
+        let isGet = method == "GET"
+        let key = cacheKey(path, method: method)
+        if isGet, let etag = etags.etag(for: key) {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
         if let body {
             // The server takes only JSON in a POST, an empty body included.
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (status, data) = try await send(request)
+        let (data, http) = try await sendRaw(request)
+        let status = http.statusCode
+        if isGet, status == 304, let cached = etags.data(for: key) {
+            guard let object = try? JSONSerialization.jsonObject(with: cached) as? [String: Any] else {
+                throw ApiError.badAnswer
+            }
+            return object
+        }
         guard (200..<300).contains(status) else { throw ApiError.of(status: status, body: data) }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw ApiError.badAnswer
         }
+        if isGet {
+            if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                etags.store(key: key, etag: etag, data: data)
+            } else {
+                etags.remove(key: key)
+            }
+        }
         return object
+    }
+
+    private func cacheKey(_ path: String, method: String) -> String {
+        "\(method)|\(server)|\(token ?? "")|\(cookie ?? "")|\(path)"
     }
 
     private func send(_ request: URLRequest) async throws -> (Int, Data) {

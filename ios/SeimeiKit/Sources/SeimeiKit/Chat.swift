@@ -140,10 +140,12 @@ public struct ToolCall: Identifiable, Equatable, Sendable {
     public let command: String
 }
 
-/// One step inside an activity group: a tool call or a thinking/update block.
+/// One step inside a collapsed activity pill: tool, thought, worker, or handoff.
 public enum ActivityStep: Equatable, Sendable {
     case tool(ToolCall)
     case thought(String)
+    case worker(event: String, name: String, worker: String, text: String)
+    case hop(from: String, to: String, text: String, isChannel: Bool)
 }
 
 /// What the next message answers: an event id, its preview text, and its lane.
@@ -179,11 +181,6 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     case shown(key: String, file: String, caption: String, w: Int, h: Int, from: String, worker: String)
     case sent(key: String, file: FileRef, caption: String, t: Double, from: String, worker: String)
     case artifact(key: String, artifact: ArtifactRef, t: Double, from: String, worker: String)
-    case hop(
-        key: String, from: String, to: String, text: String,
-        channel: String, isChannel: Bool,
-        recipients: [String], hop: Int, cap: Int, rotated: Bool
-    )
 
     public var id: String {
         switch self {
@@ -197,8 +194,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
              .approval(let k, _, _, _, _, _, _, _, _, _, _, _, _),
              .shown(let k, _, _, _, _, _, _),
              .sent(let k, _, _, _, _, _),
-             .artifact(let k, _, _, _, _),
-             .hop(let k, _, _, _, _, _, _, _, _, _):
+             .artifact(let k, _, _, _, _):
             return k
         }
     }
@@ -315,6 +311,7 @@ func computeContextPercent(context: Int?, contextCap: String, tokens: Int64) -> 
 /// Summary of a shikigami worker from `api/workers` or SSE `workers`.
 public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable, Decodable {
     public let id, name, state, model, effort, mode, harness, cwd, project, task, summary, question, doing, contextCap: String
+    public let workspaceId, workspaceName: String
     public let created, updated: Double
     public let tokens: Int64
     public var context: Int?
@@ -331,8 +328,9 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable, Decodable
         self.id = id
         name = c.str("name", or: id)
         state = c.str("state"); model = c.str("model"); effort = c.str("effort")
-        mode = c.str("mode"); harness = c.str("harness"); cwd = c.str("cwd")
+        mode = c.str("mode"); harness = canonicalHarnessId(c.str("harness")); cwd = c.str("cwd")
         project = c.str("project", or: cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
+        workspaceId = c.str("workspace_id"); workspaceName = c.str("workspace_name")
         let rawTask = c.str("task")
         if !rawTask.isEmpty { task = rawTask }
         else if let nowC = try? c.nestedContainer(keyedBy: AnyKey.self, forKey: AnyKey("now")) { task = nowC.str("title") }
@@ -418,7 +416,7 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable, Decodable
         let cnt = c.optFlag("unread").map { $0 ? 1 : 0 } ?? max(0, Int(c.i64("unread")))
         unreadCount = cnt; unread = cnt > 0
         sent = Int(c.i64("sent")); shikigami = c.str("shikigami"); archived = c.flag("archived")
-        model = c.str("model"); harness = c.str("harness")
+        model = c.str("model"); harness = canonicalHarnessId(c.str("harness"))
         created = c.dbl("created"); updated = c.dbl("updated"); tokens = c.i64("tokens")
         contextCap = c.str("context_cap"); context = c.ctxPct(); last = c.str("last"); doing = c.doing()
     }
@@ -426,6 +424,22 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable, Decodable
     public init?(json: [String: Any]) {
         guard let v = decodeDict(Self.self, from: json) else { return nil }
         self = v
+    }
+
+    /// Decodes `thread` or legacy `workspace` rows from start, detail, and fork responses.
+    public static func row(from response: [String: Any]) -> ThreadInfo? {
+        if let row = response["thread"] as? [String: Any], let parsed = ThreadInfo(json: row) { return parsed }
+        if let row = response["workspace"] as? [String: Any], let parsed = ThreadInfo(json: row) { return parsed }
+        return ThreadInfo(json: response)
+    }
+
+    /// Decodes the v1.0 Projects list from `threads`, `workspaces`, or the SSE `list`.
+    public static func list(from response: [String: Any]) -> [ThreadInfo] {
+        let rows = (response["threads"] as? [[String: Any]])
+            ?? (response["workspaces"] as? [[String: Any]])
+            ?? (response["list"] as? [[String: Any]])
+            ?? []
+        return rows.compactMap(ThreadInfo.init)
     }
 }
 
@@ -570,7 +584,7 @@ public struct SearchHit: Identifiable, Equatable, Sendable, Decodable {
     public let parts: [String]
 
     public var isUser: Bool { type == "user" || (type == "voice" && who == "user") }
-    public var tag: String { place == "thread" ? "Side thread" : (place == "worker" ? "Shikigami" : (lane == "t" ? "Trajectory" : "")) }
+    public var tag: String { place == "thread" ? "Project" : (place == "worker" ? "Agent" : (lane == "t" ? "Trajectory" : "")) }
     public var text: String { parts.joined() }
 
     public init(from d: Decoder) throws {
@@ -595,15 +609,31 @@ public struct WatchRule: Identifiable, Equatable, Sendable, Decodable {
     public let at: Double
     public let running: Bool
 
+    public init(id: String, group: String, title: String, sub: String, at: Double, every: String, running: Bool) {
+        self.id = id; self.group = group; self.title = title; self.sub = sub
+        self.at = at; self.every = every; self.running = running
+    }
+
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: AnyKey.self)
-        id = c.str("id"); guard !id.isEmpty else { throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing id")) }
-        group = c.str("group", or: c.str("trigger", or: "ping"))
-        title = c.str("title"); sub = c.str("sub", or: c.str("target"))
-        at = c.dbl("at"); every = c.str("every"); running = c.flag("running")
+        let id = c.str("id")
+        guard !id.isEmpty else { throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing id")) }
+        let group = c.str("group", or: c.str("trigger", or: "ping"))
+        let title = c.str("title"), sub = c.str("sub", or: c.str("target"))
+        self.init(id: id, group: group, title: title, sub: sub, at: c.dbl("at"), every: c.str("every"), running: c.flag("running"))
     }
 
     public init?(json: [String: Any]) { guard let v = decodeDict(Self.self, from: json) else { return nil }; self = v }
+
+    public init(panelItem item: PanelItem, group: String) {
+        let runningMeta = item.meta["running"].map { $0 == "1" || $0.lowercased() == "true" }
+        self.init(
+            id: item.id, group: item.meta["group"].flatMap { $0.isEmpty ? nil : $0 } ?? group,
+            title: item.title, sub: item.subtitle ?? "",
+            at: Double(item.meta["at"] ?? "") ?? 0, every: item.meta["every"] ?? "",
+            running: runningMeta ?? (item.active ?? false)
+        )
+    }
 }
 
 /// One stored secret's metadata from `api/secrets` (never its value).
@@ -903,6 +933,28 @@ public final class ChatLog {
         items[idx] = .fold(key: fKey, text: shown.joined(separator: ", ") + suffix, goto: goto)
     }
 
+    private static func isRunEvent(_ ev: [String: Any]) -> Bool {
+        switch jsonStr(ev, "type") {
+        case "tool", "tool_result", "update", "reasoning", "peer_message", "channel_message":
+            return true
+        case "worker":
+            let event = jsonStr(ev, "event")
+            return event != "asking" && event != "cohort_settled"
+        case "user":
+            return !jsonStr(ev, "from_worker").isEmpty
+        default:
+            return false
+        }
+    }
+
+    private func appendStep(_ step: ActivityStep, key: String) {
+        if let idx = activityIndex, case .activity(let k, let steps) = items[idx] {
+            items[idx] = .activity(key: k, steps: steps + [step])
+        } else {
+            activityIndex = put(.activity(key: key, steps: [step]))
+        }
+    }
+
     public func add(_ ev: [String: Any]) {
         let type = jsonStr(ev, "type")
         if type == "voice" {
@@ -930,6 +982,7 @@ public final class ChatLog {
                 by: jsonStr(ev, "by")
             )
             outcomes[aid] = done
+            activityIndex = nil
             let at = t > 0 ? t : Date().timeIntervalSince1970
             doneAt[aid] = at
             if card?.0 == aid { card = (aid, at) }
@@ -944,6 +997,7 @@ public final class ChatLog {
         }
 
         if type == "offer" {
+            activityIndex = nil
             let re = jsonInt64(ev, "re")
             if let idx = msgAt[re],
                case .msg(let k, let role, let txt, let imgs, let mt, let files, let anc, let rep, let th, let tn, let snd, _, let v, let loc) = items[idx] {
@@ -985,6 +1039,8 @@ public final class ChatLog {
             return
         }
 
+        let runType = ChatLog.isRunEvent(ev)
+
         if type == "tool" {
             let call = ToolCall(
                 id: jsonStr(ev, "tool_id"),
@@ -995,15 +1051,8 @@ public final class ChatLog {
                 out: "",
                 command: jsonStr(ev, "command")
             )
-            let step = ActivityStep.tool(call)
-            if let idx = activityIndex, case .activity(let k, let steps) = items[idx] {
-                items[idx] = .activity(key: k, steps: steps + [step])
-                tools[call.id] = idx
-            } else {
-                let idx = put(.activity(key: key, steps: [step]))
-                activityIndex = idx
-                tools[call.id] = idx
-            }
+            appendStep(.tool(call), key: key)
+            if let idx = activityIndex { tools[call.id] = idx }
             return
         }
 
@@ -1026,30 +1075,21 @@ public final class ChatLog {
         if type == "update" || type == "reasoning" {
             let text = jsonStr(ev, "text").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return }
-            let step = ActivityStep.thought(text)
-            if let idx = activityIndex, case .activity(let k, let steps) = items[idx] {
-                items[idx] = .activity(key: k, steps: steps + [step])
-            } else {
-                activityIndex = put(.activity(key: key, steps: [step]))
-            }
+            appendStep(.thought(text), key: key)
             return
         }
 
-        if hoistIdx == nil { activityIndex = nil }
+        if !runType { activityIndex = nil }
         let id = eventId
         if type == "voice_end" || type == "voice_summary" { return }
 
-        // A message from a peer worker or channel renders as a hop pill, not a chat bubble.
+        // A message from a peer worker or channel joins the activity pill with its text folded inside.
         if type == "user" && !jsonStr(ev, "from_worker").isEmpty {
             let ch = jsonStr(ev, "channel")
             let isChan = !ch.isEmpty
             let from = jsonStr(ev, "from_name").isEmpty ? jsonStr(ev, "from_worker") : jsonStr(ev, "from_name")
             let body = stripPeerHeader(jsonStr(ev, "text"))
-            put(.hop(
-                key: key, from: from, to: isChan ? "#\(ch)" : "peer", text: body,
-                channel: ch, isChannel: isChan,
-                recipients: [], hop: Int(jsonInt64(ev, "peer_hop")), cap: Int(jsonInt64(ev, "peer_cap")), rotated: false
-            ))
+            appendStep(.hop(from: from, to: isChan ? "#\(ch)" : "peer", text: body, isChannel: isChan), key: key)
             return
         }
 
@@ -1119,29 +1159,17 @@ public final class ChatLog {
         case "system":
             addNote(text: noteText(ev), level: jsonStr(ev, "level"), t: t, key: key)
         case "peer_message":
-            put(.hop(
-                key: key,
+            appendStep(.hop(
                 from: jsonStr(ev, "from_name").isEmpty ? jsonStr(ev, "from_worker") : jsonStr(ev, "from_name"),
                 to: jsonStr(ev, "to_name").isEmpty ? jsonStr(ev, "to_worker") : jsonStr(ev, "to_name"),
-                text: jsonStr(ev, "text"),
-                channel: jsonStr(ev, "channel"), isChannel: false,
-                recipients: [],
-                hop: Int(jsonInt64(ev, "hop")), cap: Int(jsonInt64(ev, "cap")),
-                rotated: (ev["rotated"] as? Bool) ?? false
-            ))
+                text: jsonStr(ev, "text"), isChannel: false
+            ), key: key)
         case "channel_message":
             let ch = jsonStr(ev, "channel")
-            let recs = ((ev["recipients"] as? [String]) ?? []).filter { !$0.isEmpty }
-            put(.hop(
-                key: key,
+            appendStep(.hop(
                 from: jsonStr(ev, "from_name").isEmpty ? jsonStr(ev, "from_worker") : jsonStr(ev, "from_name"),
-                to: "#\(ch)",
-                text: jsonStr(ev, "text"),
-                channel: ch, isChannel: true,
-                recipients: recs,
-                hop: Int(jsonInt64(ev, "hop")), cap: Int(jsonInt64(ev, "cap")),
-                rotated: false
-            ))
+                to: "#\(ch)", text: jsonStr(ev, "text"), isChannel: true
+            ), key: key)
         case "worker":
             let event = jsonStr(ev, "event")
             let wid = jsonStr(ev, "worker")
@@ -1158,17 +1186,23 @@ public final class ChatLog {
             }
             if event == "replied" || event == "settled" {
                 break
-            } else if ChatLog.workerCards.contains(event) {
-                if event == "asking" { asks.open[wid] = (self, items.count) }
+            } else if event == "asking" {
+                activityIndex = nil
+                asks.open[wid] = (self, items.count)
                 put(.worker(
                     key: key, event: event, name: jsonStr(ev, "name"), worker: wid,
                     text: jsonStr(ev, "text"), model: jsonStr(ev, "model"),
                     cwd: jsonStr(ev, "cwd"), effort: jsonStr(ev, "effort"), settled: nil
                 ))
                 lastSaid = "\(jsonStr(ev, "name")) \(ChatLog.endedVerbs[event] ?? event)"
+            } else if ChatLog.workerCards.contains(event) || event == "stopped" || event == "interrupted" {
+                appendStep(.worker(
+                    event: event, name: jsonStr(ev, "name"), worker: wid, text: jsonStr(ev, "text")
+                ), key: key)
             } else {
-                let what = event == "stopped" ? "was stopped" : "was interrupted by a restart"
-                put(.note(key: key, text: "\(jsonStr(ev, "name")) \(what)", level: "", count: 1, t: t))
+                appendStep(.worker(
+                    event: event, name: jsonStr(ev, "name"), worker: wid, text: jsonStr(ev, "text")
+                ), key: key)
             }
         case "image":
             put(.shown(
@@ -1516,24 +1550,30 @@ public func activitySummary(steps: [ActivityStep]) -> String {
         let base = doingPhrase(running.name)
         return running.summary.isEmpty ? "\(base)\u{2026}" : "\(base): \(running.summary)"
     }
-    guard !calls.isEmpty else { return "Thinking" }
-    var order: [String] = [], counts: [String: Int] = [:]
-    for c in calls {
-        let key: String
-        switch normalizeToolName(c.name) {
-        case "Edit", "Write", "MultiEdit", "NotebookEdit": key = "Edit"
-        case "Grep", "Glob": key = "Grep"
-        case "Agent", "Task": key = "Agent"
-        case "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet": key = "TodoWrite"
-        default: key = c.name
+    var done = 0, failed = 0, started = 0, tools = 0, hops = 0, thoughts = 0
+    for step in steps {
+        switch step {
+        case .tool: tools += 1
+        case .thought: thoughts += 1
+        case .hop: hops += 1
+        case .worker(let event, _, _, _):
+            switch event {
+            case "done": done += 1
+            case "failed": failed += 1
+            case "summoned": started += 1
+            default: break
+            }
         }
-        if counts[key] == nil { order.append(key) }
-        counts[key, default: 0] += 1
     }
-    var joined = order.prefix(3).map { toolPhrase($0, count: counts[$0] ?? 1) }.joined(separator: ", ")
-    if order.count > 3 { joined += ", and more" }
-    guard let first = joined.first else { return "Activity" }
-    return first.uppercased() + joined.dropFirst()
+    func count(_ n: Int, _ one: String, _ many: String) -> String { "\(n) \(n == 1 ? one : many)" }
+    var parts: [String] = []
+    if done > 0 { parts.append(count(done, "agent", "agents") + " finished") }
+    if failed > 0 { parts.append(count(failed, "agent", "agents") + " failed") }
+    if done == 0 && failed == 0 && started > 0 { parts.append(count(started, "agent", "agents") + " started") }
+    if tools > 0 { parts.append(count(tools, "tool", "tools")) }
+    if hops > 0 { parts.append(count(hops, "handoff", "handoffs")) }
+    if parts.isEmpty && thoughts > 0 { parts.append(count(thoughts, "thought", "thoughts")) }
+    return parts.isEmpty ? "Activity" : parts.joined(separator: ", ")
 }
 
 /// Formats a duration in seconds as "4s", "1m 42s", or "1h 5m".

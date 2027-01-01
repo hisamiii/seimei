@@ -19,107 +19,198 @@ public enum PairCode {
 public let defaultHarnessModels: [String] = ["opus", "sonnet", "haiku", "fable"]
 public let defaultHarnessEfforts: [String] = ["low", "medium", "high", "xhigh", "max"]
 
-/// Capabilities reported for one harness in `/api/hello` and `/api/history`.
-public struct HarnessCaps: Equatable, Sendable {
-    /// Nil when the server omitted `models` (use fallback); empty array means the harness has no selectable models.
-    public let models: [String]?
-    public let defaultModel: String
-    public let effort: Bool
-    public let efforts: [String]
+/// Canonical harness id: legacy `acp:<name>` values normalize to `<name>`.
+public func canonicalHarnessId(_ raw: String) -> String {
+    HarnessRegistry.canonicalId(raw)
+}
 
-    public init(models: [String]?, defaultModel: String = "", effort: Bool, efforts: [String]? = nil) {
-        self.models = models
-        self.defaultModel = defaultModel
+/// Capabilities reported for one harness by the v1.0 HarnessRegistry.
+public struct HarnessCapabilities: Equatable, Sendable {
+    public let effort, steer, compact, usage, account, resume: Bool
+
+    public init(
+        effort: Bool = false, steer: Bool = true, compact: Bool = false,
+        usage: Bool = true, account: Bool = false, resume: Bool = true
+    ) {
         self.effort = effort
-        self.efforts = efforts ?? (effort ? defaultHarnessEfforts : [])
+        self.steer = steer
+        self.compact = compact
+        self.usage = usage
+        self.account = account
+        self.resume = resume
     }
 }
 
-/// Parsed `harnesses` object from `/api/hello` or `/api/history` (`harnesses.{default,thread,list}`).
-public struct ParsedHarnesses: Equatable, Sendable {
-    public let map: [String: HarnessCaps]
+/// One harness entry from `harnesses.items` (preferred) or `harnesses.list`.
+public struct HarnessItem: Identifiable, Equatable, Sendable {
+    public let id, label, defaultModel, defaultEffort: String
+    public let models: [String]?
+    public let effort: Bool
+    public let efforts: [String]
+    public let capabilities: HarnessCapabilities
+
+    public init(
+        id: String = "", label: String? = nil, models: [String]? = nil, defaultModel: String = "",
+        effort: Bool = false, efforts: [String]? = nil, defaultEffort: String = "",
+        capabilities: HarnessCapabilities? = nil
+    ) {
+        self.id = id
+        let trimmedLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.label = trimmedLabel.isEmpty ? id : trimmedLabel
+        self.models = models
+        self.defaultModel = defaultModel
+        let caps = capabilities ?? HarnessCapabilities(effort: effort)
+        self.effort = caps.effort
+        self.efforts = efforts ?? (caps.effort ? defaultHarnessEfforts : [])
+        self.defaultEffort = defaultEffort
+        self.capabilities = caps
+    }
+}
+
+public typealias HarnessCaps = HarnessItem
+
+/// Parsed `harnesses` object from `/api/hello`, `/api/state`, or `/api/history`.
+/// Prefers the ordered v1.0 `items` array and falls back to the legacy `list` array or map.
+public struct HarnessRegistry: Equatable, Sendable {
+    public let items: [HarnessItem]
+    public let map: [String: HarnessItem]
     public let defaultHarness: String
     public let threadHarness: String
 
-    public static let empty = ParsedHarnesses(map: [:], defaultHarness: "", threadHarness: "")
+    public static let empty = HarnessRegistry(items: [], defaultHarness: "", threadHarness: "")
+
+    public init(items: [HarnessItem], defaultHarness: String, threadHarness: String? = nil) {
+        self.items = items
+        var built: [String: HarnessItem] = [:]
+        for item in items { built[item.id] = item }
+        self.map = built
+        let def = Self.canonicalId(defaultHarness)
+        self.defaultHarness = def.isEmpty ? (items.first?.id ?? "") : def
+        let thread = Self.canonicalId(threadHarness ?? "")
+        self.threadHarness = thread.isEmpty ? self.defaultHarness : thread
+    }
 
     public init(map: [String: HarnessCaps], defaultHarness: String, threadHarness: String? = nil) {
-        self.map = map
-        self.defaultHarness = defaultHarness
-        self.threadHarness = (threadHarness?.isEmpty == false) ? threadHarness! : defaultHarness
+        let items = map.map { key, value -> HarnessItem in
+            let id = Self.canonicalId(key)
+            guard value.id != id else { return value }
+            return HarnessItem(
+                id: id, label: value.label, models: value.models, defaultModel: value.defaultModel,
+                effort: value.effort, efforts: value.efforts, defaultEffort: value.defaultEffort,
+                capabilities: value.capabilities
+            )
+        }.sorted { $0.id < $1.id }
+        self.init(items: items, defaultHarness: defaultHarness, threadHarness: threadHarness)
+    }
+
+    public static func canonicalId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 4 && trimmed.prefix(4).lowercased() == "acp:" {
+            return String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    private static func stringList(_ raw: Any?) -> [String]? {
+        guard let arr = raw as? [Any] else { return nil }
+        return arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    private static func parseItem(_ key: String, _ obj: [String: Any]) -> HarnessItem? {
+        let rawId = jsonStr(obj, "id")
+        let id = canonicalId(rawId.isEmpty ? key : rawId)
+        guard !id.isEmpty else { return nil }
+        let label = jsonStr(obj, "label")
+        let models = stringList(obj["models"])
+        let defaultModel = jsonStr(obj, "default_model").isEmpty ? jsonStr(obj, "model") : jsonStr(obj, "default_model")
+        let efforts = stringList(obj["efforts"])
+        let defaultEffort = jsonStr(obj, "default_effort")
+        let cap = obj["capabilities"] as? [String: Any] ?? [:]
+        let topEffort = obj["effort"] as? Bool
+        let effort = (cap["effort"] as? Bool) ?? topEffort ?? !(efforts ?? []).isEmpty
+        let capabilities = HarnessCapabilities(
+            effort: effort,
+            steer: (cap["steer"] as? Bool) ?? (obj["steer"] as? Bool) ?? true,
+            compact: (cap["compact"] as? Bool) ?? (obj["compact"] as? Bool) ?? false,
+            usage: (cap["usage"] as? Bool) ?? (obj["usage"] as? Bool) ?? true,
+            account: (cap["account"] as? Bool) ?? (obj["account"] as? Bool) ?? false,
+            resume: (cap["resume"] as? Bool) ?? (obj["resume"] as? Bool) ?? true
+        )
+        return HarnessItem(
+            id: id, label: label, models: models, defaultModel: defaultModel,
+            effort: effort, efforts: efforts, defaultEffort: defaultEffort, capabilities: capabilities
+        )
     }
 
     public init(json: [String: Any]) {
-        func stringList(_ raw: Any?) -> [String]? {
-            guard let arr = raw as? [Any] else { return nil }
-            return arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        }
-        if let raw = json["harnesses"] as? [String: Any] {
-            let listObj = (raw["list"] as? [String: Any]) ?? raw
-            let defRaw = jsonStr(raw, "default")
-            let def = !defRaw.isEmpty ? defRaw : (!jsonStr(json, "default_harness").isEmpty ? jsonStr(json, "default_harness") : jsonStr(json, "harness"))
-            let threadRaw = jsonStr(raw, "thread")
-            let thread = threadRaw.isEmpty ? def : threadRaw
-            var parsed: [String: HarnessCaps] = [:]
-            for (k, val) in listObj {
-                guard let obj = val as? [String: Any] else { continue }
-                let models = stringList(obj["models"])
-                let defaultModel = jsonStr(obj, "default_model")
-                let effortsArr = stringList(obj["efforts"])
-                let effort: Bool
-                if let e = obj["effort"] as? Bool {
-                    effort = e
-                } else if let effortsArr {
-                    effort = !effortsArr.isEmpty
-                } else {
-                    effort = !k.hasPrefix("acp:")
+        let raw = json["harnesses"] as? [String: Any] ?? [:]
+        let defRaw = !jsonStr(raw, "default").isEmpty ? jsonStr(raw, "default") : jsonStr(json, "default_harness")
+        let def = Self.canonicalId(defRaw.isEmpty ? jsonStr(json, "harness") : defRaw)
+        let threadRaw = Self.canonicalId(jsonStr(raw, "thread"))
+        var parsed: [HarnessItem] = []
+        if let arr = raw["items"] as? [[String: Any]] {
+            parsed = arr.compactMap { Self.parseItem("", $0) }
+        } else if let rawList = raw["list"] {
+            if let arr = rawList as? [[String: Any]] {
+                parsed = arr.compactMap { Self.parseItem("", $0) }
+            } else if let dict = rawList as? [String: Any] {
+                parsed = dict.keys.sorted().compactMap { key in
+                    (dict[key] as? [String: Any]).flatMap { Self.parseItem(key, $0) }
                 }
-                parsed[k] = HarnessCaps(
-                    models: models,
-                    defaultModel: defaultModel,
-                    effort: effort,
-                    efforts: effortsArr ?? (effort ? defaultHarnessEfforts : [])
-                )
             }
-            self.map = parsed
-            self.defaultHarness = def
-            self.threadHarness = thread
-            return
         }
-        let def = !jsonStr(json, "default_harness").isEmpty ? jsonStr(json, "default_harness") : jsonStr(json, "harness")
-        if let top = stringList(json["models"]), !top.isEmpty {
-            self.map = ["default": HarnessCaps(models: top, effort: true, efforts: defaultHarnessEfforts)]
-        } else {
-            self.map = [:]
+        if parsed.isEmpty && json["harnesses"] == nil,
+           let top = Self.stringList(json["models"]), !top.isEmpty {
+            let id = def.isEmpty ? "claude" : def
+            parsed = [HarnessItem(
+                id: id, models: top, defaultModel: "", effort: true, efforts: defaultHarnessEfforts,
+                defaultEffort: "", capabilities: HarnessCapabilities(effort: true)
+            )]
         }
-        self.defaultHarness = def
-        self.threadHarness = def
+        var ordered: [HarnessItem] = []
+        for item in parsed {
+            ordered.removeAll { $0.id == item.id }
+            ordered.append(item)
+        }
+        let resolvedDefault = def.isEmpty ? (ordered.first?.id ?? "") : def
+        self.init(
+            items: ordered, defaultHarness: resolvedDefault,
+            threadHarness: threadRaw.isEmpty ? resolvedDefault : threadRaw
+        )
     }
 
-    private func lookup(_ raw: String) -> HarnessCaps? {
-        guard !raw.isEmpty else { return nil }
-        if let exact = map[raw] { return exact }
-        if let prefixed = map["acp:\(raw)"] { return prefixed }
-        if raw.hasPrefix("acp:"), let stripped = map[String(raw.dropFirst(4))] { return stripped }
+    private func lookup(_ raw: String) -> HarnessItem? {
+        let id = Self.canonicalId(raw)
+        guard !id.isEmpty else { return nil }
+        if let hit = map[id] { return hit }
+        if id == "builtin", let hit = map[defaultHarness] ?? items.first { return hit }
+        if id == "default", let hit = map[defaultHarness] ?? items.first { return hit }
         return nil
     }
 
-    private func entry(harness: String, model: String, fallback: String) -> HarnessCaps? {
-        let explicit = !harness.isEmpty ? harness : (model.hasPrefix("acp:") ? model : "")
-        if let hit = lookup(explicit) { return hit }
-        if !model.isEmpty, let byModel = map.values.first(where: { $0.models?.contains(model) == true }) {
+    private func entry(harness: String, model: String, fallback: String) -> HarnessItem? {
+        if let hit = lookup(harness) { return hit }
+        let modelId = Self.canonicalId(model)
+        if !modelId.isEmpty, let hit = map[modelId] { return hit }
+        if !model.isEmpty, let byModel = items.first(where: { $0.models?.contains(model) == true }) {
             return byModel
         }
-        return lookup(fallback) ?? map["default"] ?? map.values.first
+        if let hit = lookup(fallback) { return hit }
+        if let hit = lookup(defaultHarness) { return hit }
+        return items.first ?? map["default"]
+    }
+
+    /// Display label for a harness id, canonicalizing legacy `acp:` prefixes.
+    public func label(for raw: String) -> String {
+        if let hit = lookup(raw) { return hit.label }
+        let id = Self.canonicalId(raw)
+        return id.isEmpty ? defaultHarness : id
     }
 
     /// Selectable models for a worker or side thread, preserving its current model if unlisted.
     public func modelsFor(
-        harness: String,
-        model: String,
-        inlineModels: [String] = [],
-        thread: Bool = false,
-        fallback: String = ""
+        harness: String, model: String, inlineModels: [String] = [],
+        thread: Bool = false, fallback: String = ""
     ) -> [String] {
         if !inlineModels.isEmpty { return inlineModels }
         let fb = (thread && !threadHarness.isEmpty) ? threadHarness : (!defaultHarness.isEmpty ? defaultHarness : fallback)
@@ -131,7 +222,8 @@ public struct ParsedHarnesses: Equatable, Sendable {
         } else {
             base = defaultHarnessModels
         }
-        if !model.isEmpty && !model.hasPrefix("acp:") && !base.contains(model) {
+        let id = Self.canonicalId(harness)
+        if !model.isEmpty && model != id && !base.contains(model) {
             base.insert(model, at: 0)
         }
         return base
@@ -143,10 +235,13 @@ public struct ParsedHarnesses: Equatable, Sendable {
         guard let caps = entry(harness: harness, model: model, fallback: fb) else {
             return defaultHarnessEfforts
         }
-        guard caps.effort else { return [] }
+        guard caps.capabilities.effort else { return [] }
         return caps.efforts.isEmpty ? defaultHarnessEfforts : caps.efforts
     }
 }
+
+/// Backwards-compatible name used by existing call sites.
+public typealias ParsedHarnesses = HarnessRegistry
 
 /// One dark or light palette side returned under `theme.custom` by `/api/hello` and `/api/history`.
 public struct ServerThemeSide: Equatable, Sendable {

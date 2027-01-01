@@ -43,7 +43,7 @@ public struct PushNote: Sendable {
         if let thread {
             return Post(path: "api/threads/\(Api.escape(thread))/send", body: ["text": text])
         }
-        return Post(path: "api/send", body: ["text": text, "cid": UUID().uuidString, "images": [Any]()])
+        return Post(path: SendPayload.path, body: SendPayload.body(text: text, cid: UUID().uuidString))
     }
 
     /// Where a tap opens the page: a side thread's own page, else the chat.

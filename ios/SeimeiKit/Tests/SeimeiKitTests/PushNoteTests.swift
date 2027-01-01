@@ -72,8 +72,10 @@ final class PushNoteTests: XCTestCase {
         XCTAssertEqual(reply.path, "api/send")
         XCTAssertEqual(reply.body["text"] as? String, "Thanks")
         XCTAssertEqual((reply.body["cid"] as? String)?.count, 36)
-        XCTAssertEqual((reply.body["images"] as? [Any])?.count, 0)
-        XCTAssertEqual(reply.body.count, 3)
+        XCTAssertEqual((reply.body["images"] as? [[String: String]])?.count, 0)
+        XCTAssertEqual((reply.body["files"] as? [String])?.count, 0)
+        XCTAssertEqual(reply.body.count, 4)
+        XCTAssertNil(reply.body["mode"])
         XCTAssertEqual(note.link, "")
     }
 
