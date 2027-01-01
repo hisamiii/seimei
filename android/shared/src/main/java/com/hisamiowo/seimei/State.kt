@@ -72,6 +72,7 @@ class ChatState : StateHolder() {
   val pending = listState<Pending>()
   val sent = state(0)
   val draft = state("")
+  val commands = state<List<JSONObject>>(emptyList())
   val unread = state(0)
   val focus = state<Long?>(null)
   val replyTo = state<ReplyTo?>(null)

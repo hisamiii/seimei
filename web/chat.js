@@ -1020,7 +1020,7 @@ function renderSlashMenu() {
     ? S.commands.filter((c) => c.name.toLowerCase().startsWith(val.slice(1).toLowerCase())) : [];
   if (!list.length) return (slashMenu.hidden = true);
   C.slashIdx = Math.max(0, Math.min(C.slashIdx, list.length - 1));
-  setKids(slashMenu, ...list.map((c, i) => button(`slash-item row sl${i === C.slashIdx ? ' on' : ''}`, {
+  setKids(slashMenu, ...list.map((c, i) => button(`slash-item sl${i === C.slashIdx ? ' on' : ''}`, {
     role: 'option', 'aria-selected': String(i === C.slashIdx),
     onMouseDown(e) {
       e.preventDefault();
@@ -1030,7 +1030,9 @@ function renderSlashMenu() {
       mainComp.resize();
       input.focus();
     },
-  }, h('b', `/${c.name}`), c.args && h('code', c.args), h('span', c.summary || ''))));
+  }, h('span.slash-head', h('b', `/${c.name}`), c.args && h('code', c.args),
+    c.kind === 'skill' && h('span.slash-kind', 'skill')),
+  c.summary && h('span.slash-summary', c.summary))));
   slashMenu.hidden = false;
 }
 input.addEventListener('keydown', (e) => {

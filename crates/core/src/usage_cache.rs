@@ -921,7 +921,7 @@ fn clean_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 fn resets_at(v: &Value) -> Result<Option<f64>, String> {
-    let num = |f: f64| (f.is_finite() && f > 0.0).then(|| if f > 1e12 { f / 1000.0 } else { f });
+    let num = |f: f64| (f.is_finite() && f > 0.0).then_some(if f > 1e12 { f / 1000.0 } else { f });
     match v {
         Value::Null => Ok(None),
         Value::Number(n) => n.as_f64().map(num).ok_or_else(|| "resets_at must be a finite number".into()),

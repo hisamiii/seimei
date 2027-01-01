@@ -4,6 +4,7 @@
 pub mod adb;
 pub mod asr;
 pub mod commands;
+pub mod skills;
 mod voice;
 
 mod embedded {
@@ -970,8 +971,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/search", get(search))
         .route("/api/stream", get(stream))
         .route("/api/presence", post(|State(a): Shared, h: HeaderMap, JsonObj(b): JsonObj| async move {
-            let v = chars(&as_text(&b["view"]), 20);
-            if !v.is_empty() { a.push.shows(a.auth.as_ref().and_then(|x| x.client_of(&h)).as_deref(), &v); }
+            let v = chars(&as_text(&b["view"]), 80);
+            let dev = presence_client(&a, &h);
+            if !v.is_empty() { a.push.shows(dev.as_deref(), &v); }
+            if let Some(focused) = b.get("focused").and_then(Value::as_bool) {
+                a.push.set_focused(dev.as_deref(), focused);
+            }
             ok_true()
         }))
         .route("/api/config", get(|State(a): Shared| async move {
@@ -1113,7 +1118,7 @@ pub fn router(app: Arc<App>) -> Router {
                 ok(json!({"vapid": a.push.webpush.public(), "way": rec.as_ref().map(Push::way), "sending": rec.as_ref().is_some_and(|r| a.push.can_send(r))}))
             }).post(devices_push_set))
             .route("/api/devices/push/test", post(|State(a): Shared, PhoneDevice(dev): PhoneDevice| async move {
-                if auth(&a).device(&dev).and_then(|d| d.push).is_none() {
+                if auth(&a).device(&dev).and_then(|d| d.push).is_none() && !a.push.ntfy.ready() {
                     return Err(ApiError::status(StatusCode::CONFLICT, "this phone has no notifications registered"));
                 }
                 a.push.test(&dev);
@@ -1150,7 +1155,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
             "name": app.brand, "harnesses": app.pool.harnesses(),
         });
         if before.is_none() {
-            res["commands"] = commands::list_json();
+            res["commands"] = commands::list_json_at(Some(&app.dispatcher.config().cwd));
         }
         if let Some(t) = app.theme_api() {
             res["theme"] = t;
@@ -1200,6 +1205,13 @@ fn sse(ev: &Value) -> Bytes {
     buf.extend_from_slice(b"\n\n");
     Bytes::from(buf)
 }
+/// Stable presence key for a connected client: paired device or cookie session with auth, or a synthetic key without auth.
+fn presence_client(app: &App, headers: &HeaderMap) -> Option<String> {
+    match &app.auth {
+        Some(a) => a.client_of(headers),
+        None => Some(if seimei_core::push::is_pc_client(headers) { "anon:pc".into() } else { "anon:client".into() }),
+    }
+}
 async fn send_sse(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     shut: &mut tokio::sync::watch::Receiver<bool>,
@@ -1218,7 +1230,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
     let ping = q.q_u64("ping").map(|s| Duration::from_secs(s.clamp(15, 75))).unwrap_or(DEFAULT_HEARTBEAT);
     let cap = q.q_u64("cap").map(|n| (n as usize).clamp(1, 1000)).unwrap_or(250);
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(256);
-    let (device, alive) = (app.auth.as_ref().and_then(|a| a.client_of(&headers)), tx.clone());
+    let (device, alive) = (presence_client(&app, &headers), tx.clone());
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
         let (mut shut, mut sub, ev_log) = (app.shutdown_rx(), app.events.subscribe_client(), app.events.clone());
@@ -1723,7 +1735,7 @@ fn requester(app: &App, headers: &HeaderMap) -> Option<String> {
     })
 }
 
-async fn send(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+async fn send(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let (said_txt, raw_imgs) =
         (as_text(&b["text"]).trim().to_string(), b["images"].as_array().cloned().unwrap_or_default());
     let (mut infos, _) = resolve_uploads(&app, &b["files"])?;
@@ -1769,8 +1781,27 @@ async fn send(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
         None => None,
     };
     app.approvals.chat();
-    app.dispatcher.send(&said_txt, &names, saved, &infos, cid_opt, reply.as_deref());
-    ok_true()
+    let from_pc = seimei_core::push::is_pc_client(&headers);
+    let skill_prompt =
+        commands::parse_skill(&said_txt, Some(&app.dispatcher.config().cwd)).map(|inv| commands::skill_prompt(&inv));
+    let id = match &skill_prompt {
+        Some(prompt) => app.dispatcher.send_with_prompt_from(
+            &said_txt,
+            prompt,
+            &names,
+            saved,
+            &infos,
+            cid_opt,
+            reply.as_deref(),
+            from_pc,
+        ),
+        None => app.dispatcher.send_from(&said_txt, &names, saved, &infos, cid_opt, reply.as_deref(), from_pc),
+    };
+    let mut out = json!({"ok": true, "mode": "dispatcher", "id": id});
+    if let Some(ev) = lookup_event(&app, id).await {
+        out["event"] = app.sized(&ev).into_owned();
+    }
+    Ok(ok(out))
 }
 
 async fn approval_decide(State(app): Shared, UrlPath(aid): UrlPath<String>, JsonObj(b): JsonObj) -> ApiResult {
@@ -1987,12 +2018,14 @@ async fn thread_fork(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     Ok(ok(json!({"ok": true, "thread": row, "workspace": row, "forked_count": forked_count})))
 }
 
-async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+async fn thread_start(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     if flag(&b["fork"]) {
         return thread_fork(State(app), JsonObj(b)).await;
     }
     let (said_txt, shown, files) = said(&app, &b).await?;
-    if said_txt.is_empty() {
+    let name = b["title"].as_str().or_else(|| b["name"].as_str()).map(String::from);
+    let cwd = b["cwd"].as_str().map(String::from);
+    if said_txt.is_empty() && name.is_none() && cwd.is_none() {
         return Err(ApiError::bad("Add a message to start a project."));
     }
     let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
@@ -2006,7 +2039,7 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
             Some(Quote { id, text: q })
         }
     };
-    let name = b["title"].as_str().or_else(|| b["name"].as_str()).map(String::from);
+    let from_pc = seimei_core::push::is_pc_client(&headers);
     let w = app
         .pool
         .start_thread(NewThread {
@@ -2016,6 +2049,8 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
             files,
             quote,
             by_seimei: false,
+            from_pc,
+            cwd,
             ..NewThread::default()
         })
         .await
@@ -2043,7 +2078,12 @@ async fn thread_history(
     ))
 }
 
-async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, String)>, bytes: Bytes) -> ApiResult {
+async fn thread_post(
+    State(app): Shared,
+    headers: HeaderMap,
+    UrlPath((id, act)): UrlPath<(String, String)>,
+    bytes: Bytes,
+) -> ApiResult {
     let w = thread_of(&app, &id)?;
     match act.as_str() {
         "send" => {
@@ -2052,12 +2092,80 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
             if said_txt.is_empty() {
                 return Err(ApiError::bad("400: Bad Request"));
             }
+            let from_pc = seimei_core::push::is_pc_client(&headers);
+            let cwd = PathBuf::from(w.with_rec(|r| r.cwd.clone()));
+            let no_media = files.is_empty() && b["images"].as_array().is_none_or(|a| a.is_empty());
+            if no_media && let Some(("help", _)) = commands::parse(&said_txt) {
+                let cid_s = as_text(&b["cid"]);
+                let cid = cut(&cid_s, 40);
+                let cid_opt = (!cid.is_empty()).then_some(cid);
+                if let Some(cid) = cid_opt
+                    && let Some(ev) =
+                        w.log.after(0).into_iter().rev().find(|e| e["type"] == "user" && e["cid"].as_str() == Some(cid))
+                {
+                    let id = ev["id"].as_i64().unwrap_or(0);
+                    let reply = w.log.after(id).into_iter().find(|e| {
+                        e["type"] == "assistant" && e["re"].as_i64() == Some(id) && e.get("command").is_some()
+                    });
+                    let mut out = json!({"ok": true, "mode": "command", "command": "help", "id": id, "duplicate": true,
+                            "event": app.sized(&ev)});
+                    if let Some(rep) = reply {
+                        out["reply"] = app.sized(&rep).into_owned();
+                    }
+                    return Ok(ok(out));
+                }
+                let mut uev = json!({"type": "user", "text": said_txt});
+                if let Some(cid) = cid_opt {
+                    uev["cid"] = json!(cid);
+                }
+                let user_ev = w.log.add(uev).map_err(|e| {
+                    eprintln!("seimei: thread log: {e}");
+                    ApiError::internal("could not record command")
+                })?;
+                let uid = user_ev["id"].as_i64().unwrap_or(0);
+                let reply_ev = w
+                    .log
+                    .add(json!({"type": "assistant", "text": commands::thread_help_text(Some(&cwd)), "re": uid, "command": "help"}))
+                    .map_err(|e| {
+                        eprintln!("seimei: thread log: {e}");
+                        ApiError::internal("could not record command reply")
+                    })?;
+                app.pool.thread_seen(&w, w.log.last_id());
+                return Ok(ok(json!({"ok": true, "mode": "command", "command": "help", "id": uid,
+                    "event": app.sized(&user_ev), "reply": app.sized(&reply_ev)})));
+            }
             let (mut extra, cid) = (Map::new(), as_text(&b["cid"]));
             if !cid.is_empty() {
                 extra.insert("cid".into(), json!(cid));
             }
-            app.pool.thread_say(&w, &said_txt, Some(&shown), files, false, extra).await.map_err(ApiError::conflict)?;
-            ok_true()
+            let skill_prompt = commands::parse_skill(&said_txt, Some(&cwd)).map(|inv| commands::skill_prompt(&inv));
+            let before = w.log.last_id();
+            if let Some(prompt) = &skill_prompt {
+                app.pool
+                    .thread_say_with_prompt_from(
+                        &w,
+                        &said_txt,
+                        Some(prompt),
+                        Some(&shown),
+                        files,
+                        false,
+                        extra,
+                        from_pc,
+                    )
+                    .await
+                    .map_err(ApiError::conflict)?;
+            } else {
+                app.pool
+                    .thread_say_from(&w, &said_txt, Some(&shown), files, false, extra, from_pc)
+                    .await
+                    .map_err(ApiError::conflict)?;
+            }
+            let mut out = json!({"ok": true, "mode": "dispatcher"});
+            if let Some(ev) = w.log.after(before).into_iter().find(|e| e["type"] == "user") {
+                out["id"] = json!(ev["id"].as_i64().unwrap_or(0));
+                out["event"] = app.sized(&ev).into_owned();
+            }
+            Ok(ok(out))
         }
         "stop" => {
             w.stop().await;
@@ -2078,7 +2186,8 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
                 None => None,
             };
             app.approvals.chat();
-            app.dispatcher.send_from_thread(&said_txt, (&w.id, &w.name()), reply.as_deref());
+            let from_pc = seimei_core::push::is_pc_client(&headers);
+            app.dispatcher.send_from_thread_from(&said_txt, (&w.id, &w.name()), reply.as_deref(), from_pc);
             app.pool.thread_sent(&w);
             ok_true()
         }

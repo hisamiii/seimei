@@ -1667,6 +1667,12 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
   val typing = draft.isNotBlank() || attachments.isNotEmpty()
   Column(modifier.fillMaxWidth()) {
     topSlot?.invoke()
+    if (enabled && target == "chat")
+      SlashPicker(vm, draft) { text, submit ->
+        onDraft(text)
+        if (submit) onSend()
+        runCatching { focus?.requestFocus() }
+      }
     if (attachments.isNotEmpty())
       Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1807,6 +1813,51 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
             Icon(Icons.send, null, Modifier.size(20.dp), tint = fg)
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SlashPicker(vm: Seimei, draft: String, onPick: (String, Boolean) -> Unit) {
+  val trimmed = draft.trimStart()
+  if (!trimmed.startsWith("/") || trimmed.any { it.isWhitespace() }) return
+  val query = trimmed.drop(1).lowercase()
+  val list = vm.commands.filter { it.str("name").lowercase().startsWith(query) }.take(12)
+  if (list.isEmpty()) return
+  Column(
+    Modifier.fillMaxWidth()
+      .padding(bottom = 8.dp)
+      .clip(RoundedCornerShape(16.dp))
+      .background(Colors.surfaceContainerHigh)
+      .heightIn(max = 280.dp)
+      .verticalScroll(rememberScrollState())
+      .padding(6.dp),
+    verticalArrangement = Arrangement.spacedBy(2.dp)
+  ) {
+    for (c in list) {
+      val name = c.str("name")
+      val args = c.str("args")
+      val summary = c.str("summary")
+      val skill = c.str("kind") == "skill"
+      Column(
+        Modifier.fillMaxWidth()
+          .clip(RoundedCornerShape(12.dp))
+          .clickable { onPick(if (args.isNotEmpty()) "/$name " else "/$name", args.isEmpty()) }
+          .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+      ) {
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text("/$name", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+            color = Colors.onSurface, maxLines = 1)
+          if (args.isNotEmpty())
+            Text(args, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Palette.text3, maxLines = 1)
+          if (skill)
+            Text("SKILL", style = Type.labelSmall, color = Palette.text3,
+              modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Colors.surfaceContainerHighest)
+                .padding(horizontal = 4.dp, vertical = 1.dp))
+        }
+        if (summary.isNotEmpty()) Text(summary, style = Type.labelMedium, color = Palette.text2)
       }
     }
   }

@@ -22,7 +22,7 @@ use seimei_core::dispatcher;
 use seimei_core::events::EventLog;
 use seimei_core::permissions::configured;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Fcm, Ntfy, Push, WebPush};
 use seimei_core::util::{OpenOptionsExt, config_file, data_dir};
 
 const AGENTS_CLOSE: Duration = Duration::from_secs(12);
@@ -440,11 +440,13 @@ fn main() {
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
     });
     let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap_or_else(|e| die(&format!("events: {e}"))));
-    let push = Push::with_brand(
+    let ntfy = Ntfy::from_toml(cfg.ntfy.as_ref(), cfg.server.origin.as_deref());
+    let push = Push::with_ntfy(
         events.clone(),
         auth.clone(),
         Fcm::new(data_dir().join("firebase/service-account.json")),
         WebPush::new(state.join("push-vapid.pem"), &origin),
+        ntfy,
         &brand,
     );
     let hooks = seimei_core::hooks::HookDispatcher::from_toml(cfg.notify.as_ref(), cfg.hooks.as_ref());

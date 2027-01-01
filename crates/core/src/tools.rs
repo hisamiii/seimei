@@ -190,7 +190,6 @@ fn merge_batch_item(top: &Value, item: &Value) -> Value {
         "account",
         "quiet",
         "ephemeral",
-        "timeout_mins",
         "workspace",
         "workspace_id",
         "tools",
@@ -220,13 +219,6 @@ fn parse_summon_item(
     if !prob.is_empty() {
         return Err(prob);
     }
-    let timeout_mins = match a.get("timeout_mins").filter(|v| !v.is_null()) {
-        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
-            Some(n) => Some(n as u32),
-            None => return Err("timeout_mins must be >= 1".into()),
-        },
-        None => None,
-    };
     let max_peer_turns = match a.get("max_peer_turns").filter(|v| !v.is_null()) {
         Some(v) => match v.as_u64().filter(|&n| (1..=20).contains(&n)) {
             Some(n) => Some(n as u32),
@@ -282,7 +274,6 @@ fn parse_summon_item(
         base_ref: a["base_ref"].as_str().filter(|s| !s.is_empty()).map(String::from),
         quiet: flag(&a["quiet"]),
         ephemeral: flag(&a["ephemeral"]),
-        timeout_mins,
         handoff_from: a["handoff_from"].as_str().filter(|s| !s.is_empty()).map(String::from),
         role: a["role"].as_str().filter(|s| !s.is_empty()).map(String::from),
         can_message: str_list(&a["can_message"]),
@@ -451,9 +442,6 @@ pub(crate) async fn call_summon_with(
     }
     if r.ephemeral {
         out.push_str(" Ephemeral.");
-    }
-    if let Some(m) = r.timeout_mins {
-        out.push_str(&format!(" Timeout: {m}m."));
     }
     if !r.can_message.is_empty() {
         out.push_str(&format!(" Peers: {}.", r.can_message.join(", ")));
@@ -1788,9 +1776,13 @@ impl Tools {
         }
         let level = a["level"].as_str().unwrap_or("normal");
         let key = a["key"].as_str().filter(|s| !s.is_empty());
-        let n = self.push.ping(&title, &as_text(&a["body"]), level, key, flag(&a["reply"]));
+        let reply = flag(&a["reply"]);
+        let pc_suppressed = reply && self.push.turn_from_pc(None);
+        let n = self.push.ping(&title, &as_text(&a["body"]), level, key, reply);
         if n > 0 {
             text(&format!("Sent to {n} phone(s)."), false)
+        } else if pc_suppressed {
+            text("Not sent (0 phone(s)): suppressed because the user sent this message from PC.", false)
         } else {
             text("Not sent: no paired phone with notifications.", false)
         }

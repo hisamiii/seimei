@@ -86,11 +86,6 @@
       "type": "boolean",
       "description": "when true, no board item is filed for this shikigami and it never triggers board drift (for one-shot lookups or scouting); its log, peek and watch work as usual"
      },
-     "timeout_mins": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "optional wall-clock budget in minutes; when reached while still running, seimei sends a wrap-up nudge and stops the shikigami after a 60s grace period"
-     },
      "handoff_from": {
       "type": "string",
       "description": "optional prior shikigami id or name; prepends its concise final summary and deduplicated list of edited/written files to the new task"

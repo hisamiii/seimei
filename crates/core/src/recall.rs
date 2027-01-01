@@ -22,7 +22,7 @@ const CORE_RULES: &str = "\
 - Never stop, close, attach, delete or resume the user's own sessions without asking first.
 
 ## Top MCP tool signatures (mcp__seimei__*)
-- summon(name*, task*, cwd*, model*, [effort, context, role=build|gate, worktree, task_id, project, mode, tools, harness, quiet, ephemeral, timeout_mins, handoff_from, confirmed])
+- summon(name*, task*, cwd*, model*, [effort, context, role=build|gate, worktree, task_id, project, mode, tools, harness, quiet, ephemeral, handoff_from, confirmed])
 - message(worker*, text*, [task_id, rotate])
 - peek(worker*, [count=30, full=false])
 - tasks(action*=list|add|update|done|remove|order|project, [id, ids, title, project, owner, state, worker, note, numbered, name, paused, color, q])

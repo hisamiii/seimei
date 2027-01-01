@@ -187,6 +187,14 @@ enabled = []
 # command = ["/path/to/on-approval.sh"]
 # timeout_secs = 5
 
+# Optional push delivery to an ntfy server, e.g. for phones without APNs or FCM.
+# [ntfy]
+# url = "https://ntfy.sh"                    # ntfy base URL (or your self-hosted ntfy server)
+# topic = "seimei-change-me"                 # topic name to publish to; required when enabled
+# token_file = "~/.config/seimei/ntfy-token" # optional file (chmod 600) containing a Bearer access token
+# click_url = "seimei://chat"                # URL opened on tap (http/https or a custom app:// deep link); defaults to [server] origin
+# enabled = true                             # default true when url and topic are set
+
 [voice]
 # Direct voice mode (docs/voice-direct.md): the dispatcher answers directly over /api/voice/ws.
 # on = false

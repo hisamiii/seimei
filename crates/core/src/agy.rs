@@ -18,6 +18,11 @@ use crate::transcripts::summary;
 use crate::util::{as_text, chars, dev_ino, has_bytes, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
 
+/// Global skill folders read by this agent, relative to home.
+pub fn skill_dirs() -> &'static [&'static str] {
+    &[".gemini/config/skills"]
+}
+
 pub const KIND: &str = "agy";
 pub const TITLE: &str = "Antigravity";
 const BAND: i64 = 3;

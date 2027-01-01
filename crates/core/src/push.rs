@@ -5,6 +5,7 @@ use crate::{
     events::EventLog,
     util::{b64url, b64url_decode, chars, now, random_bytes, read_json, same, sha256_hex},
 };
+use http::HeaderMap;
 use openssl::{
     bn::BigNumContext,
     derive::Deriver,
@@ -19,9 +20,9 @@ use openssl::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -35,6 +36,9 @@ const APNS_JWT_TTL: f64 = 2700.0;
 pub const MAX_PLAIN: usize = 3993;
 pub type Data = Map<String, Value>;
 const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
+const NTFY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Suppresses identical non-approval pushes fired back-to-back within this window.
+const DEDUP_WINDOW: f64 = 10.0;
 const MAX_VAPID_JWTS: usize = 256;
 const STREAM_QUEUE: usize = 128;
 fn level_channel(level: &str) -> &'static str {
@@ -116,6 +120,53 @@ pub fn valid_endpoint(endpoint: &str) -> bool {
 }
 pub fn secret_hash(secret: &str) -> String {
     sha256_hex(secret.as_bytes())
+}
+
+/// Whether an HTTP request originated from a desktop app or desktop web browser rather than a phone or unknown caller.
+/// Unknown or missing headers default to false so tests and CLI callers keep notifications enabled.
+pub fn is_pc_client(headers: &HeaderMap) -> bool {
+    if let Some(client) = headers.get("x-seimei-client").and_then(|v| v.to_str().ok()).map(str::trim) {
+        if client.eq_ignore_ascii_case("desktop") || client.eq_ignore_ascii_case("pc") {
+            return true;
+        }
+        if client.eq_ignore_ascii_case("mobile")
+            || client.eq_ignore_ascii_case("phone")
+            || client.eq_ignore_ascii_case("ios")
+            || client.eq_ignore_ascii_case("android")
+        {
+            return false;
+        }
+    }
+    let Some(ua) = headers.get("user-agent").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let lower = ua.to_ascii_lowercase();
+    if lower.starts_with("seimei-desktop") {
+        return true;
+    }
+    const MOBILE_MARKERS: &[&str] = &[
+        "iphone",
+        "ipad",
+        "ipod",
+        "android",
+        "mobile",
+        "seimei-ios",
+        "seimei-android",
+        "cfnetwork",
+        "darwin",
+        "okhttp",
+        "dalvik",
+    ];
+    if MOBILE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    lower.contains("mozilla/5.0")
+        && (lower.contains("linux")
+            || lower.contains("windows")
+            || lower.contains("macintosh")
+            || lower.contains("x11")
+            || lower.contains("cros"))
 }
 enum JwtAlg {
     Rs256(PKey<Private>),
@@ -572,6 +623,344 @@ impl WebPush {
         send_result(res, "web push")
     }
 }
+
+/// `[ntfy]` in config.toml.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NtfyConfig {
+    pub url: String,
+    pub topic: String,
+    pub token_file: Option<PathBuf>,
+    pub click_url: Option<String>,
+    pub enabled: bool,
+}
+
+impl NtfyConfig {
+    /// Parses `[ntfy]` from config.toml; `default_click_url` is `[server] origin` when configured.
+    pub fn from_toml(t: Option<&toml::Value>, default_click_url: Option<&str>) -> Result<Option<NtfyConfig>, String> {
+        let Some(t) = t else { return Ok(None) };
+        let enabled = t.get("enabled").and_then(|v| v.as_bool());
+        if enabled == Some(false) {
+            return Ok(None);
+        }
+        let s = |k: &str| t.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let raw_url = s("url");
+        let raw_topic = s("topic").trim_matches('/');
+        if raw_url.is_empty() && raw_topic.is_empty() && enabled.is_none() {
+            return Ok(None);
+        }
+        if raw_url.is_empty() {
+            return Err("[ntfy] url is required when ntfy is enabled".into());
+        }
+        if raw_topic.is_empty() {
+            return Err("[ntfy] topic is required when ntfy is enabled".into());
+        }
+        let url = validate_http_url(raw_url).ok_or("[ntfy] url must be an http:// or https:// address")?;
+        if raw_topic.contains('/')
+            || raw_topic.chars().any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+        {
+            return Err("[ntfy] topic must be a single path segment without spaces or query characters".into());
+        }
+        let token_file =
+            Some(s("token_file")).filter(|p| !p.is_empty()).map(|p| PathBuf::from(crate::paths::expand(p)));
+        let click_url = match t.get("click_url").and_then(|v| v.as_str()) {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(
+                        validate_click_url(trimmed)
+                            .ok_or("[ntfy] click_url must be an http://, https://, or custom app:// URL")?,
+                    )
+                }
+            }
+            None => default_click_url.and_then(|u| validate_click_url(u.trim())),
+        };
+        Ok(Some(NtfyConfig {
+            url: url.trim_end_matches('/').to_string(),
+            topic: raw_topic.to_string(),
+            token_file,
+            click_url,
+            enabled: true,
+        }))
+    }
+}
+
+/// The fields sent to an ntfy server for one notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NtfyMessage {
+    pub endpoint: String,
+    pub title: String,
+    pub title_header: String,
+    pub body: String,
+    pub priority: u8,
+    pub tags: String,
+    pub click: Option<String>,
+}
+
+/// Outbound notifications to an ntfy topic over HTTP, for devices without a push registration.
+pub struct Ntfy {
+    config: Option<NtfyConfig>,
+}
+
+impl Ntfy {
+    pub fn disabled() -> Ntfy {
+        Ntfy { config: None }
+    }
+
+    pub fn new(config: NtfyConfig) -> Ntfy {
+        if config.enabled
+            && let Some(path) = &config.token_file
+        {
+            check_token_perms(path);
+        }
+        Ntfy { config: Some(config) }
+    }
+
+    pub fn from_toml(t: Option<&toml::Value>, default_click_url: Option<&str>) -> Ntfy {
+        match NtfyConfig::from_toml(t, default_click_url) {
+            Ok(Some(cfg)) => Ntfy::new(cfg),
+            Ok(None) => Ntfy::disabled(),
+            Err(e) => {
+                eprintln!("WARNING seimei.push: {e}; ntfy disabled");
+                Ntfy::disabled()
+            }
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.enabled && !c.url.is_empty() && !c.topic.is_empty())
+    }
+
+    pub fn config(&self) -> Option<&NtfyConfig> {
+        self.config.as_ref()
+    }
+
+    /// Maps a push payload to ntfy headers and body; returns None when disabled or for cancel take-backs.
+    pub fn build_message(&self, data: &Data, brand: &str) -> Option<NtfyMessage> {
+        let cfg = self.config.as_ref().filter(|c| c.enabled && !c.url.is_empty() && !c.topic.is_empty())?;
+        if data.contains_key("cancel") {
+            return None;
+        }
+        let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+        let brand = crate::brand::normalize(Some(brand));
+        let raw_title = single_line(s("title").trim());
+        let raw_body = s("body").trim();
+        // ntfy replaces an empty HTTP body with "triggered", so a title-only ping moves the title into the body.
+        let (title, body) = if raw_body.is_empty() {
+            let body_text = if raw_title.is_empty() { brand.clone() } else { chars(&raw_title, 3000) };
+            (brand, body_text)
+        } else {
+            let t = if raw_title.is_empty() {
+                brand
+            } else if contains_brand(&raw_title, &brand) {
+                chars(&raw_title, 120)
+            } else {
+                chars(&format!("{brand}: {raw_title}"), 120)
+            };
+            (t, chars(raw_body, 3000))
+        };
+        let title_header = encode_header_utf8(&title);
+        let click = cfg.click_url.as_deref().map(|base| ntfy_click_url(base, data));
+        Some(NtfyMessage {
+            endpoint: format!("{}/{}", cfg.url.trim_end_matches('/'), cfg.topic),
+            title,
+            title_header,
+            body,
+            priority: ntfy_priority(data),
+            tags: ntfy_tags(data).into(),
+            click,
+        })
+    }
+
+    /// "ok" when ntfy accepted the notification, or "error".
+    pub async fn send(&self, data: &Data, brand: &str) -> &'static str {
+        let Some(cfg) = self.config.as_ref().filter(|c| c.enabled) else {
+            return "error";
+        };
+        let Some(msg) = self.build_message(data, brand) else {
+            return "ok";
+        };
+        let res = async {
+            let mut req = crate::util::http_client()
+                .post(&msg.endpoint)
+                .timeout(NTFY_TIMEOUT)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .header("Title", &msg.title_header)
+                .header("Priority", msg.priority.to_string())
+                .header("Tags", &msg.tags);
+            if let Some(click) = &msg.click {
+                req = req.header("Click", click);
+            }
+            if let Some(path) = &cfg.token_file {
+                let token = read_ntfy_token(path)?;
+                req = req.bearer_auth(token);
+            }
+            // Strip the URL from transport errors so a secret topic name is never written to logs.
+            let r = req.body(msg.body).send().await.map_err(|e| e.without_url().to_string())?;
+            let status = r.status().as_u16();
+            if (200..300).contains(&status) {
+                return Ok("ok");
+            }
+            let body = r.text().await.unwrap_or_default();
+            Err(format!("{status} {}", chars(&body, 300)))
+        }
+        .await;
+        res.unwrap_or_else(|e: String| {
+            eprintln!("WARNING seimei.push: ntfy send: {e}");
+            "error"
+        })
+    }
+}
+
+/// Maps seimei notification kinds and alert flags to ntfy priorities (2 low, 3 default, 4 high).
+pub fn ntfy_priority(data: &Data) -> u8 {
+    let kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "approval" | "urgent" => 4,
+        "quiet" => 2,
+        _ if is_zero(data.get("alert")) => 2,
+        _ => 3,
+    }
+}
+
+/// Maps seimei notification kinds to ntfy tag shortcodes.
+pub fn ntfy_tags(data: &Data) -> &'static str {
+    let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    if is_one(data.get("test")) {
+        return "white_check_mark,test";
+    }
+    match s("kind") {
+        "approval" if !s("aid").is_empty() => "bell,approval",
+        "approval" => "question,approval",
+        "urgent" => "warning,urgent",
+        "quiet" => "no_bell",
+        _ if s("tag") == "reply" || s("tag").starts_with("thread:") => "speech_balloon",
+        _ => "bell",
+    }
+}
+
+fn is_zero(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::String(s)) if s == "0") || matches!(v, Some(Value::Number(n)) if n.as_i64() == Some(0))
+}
+
+fn is_one(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::String(s)) if s == "1") || matches!(v, Some(Value::Number(n)) if n.as_i64() == Some(1))
+}
+
+const DISALLOWED_CLICK_SCHEMES: &[&str] =
+    &["javascript", "data", "file", "vbscript", "blob", "about", "mailto", "tel", "sms", "ftp", "ws", "wss"];
+
+fn validate_http_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let u = url::Url::parse(raw).ok()?;
+    if matches!(u.scheme(), "http" | "https") && u.host().is_some() { Some(raw.to_string()) } else { None }
+}
+
+/// Validates `[ntfy] click_url`: allows `http://`, `https://`, and safe custom app deep-link schemes like `seimei://`.
+fn validate_click_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let u = url::Url::parse(raw).ok()?;
+    let scheme = u.scheme();
+    if matches!(scheme, "http" | "https") {
+        return u.host().is_some().then(|| raw.to_string());
+    }
+    if DISALLOWED_CLICK_SCHEMES.contains(&scheme) {
+        return None;
+    }
+    // Custom app deep links must use authority syntax (e.g. `seimei://chat` or `seimei://`).
+    let prefix = format!("{scheme}://");
+    let bytes = raw.as_bytes();
+    (bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| raw.to_string())
+}
+
+/// Builds the per-notification ntfy Click URL, targeting a project thread when present.
+fn ntfy_click_url(base: &str, data: &Data) -> String {
+    let thread = data.get("thread").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let tab = data.get("tab").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let Ok(mut u) = url::Url::parse(base) else { return base.to_string() };
+    let scheme = u.scheme();
+    if scheme.eq_ignore_ascii_case("seimei") {
+        if u.query().is_some() || u.fragment().is_some() {
+            return base.to_string();
+        }
+        let host = u.host_str().unwrap_or("");
+        if let Some(tid) = thread {
+            if host.is_empty() || host.eq_ignore_ascii_case("chat") {
+                let mut target = url::Url::parse("seimei://chat").expect("valid seimei url");
+                target.query_pairs_mut().append_pair("thread", tid);
+                return target.into();
+            }
+            return base.to_string();
+        }
+        if host.is_empty() {
+            return if tab == Some("agents") { "seimei://agents".into() } else { "seimei://chat".into() };
+        }
+        return base.to_string();
+    }
+    if matches!(scheme, "http" | "https")
+        && let Some(tid) = thread
+        && u.fragment().is_none()
+    {
+        let encoded: String = url::form_urlencoded::byte_serialize(tid.as_bytes()).collect();
+        u.set_fragment(Some(&format!("thread={encoded}")));
+        return u.into();
+    }
+    base.to_string()
+}
+
+fn single_line(s: &str) -> String {
+    s.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect()
+}
+
+fn contains_brand(title: &str, brand: &str) -> bool {
+    title.to_lowercase().contains(&brand.to_lowercase())
+}
+
+/// Encodes non-ASCII titles as RFC 2047 UTF-8 Base64 so HTTP header values stay valid ASCII.
+fn encode_header_utf8(s: &str) -> String {
+    let clean = single_line(s);
+    if clean.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        clean
+    } else {
+        use base64::Engine;
+        format!("=?utf-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(clean.as_bytes()))
+    }
+}
+
+fn check_token_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            eprintln!(
+                "WARNING seimei.push: ntfy token_file {} is readable by others; chmod 600 recommended",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Reads and trims a Bearer token from disk without exposing the secret in error messages.
+fn read_ntfy_token(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("token_file {}: {e}", path.display()))?;
+    let tok = raw.trim().to_string();
+    if tok.is_empty() {
+        return Err(format!("token_file {} is empty", path.display()));
+    }
+    if tok.bytes().any(|b| !(0x21..=0x7E).contains(&b)) {
+        return Err(format!("token_file {} contains invalid header characters", path.display()));
+    }
+    Ok(tok)
+}
+
 struct LiveSet<T> {
     next: u64,
     live: HashMap<String, Vec<(u64, T)>>,
@@ -675,6 +1064,7 @@ pub struct Push {
     pub fcm: Fcm,
     pub apns: Apns,
     pub webpush: WebPush,
+    pub ntfy: Ntfy,
     pub stream: Stream,
     hooks: std::sync::OnceLock<Arc<crate::hooks::HookDispatcher>>,
     st: Mutex<State>,
@@ -684,12 +1074,21 @@ pub struct Push {
 struct State {
     live: LiveSet<Alive>,
     view: HashMap<String, String>,
+    unfocused: HashSet<String>,
     no_auth_view: Option<String>,
     approvals: Vec<(String, Value)>,
     shown_approvals: Vec<String>,
     last_reply: Option<i64>,
     pings: HashMap<String, Vec<(String, String)>>,
     keyed: HashMap<String, u32>,
+    /// Project threads that already sent a push during their current user turn.
+    thread_pushed_turn: HashSet<String>,
+    /// Whether the active Main turn originated from a PC client.
+    main_turn_from_pc: bool,
+    /// Project threads whose active turn originated from a PC client.
+    thread_turn_from_pc: HashSet<String>,
+    /// Recent non-approval push fingerprints -> timestamp, to drop back-to-back duplicates.
+    recent_pushes: HashMap<(String, String, String, String), f64>,
 }
 impl State {
     fn is_open(&mut self, dev: &str) -> bool {
@@ -699,10 +1098,18 @@ impl State {
         if had && streams.is_empty() {
             self.live.left.insert(dev.into(), now());
         }
-        !streams.is_empty() && self.view.get(dev).is_none_or(|v| v != "hidden")
+        !streams.is_empty() && !self.unfocused.contains(dev) && self.view.get(dev).is_none_or(|v| v != "hidden")
     }
     fn on_chat(&mut self, dev: &str) -> bool {
         self.is_open(dev) && self.view.get(dev).map(String::as_str).unwrap_or("chat") == "chat"
+    }
+    fn any_open(&mut self) -> bool {
+        let devs: Vec<String> = self.live.live.keys().cloned().collect();
+        devs.iter().any(|d| self.is_open(d))
+    }
+    fn any_on_chat(&mut self) -> bool {
+        let devs: Vec<String> = self.live.live.keys().cloned().collect();
+        devs.iter().any(|d| self.on_chat(d))
     }
 }
 #[derive(Clone, Copy)]
@@ -713,7 +1120,7 @@ enum Only {
 }
 impl Push {
     pub fn new(events: Arc<EventLog>, auth: Option<Arc<Auth>>, fcm: Fcm, webpush: WebPush) -> Arc<Push> {
-        Self::with_brand(events, auth, fcm, webpush, crate::brand::DEFAULT)
+        Self::with_ntfy(events, auth, fcm, webpush, Ntfy::disabled(), crate::brand::DEFAULT)
     }
     pub fn with_brand(
         events: Arc<EventLog>,
@@ -733,6 +1140,28 @@ impl Push {
         apns: Apns,
         brand: &str,
     ) -> Arc<Push> {
+        Self::with_transports(events, auth, fcm, apns, webpush, Ntfy::disabled(), brand)
+    }
+    pub fn with_ntfy(
+        events: Arc<EventLog>,
+        auth: Option<Arc<Auth>>,
+        fcm: Fcm,
+        webpush: WebPush,
+        ntfy: Ntfy,
+        brand: &str,
+    ) -> Arc<Push> {
+        let apns = Apns::new(default_apns_path(&fcm.key_path));
+        Self::with_transports(events, auth, fcm, apns, webpush, ntfy, brand)
+    }
+    fn with_transports(
+        events: Arc<EventLog>,
+        auth: Option<Arc<Auth>>,
+        fcm: Fcm,
+        apns: Apns,
+        webpush: WebPush,
+        ntfy: Ntfy,
+        brand: &str,
+    ) -> Arc<Push> {
         Arc::new(Push {
             events,
             auth,
@@ -740,6 +1169,7 @@ impl Push {
             fcm,
             apns,
             webpush,
+            ntfy,
             stream: Stream::default(),
             hooks: std::sync::OnceLock::new(),
             st: Mutex::default(),
@@ -758,6 +1188,7 @@ impl Push {
             Some(d) => {
                 let id = s.live.add(d, alive);
                 s.view.remove(d);
+                s.unfocused.remove(d);
                 s.pings.clear();
                 s.keyed.clear();
                 id
@@ -784,6 +1215,16 @@ impl Push {
             self.session_wake.notify_waiters();
         }
     }
+    /// Whether a device's window is focused: an unfocused desktop or browser window counts as away for pushes.
+    pub fn set_focused(&self, dev: Option<&str>, focused: bool) {
+        let Some(d) = dev else { return };
+        let mut s = self.st.lock().unwrap();
+        if focused {
+            s.unfocused.remove(d);
+        } else {
+            s.unfocused.insert(d.into());
+        }
+    }
     pub fn viewing_sessions(&self, dev: Option<&str>) -> bool {
         let s = self.st.lock().unwrap();
         match dev {
@@ -804,6 +1245,89 @@ impl Push {
     }
     pub fn is_open(&self, dev: &str) -> bool {
         self.st.lock().unwrap().is_open(dev)
+    }
+    /// Resets per-turn push suppression when a new user turn begins in a project thread.
+    pub fn begin_thread_turn(&self, thread: &str) {
+        self.begin_turn(Some(thread), false);
+    }
+    /// Records whether the active turn on Main (`None`) or a project thread (`Some(id)`) started from PC.
+    /// Also clears per-turn duplicate suppression for a project thread.
+    pub fn begin_turn(&self, thread: Option<&str>, from_pc: bool) {
+        let mut s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => {
+                s.thread_pushed_turn.remove(id);
+                if from_pc {
+                    s.thread_turn_from_pc.insert(id.to_string());
+                } else {
+                    s.thread_turn_from_pc.remove(id);
+                }
+            }
+            None => s.main_turn_from_pc = from_pc,
+        }
+    }
+    /// Clears the active turn's PC-origin state when a turn finishes or resets.
+    pub fn end_turn(&self, thread: Option<&str>) {
+        let mut s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => {
+                s.thread_turn_from_pc.remove(id);
+                s.thread_pushed_turn.remove(id);
+            }
+            None => s.main_turn_from_pc = false,
+        }
+    }
+    /// Whether the active turn on Main (`None`) or a project thread (`Some(id)`) originated from PC.
+    pub fn turn_from_pc(&self, thread: Option<&str>) -> bool {
+        let s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => s.thread_turn_from_pc.contains(id),
+            None => s.main_turn_from_pc,
+        }
+    }
+    /// Returns false when an identical non-approval push was already dispatched within `DEDUP_WINDOW`.
+    fn allow_push(&self, data: &Data) -> bool {
+        if data.contains_key("cancel")
+            || is_one(data.get("test"))
+            || data.get("kind").and_then(Value::as_str) == Some("approval")
+        {
+            return true;
+        }
+        let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let key = (s("kind"), s("tag"), s("title"), s("body"));
+        let t = now();
+        let mut st = self.st.lock().unwrap();
+        st.recent_pushes.retain(|_, ts| t - *ts < DEDUP_WINDOW);
+        if st.recent_pushes.contains_key(&key) {
+            return false;
+        }
+        st.recent_pushes.insert(key, t);
+        true
+    }
+    /// Phones to push to, and whether ntfy should also receive this notification.
+    fn targets(&self, data: &Data, only: Only) -> (Vec<(String, Value)>, bool) {
+        let devices = self.auth.as_ref().map(|a| a.push_devices()).unwrap_or_default();
+        let mut s = self.st.lock().unwrap();
+        let phones = devices
+            .into_iter()
+            .filter_map(|d| {
+                let id = d["id"].as_str()?.to_string();
+                let keep = match only {
+                    Only::Closed => !s.is_open(&id),
+                    Only::OffChat => !s.on_chat(&id),
+                    Only::All => true,
+                };
+                keep.then(|| (id, d["push"].clone()))
+            })
+            .collect();
+        let send_ntfy = self.ntfy.ready()
+            && !data.contains_key("cancel")
+            && match only {
+                Only::All => true,
+                Only::OffChat => !s.any_on_chat(),
+                Only::Closed => !s.any_open(),
+            };
+        (phones, send_ntfy)
     }
     fn phones(&self, only: Only) -> Vec<(String, Value)> {
         let Some(auth) = &self.auth else { return vec![] };
@@ -837,7 +1361,7 @@ impl Push {
             _ => true,
         }
     }
-    async fn send(self: Arc<Self>, data: Data, ttl: u64, phones: Vec<(String, Value)>) {
+    async fn send(self: Arc<Self>, data: Data, ttl: u64, phones: Vec<(String, Value)>, send_ntfy: bool) {
         if let Some(auth) = &self.auth {
             for dev in self.stream.live_devices() {
                 if auth.device(&dev).is_none() {
@@ -858,11 +1382,20 @@ impl Push {
             })
             .collect();
         eprintln!(
-            "INFO seimei.push: push {}{} to {} phone(s)",
+            "INFO seimei.push: push {}{} to {} phone(s){}",
             data.get("kind").and_then(Value::as_str).unwrap_or(""),
             if data.contains_key("cancel") { " cancel" } else { "" },
-            phones.len()
+            phones.len(),
+            if send_ntfy { " + ntfy" } else { "" }
         );
+        // Send to ntfy concurrently so a slow or unreachable ntfy server never blocks phone push channels.
+        if send_ntfy && !data.contains_key("cancel") {
+            let this = self.clone();
+            let ntfy_data = data.clone();
+            tokio::spawn(async move {
+                this.ntfy.send(&ntfy_data, &this.brand).await;
+            });
+        }
         let mut futs = Vec::with_capacity(phones.len());
         for (dev, rec) in phones {
             if !self.can_send(&rec) || (dev.starts_with("b:") && data.contains_key("cancel")) {
@@ -889,29 +1422,36 @@ impl Push {
         }
         futures_util::future::join_all(futs).await;
     }
-    fn dispatch(self: &Arc<Self>, data: Value, ttl: u64, phones: Vec<(String, Value)>) -> usize {
-        let n = phones.len();
+    fn dispatch(self: &Arc<Self>, data: Value, ttl: u64, phones: Vec<(String, Value)>, send_ntfy: bool) -> usize {
+        let n = phones.len() + usize::from(send_ntfy);
         let Value::Object(data) = data else { return 0 };
-        tokio::spawn(self.clone().send(data, ttl, phones));
+        tokio::spawn(self.clone().send(data, ttl, phones, send_ntfy));
         n
     }
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {
+        let Value::Object(data) = data else { return 0 };
+        let (phones, send_ntfy) = self.targets(&data, only);
+        let n = phones.len() + usize::from(send_ntfy);
+        if n > 0 && !self.allow_push(&data) {
+            return 0;
+        }
         if let Some(hooks) = self.hooks.get()
             && data.get("cancel").is_none()
         {
-            hooks.dispatch_notify(data["kind"].as_str().unwrap_or("ping"), &data);
+            hooks.dispatch_notify(data["kind"].as_str().unwrap_or("ping"), &Value::Object(data.clone()));
         }
-        let phones = self.phones(only);
-        self.dispatch(data, ttl, phones)
+        tokio::spawn(self.clone().send(data, ttl, phones, send_ntfy));
+        n
     }
     pub fn to(self: &Arc<Self>, devices: &[String], data: Value, ttl: u64) -> usize {
         let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| devices.contains(d)).collect();
-        self.dispatch(data, ttl, phones)
+        self.dispatch(data, ttl, phones, false)
     }
     pub fn test(self: &Arc<Self>, device: &str) {
         let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| d == device).collect();
         let data = json!({"kind": "ping", "tag": "test", "title": self.brand, "body": "Notifications work.", "alert": 1, "test": 1, "tab": "chat"});
-        self.dispatch(data, 300, phones);
+        let send_ntfy = self.ntfy.ready();
+        self.dispatch(data, 300, phones, send_ntfy);
     }
     pub async fn run(self: Arc<Self>) {
         loop {
@@ -987,6 +1527,21 @@ impl Push {
         }
     }
     pub fn ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
+        self.ping_for(None, title, body, level, key, reply)
+    }
+    /// A ping scoped to a project thread (or Main when None). Returns how many phones or ntfy targets it went to.
+    pub fn ping_for(
+        self: &Arc<Self>,
+        thread: Option<&str>,
+        title: &str,
+        body: &str,
+        level: &str,
+        key: Option<&str>,
+        reply: bool,
+    ) -> usize {
+        if reply && self.turn_from_pc(thread) {
+            return 0;
+        }
         let level = if LEVELS.iter().any(|(l, _)| *l == level) { level } else { "normal" };
         let title = chars(title.trim(), 120);
         let title = if title.is_empty() { self.brand.clone() } else { title };
@@ -994,10 +1549,16 @@ impl Push {
         let sound = level != "silent";
         let (tag, mut data) = if reply {
             let mut d = json!({"title": title, "body": body, "alert": sound as i32});
-            if let Some(id) = self.st.lock().unwrap().last_reply {
+            if thread.is_none()
+                && let Some(id) = self.st.lock().unwrap().last_reply
+            {
                 d["event"] = json!(id);
             }
-            ("reply".to_string(), d)
+            let tag = match thread {
+                Some(tid) => format!("thread:{tid}"),
+                None => "reply".to_string(),
+            };
+            (tag, d)
         } else if let Some(key) = key {
             let tag = format!("k:{}", chars(key.trim(), 60));
             let n = {
@@ -1035,11 +1596,31 @@ impl Push {
         data["kind"] = json!(level_channel(level));
         data["tag"] = json!(tag);
         data["tab"] = json!("chat");
-        self.fire(data, 3600, if reply { Only::OffChat } else { Only::Closed })
+        if let Some(tid) = thread {
+            data["thread"] = json!(tid);
+        }
+        let n = self.fire(data, 3600, if reply { Only::OffChat } else { Only::Closed });
+        if reply
+            && n > 0
+            && let Some(tid) = thread
+        {
+            self.st.lock().unwrap().thread_pushed_turn.insert(tid.to_string());
+        }
+        n
     }
     pub fn thread(self: &Arc<Self>, id: &str, name: &str, text: &str) -> usize {
+        {
+            let s = self.st.lock().unwrap();
+            if s.thread_pushed_turn.contains(id) || s.thread_turn_from_pc.contains(id) {
+                return 0;
+            }
+        }
         let data = json!({"kind": level_channel("normal"), "tag": format!("thread:{id}"), "thread": id, "title": chars(name, 120), "body": chars(text.trim(), 600), "alert": 1, "tab": "chat"});
-        self.fire(data, 3600, Only::Closed)
+        let n = self.fire(data, 3600, Only::Closed);
+        if n > 0 {
+            self.st.lock().unwrap().thread_pushed_turn.insert(id.to_string());
+        }
+        n
     }
     pub fn stream_device(&self, authorization: &str) -> Option<String> {
         let parts: Vec<&str> = authorization.split_whitespace().collect();
@@ -1283,5 +1864,323 @@ mod tests {
         assert!(reqs[0].contains("\"category\":\"reply\""));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_pc_client_classifies_desktop_browsers_mobile_and_unknown_headers() {
+        let mk = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    http::header::HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+        assert!(is_pc_client(&mk(&[("x-seimei-client", "desktop")])));
+        assert!(is_pc_client(&mk(&[("x-seimei-client", "PC")])));
+        assert!(is_pc_client(&mk(&[("user-agent", "seimei-desktop/0.2.0")])));
+        assert!(is_pc_client(&mk(&[("user-agent", "Seimei-Desktop/1.0")])));
+        assert!(!is_pc_client(&mk(&[
+            ("x-seimei-client", "mobile"),
+            ("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0"),
+        ])));
+        assert!(!is_pc_client(&mk(&[("x-seimei-client", "ios")])));
+        assert!(!is_pc_client(&mk(&[("x-seimei-client", "android")])));
+        for ua in [
+            "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        ] {
+            assert!(is_pc_client(&mk(&[("user-agent", ua)])), "expected PC for {ua}");
+        }
+        for ua in [
+            "Seimei/1.0 CFNetwork/1496.0.7 Darwin/23.5.0",
+            "Seimei-iOS/1.0",
+            "Seimei-Android/1.0",
+            "okhttp/4.12.0",
+            "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8)",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            "curl/8.5.0",
+            "python-requests/2.32.0",
+            "",
+        ] {
+            assert!(!is_pc_client(&mk(&[("user-agent", ua)])), "expected mobile/unknown for {ua}");
+        }
+        assert!(!is_pc_client(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn turn_origin_tracks_main_and_threads_independently() {
+        let dir = std::env::temp_dir().join(format!("seimei-turn-origin-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        assert!(!p.turn_from_pc(None));
+        assert!(!p.turn_from_pc(Some("t1")));
+        p.begin_turn(None, true);
+        assert!(p.turn_from_pc(None));
+        assert!(!p.turn_from_pc(Some("t1")));
+        p.begin_turn(Some("t1"), true);
+        assert!(p.turn_from_pc(Some("t1")));
+        assert!(!p.turn_from_pc(Some("t2")));
+        p.end_turn(None);
+        assert!(!p.turn_from_pc(None));
+        assert!(p.turn_from_pc(Some("t1")));
+        p.begin_turn(Some("t1"), false);
+        assert!(!p.turn_from_pc(Some("t1")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn allow_push_drops_exact_duplicates_but_keeps_approvals_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("seimei-push-dedup-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        let mk = |v: Value| -> Data {
+            let Value::Object(m) = v else { unreachable!() };
+            m
+        };
+        let ping = mk(json!({"kind": "ping", "tag": "reply", "title": "same", "body": "exact"}));
+        assert!(p.allow_push(&ping));
+        assert!(!p.allow_push(&ping));
+        let other = mk(json!({"kind": "ping", "tag": "reply", "title": "same", "body": "other"}));
+        assert!(p.allow_push(&other));
+        let approval = mk(json!({"kind": "approval", "tag": "approval:a1", "title": "same", "body": "exact"}));
+        assert!(p.allow_push(&approval));
+        assert!(p.allow_push(&approval));
+        let cancel = mk(json!({"kind": "ping", "tag": "approval:a1", "title": "same", "body": "exact", "cancel": 1}));
+        assert!(p.allow_push(&cancel));
+        assert!(p.allow_push(&cancel));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ntfy_config_parses_click_url_deep_links_and_rejects_bad_values() {
+        let parse = |raw: &str, origin: Option<&str>| {
+            let v: toml::Value = toml::from_str(raw).unwrap();
+            NtfyConfig::from_toml(Some(&v), origin)
+        };
+        assert_eq!(NtfyConfig::from_toml(None, Some("https://seimei.example")).unwrap(), None);
+        assert_eq!(parse("", Some("https://seimei.example")).unwrap(), None);
+        assert_eq!(parse("url = \"https://ntfy.sh\"\ntopic = \"alerts\"\nenabled = false\n", None).unwrap(), None);
+        let cfg = parse(
+            "url = \"https://ntfy.sh/\"\ntopic = \"/my-topic/\"\ntoken_file = \"~/ntfy-token\"\n",
+            Some("https://seimei.example"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.url, "https://ntfy.sh");
+        assert_eq!(cfg.topic, "my-topic");
+        assert_eq!(cfg.click_url.as_deref(), Some("https://seimei.example"));
+        assert_eq!(cfg.token_file, Some(PathBuf::from(crate::paths::expand("~/ntfy-token"))));
+        assert!(cfg.enabled);
+        let custom = parse(
+            "url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"https://app.example/chat\"\n",
+            Some("https://seimei.example"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.click_url.as_deref(), Some("https://app.example/chat"));
+        for deep in ["seimei://", "seimei://chat", "seimei://agents", "seimei://chat?thread=t1"] {
+            let parsed = parse(
+                &format!("url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"{deep}\"\n"),
+                Some("https://seimei.example"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(parsed.click_url.as_deref(), Some(deep));
+        }
+        let cleared =
+            parse("url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"\"\n", Some("https://seimei.example"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(cleared.click_url, None);
+        assert!(parse("url = \"https://ntfy.sh\"\n", None).is_err());
+        assert!(parse("topic = \"only-topic\"\n", None).is_err());
+        assert!(parse("enabled = true\n", None).is_err());
+        assert!(parse("url = \"ftp://ntfy.sh\"\ntopic = \"t\"\n", None).is_err());
+        assert!(parse("url = \"https://ntfy.sh\"\ntopic = \"a/b\"\n", None).is_err());
+        assert!(parse("url = \"https://ntfy.sh\"\ntopic = \"has space\"\n", None).is_err());
+        for bad_click in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/a",
+            "seimei:chat",
+            "seimei://chat\\nX-Bad: 1",
+            "seimei://chat with space",
+        ] {
+            let raw = format!("url = \"https://ntfy.sh\"\ntopic = \"t\"\nclick_url = \"{bad_click}\"\n");
+            assert!(parse(&raw, None).is_err(), "must reject {bad_click}");
+        }
+        let bad: toml::Value = toml::from_str("url = \"not-a-url\"\ntopic = \"t\"\n").unwrap();
+        assert!(!Ntfy::from_toml(Some(&bad), None).ready());
+    }
+
+    #[test]
+    fn ntfy_priority_tags_and_message_formatting_with_thread_deep_links() {
+        let mk = |v: Value| -> Data {
+            let Value::Object(m) = v else { unreachable!() };
+            m
+        };
+        assert_eq!(ntfy_priority(&mk(json!({"kind": "quiet", "alert": "0"}))), 2);
+        assert_eq!(ntfy_priority(&mk(json!({"kind": "ping", "alert": "1"}))), 3);
+        assert_eq!(ntfy_priority(&mk(json!({"kind": "ping", "alert": "0"}))), 2);
+        assert_eq!(ntfy_priority(&mk(json!({"kind": "urgent", "alert": "1"}))), 4);
+        assert_eq!(ntfy_priority(&mk(json!({"kind": "approval", "alert": "1", "aid": "a1"}))), 4);
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "ping", "test": "1"}))), "white_check_mark,test");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "approval", "aid": "a1"}))), "bell,approval");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "approval", "plain": "1"}))), "question,approval");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "urgent"}))), "warning,urgent");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "quiet"}))), "no_bell");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "ping", "tag": "reply"}))), "speech_balloon");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "ping", "tag": "thread:t1"}))), "speech_balloon");
+        assert_eq!(ntfy_tags(&mk(json!({"kind": "ping", "tag": "k:build"}))), "bell");
+        let ntfy = Ntfy::new(NtfyConfig {
+            url: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_file: None,
+            click_url: Some("https://seimei.example".into()),
+            enabled: true,
+        });
+        assert_eq!(
+            ntfy.build_message(&mk(json!({"kind": "approval", "tag": "approval:a1", "cancel": "1"})), "kuro"),
+            None
+        );
+        let m = ntfy
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "Build done", "body": "all green", "alert": "1"})),
+                "kuro",
+            )
+            .unwrap();
+        assert_eq!(m.endpoint, "https://ntfy.example/alerts");
+        assert_eq!(m.title, "kuro: Build done");
+        assert_eq!(m.title_header, "kuro: Build done");
+        assert_eq!(m.body, "all green");
+        assert_eq!(m.priority, 3);
+        assert_eq!(m.tags, "bell");
+        assert_eq!(m.click.as_deref(), Some("https://seimei.example"));
+        let m = ntfy
+            .build_message(
+                &mk(json!({"kind": "approval", "aid": "a1", "title": "kuro wants to run", "body": "ls -la", "alert": "1"})),
+                "kuro",
+            )
+            .unwrap();
+        assert_eq!(m.title, "kuro wants to run");
+        assert_eq!(m.priority, 4);
+        assert_eq!(m.tags, "bell,approval");
+        let m = ntfy
+            .build_message(&mk(json!({"kind": "quiet", "title": "backup done", "body": "", "alert": "0"})), "kuro")
+            .unwrap();
+        assert_eq!((m.title.as_str(), m.body.as_str(), m.priority), ("kuro", "backup done", 2));
+        let utf8 = ntfy
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "\u{30d3}\u{30eb}\u{30c9}\u{5b8c}\u{4e86}", "body": "ok", "alert": "1"})),
+                "kuro",
+            )
+            .unwrap();
+        assert_eq!(utf8.title, "kuro: \u{30d3}\u{30eb}\u{30c9}\u{5b8c}\u{4e86}");
+        assert!(utf8.title_header.starts_with("=?utf-8?B?") && utf8.title_header.ends_with("?="));
+        assert!(utf8.title_header.is_ascii());
+        let deep_ntfy = Ntfy::new(NtfyConfig {
+            url: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_file: None,
+            click_url: Some("seimei://chat".into()),
+            enabled: true,
+        });
+        let main_m = deep_ntfy
+            .build_message(&mk(json!({"kind": "ping", "title": "done", "body": "ok", "tab": "chat"})), "kuro")
+            .unwrap();
+        assert_eq!(main_m.click.as_deref(), Some("seimei://chat"));
+        let thread_m = deep_ntfy
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t-demo1", "tab": "chat"})),
+                "kuro",
+            )
+            .unwrap();
+        assert_eq!(thread_m.click.as_deref(), Some("seimei://chat?thread=t-demo1"));
+        let bare_deep = Ntfy::new(NtfyConfig {
+            url: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_file: None,
+            click_url: Some("seimei://".into()),
+            enabled: true,
+        });
+        let bare_main = bare_deep
+            .build_message(&mk(json!({"kind": "ping", "title": "done", "body": "ok", "tab": "chat"})), "kuro")
+            .unwrap();
+        assert_eq!(bare_main.click.as_deref(), Some("seimei://chat"));
+        let bare_thread = bare_deep
+            .build_message(&mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t1"})), "kuro")
+            .unwrap();
+        assert_eq!(bare_thread.click.as_deref(), Some("seimei://chat?thread=t1"));
+        let web_thread = ntfy
+            .build_message(&mk(json!({"kind": "ping", "title": "alpha", "body": "done", "thread": "t-demo1"})), "kuro")
+            .unwrap();
+        assert_eq!(web_thread.click.as_deref(), Some("https://seimei.example/#thread=t-demo1"));
+    }
+
+    #[test]
+    fn opened_clears_stale_unfocused() {
+        let dir = std::env::temp_dir().join(format!("seimei-push-focus-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        p.set_focused(Some("anon:pc"), false);
+        assert!(!p.is_open("anon:pc"));
+        let id = p.opened(Some("anon:pc"), Box::new(|| true));
+        assert!(p.is_open("anon:pc"));
+        p.set_focused(Some("anon:pc"), false);
+        assert!(!p.is_open("anon:pc"));
+        p.closed(Some("anon:pc"), id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn end_turn_clears_thread_pushed_guard_and_pc_origin() {
+        let dir = std::env::temp_dir().join(format!("seimei-push-endturn-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(events, None, Fcm::new(dir.join("none.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        p.begin_turn(Some("t1"), true);
+        p.st.lock().unwrap().thread_pushed_turn.insert("t1".into());
+        assert!(p.turn_from_pc(Some("t1")));
+        p.end_turn(Some("t1"));
+        let s = p.st.lock().unwrap();
+        assert!(!s.thread_turn_from_pc.contains("t1"));
+        assert!(!s.thread_pushed_turn.contains("t1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ntfy_token_file_trims_whitespace_and_never_leaks_secret_in_errors() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-ntfy-tok-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("ntfy-token");
+        {
+            let mut f =
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&good).unwrap();
+            f.write_all(b"  tk_secret_value_123 \n").unwrap();
+        }
+        assert_eq!(read_ntfy_token(&good).unwrap(), "tk_secret_value_123");
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "  \n\t ").unwrap();
+        assert!(read_ntfy_token(&empty).unwrap_err().contains("is empty"));
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "tk_super_secret\nsecond_line").unwrap();
+        let err = read_ntfy_token(&bad).unwrap_err();
+        assert!(!err.contains("tk_super_secret"), "token must never appear in error: {err}");
+        assert!(read_ntfy_token(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

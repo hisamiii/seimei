@@ -14,6 +14,11 @@ use crate::workers::{THREAD_TOOLS, harness};
 
 const WORKER_SKILLS: [&str; 2] = ["code-review", "simplify"];
 
+/// Global skill folders read by this harness, relative to home.
+pub fn skill_dirs() -> &'static [&'static str] {
+    &[".claude/skills"]
+}
+
 pub struct Session {
     client: Client,
     session: String,

@@ -8,7 +8,7 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             ┌──────────────────────────────────┼──────────────────────────────┐
             │ server (HTTP, SSE, the web page) │ events.rs (append-only log)  │
             │ auth.rs (password, passkeys,     │ push.rs (FCM, Web Push,      │
-            │   paired phones)                 │   background stream)         │
+            │   paired phones)                 │   ntfy, background stream)   │
             ├──────────────────────────────────┴──────────────────────────────┤
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
@@ -110,11 +110,12 @@ Everything the page shows is an event in `events.jsonl` in the state folder. Cli
 
 Event ids are dense. They start from 1, or from the old last id after the log is cleared. Transient events, `events.flash`, are sent but never stored. The server sends a data ping every 15 seconds, and a client that hears nothing for 40 seconds shows "away". This matters because a suspended server never closes the socket.
 
-Push goes to phones only while they are away, so the server holds pushes while the app is open. There are three ways to deliver:
+Push goes to phones only while they are away, so the server holds pushes while the app is open. Replies to messages sent from the desktop app or a desktop browser are skipped on phones even after that window closes, while approval cards and non-reply alerts still follow normal presence. There are four ways to deliver:
 
 - FCM, for builds with a Firebase config.
 - Web Push (RFC 8291) through a UnifiedPush distributor.
 - seimei's own background stream, when the phone has neither.
+- An optional ntfy topic, set in `[ntfy]`, for phones without a push registration.
 
 A browser turns on notifications in Settings, under Notifications. The page subscribes through the Push API, and `/sw.js` shows what comes while the page is closed or its tab is hidden. The subscription ends with the browser's login. Opening the page clears what it shows. A browser gets no take-backs, because it would show an empty notification.
 

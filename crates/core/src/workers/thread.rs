@@ -50,6 +50,8 @@ pub struct NewThread {
     pub files: Vec<Value>,
     pub quote: Option<Quote>,
     pub by_seimei: bool,
+    pub from_pc: bool,
+    pub cwd: Option<String>,
     pub fork_context: Option<String>,
     pub forked_from: Option<i64>,
     pub forked_count: Option<usize>,
@@ -150,6 +152,9 @@ impl Session {
         });
         if answered {
             self.pool.thread_answered(&self.w, &text);
+        }
+        if let Some(push) = self.pool.push.get() {
+            push.end_turn(Some(&self.w.id));
         }
         self.go_idle();
     }
@@ -369,13 +374,15 @@ impl Pool {
             fork_context,
             forked_from: last_id,
             forked_count: Some(count),
+            ..NewThread::default()
         })
         .await
     }
 
     pub async fn start_thread(&self, t: NewThread) -> Result<Arc<Worker>, String> {
         let is_fork = t.forked_count.is_some() || t.fork_context.is_some();
-        if t.text.trim().is_empty() && !is_fork {
+        let has_name = t.name.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if t.text.trim().is_empty() && !is_fork && !has_name {
             return Err("Add a message to start a project.".into());
         }
         let (at, harness, reg) = (now(), self.thread_harness().map(String::from), self.registry());
@@ -394,11 +401,18 @@ impl Pool {
         } else {
             String::new()
         };
+        let cwd = t
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::paths::expand)
+            .unwrap_or_else(|| self.last_cwd());
         let rec = Record {
             id: hex(&random_bytes(4)),
             name,
             task: t.shown.clone().unwrap_or_else(|| t.text.clone()),
-            cwd: self.last_cwd(),
+            cwd,
             model,
             subagents: crate::plan::get().quick.clone(),
             session_id: uuid4(),
@@ -450,7 +464,7 @@ impl Pool {
             extra.insert("quote_id".into(), json!(q.id));
             text = format!("[About this message in seimei's chat: \"{}\"]\n{text}", chars(&q.text, 4000));
         }
-        if let Err(e) = self.thread_say(&w, &text, Some(&shown), t.files, t.by_seimei, extra).await {
+        if let Err(e) = self.thread_say_from(&w, &text, Some(&shown), t.files, t.by_seimei, extra, t.from_pc).await {
             w.add(json!({"type": "system", "level": "error", "text": format!("Couldn't start: {e}")}));
             w.set("idle", |_| {});
             return Err(e);
@@ -465,13 +479,45 @@ impl Pool {
         shown: Option<&str>,
         files: Vec<Value>,
         by_seimei: bool,
+        extra: Map<String, Value>,
+    ) -> Result<(), String> {
+        self.thread_say_from(w, text, shown, files, by_seimei, extra, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn thread_say_from(
+        &self,
+        w: &Arc<Worker>,
+        text: &str,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        by_seimei: bool,
+        extra: Map<String, Value>,
+        from_pc: bool,
+    ) -> Result<(), String> {
+        self.thread_say_with_prompt_from(w, text, None, shown, files, by_seimei, extra, from_pc).await
+    }
+
+    /// Sends a project thread message whose logged command text differs from the prompt delivered to its agent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn thread_say_with_prompt_from(
+        &self,
+        w: &Arc<Worker>,
+        text: &str,
+        prompt: Option<&str>,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        by_seimei: bool,
         mut extra: Map<String, Value>,
+        from_pc: bool,
     ) -> Result<(), String> {
         let fork_ctx = w.with_rec(|r| {
             let t = r.thread.as_ref().ok_or("not a project")?;
             Ok::<_, String>((!t.fork_context_injected).then(|| t.fork_context.clone()).flatten())
         })?;
-        let mut body = if by_seimei {
+        let mut body = if let Some(prompt) = prompt {
+            prompt.to_string()
+        } else if by_seimei {
             extra.insert("from".into(), json!("seimei"));
             format!("[seimei] {text}")
         } else {
@@ -491,6 +537,9 @@ impl Pool {
             }
         });
         w.send_with(&body, shown.as_deref(), files, extra).await?;
+        if let Some(push) = self.push.get() {
+            push.begin_turn(Some(&w.id), from_pc && !by_seimei);
+        }
         if !by_seimei {
             self.thread_seen(w, w.log.last_id());
         }
@@ -639,7 +688,13 @@ impl Pool {
         let mut extra = Map::new();
         extra.insert("from".into(), json!("workspace"));
         let prompt = format!("[workspace] {summary}");
+        if let Some(push) = self.push.get() {
+            push.begin_turn(Some(&ws.id), false);
+        }
         if let Err(e) = ws.send_with(&prompt, Some(summary), vec![], extra).await {
+            if let Some(push) = self.push.get() {
+                push.end_turn(Some(&ws.id));
+            }
             ws.add(json!({
                 "type": "system",
                 "level": "warn",
