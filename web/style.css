@@ -653,6 +653,12 @@ mark {
   flex: none; width: 48px; padding: 0;
   border-radius: var(--m3-list-inner) var(--m3-list-outer) var(--m3-list-outer) var(--m3-list-inner);
 }
+.split-btn > .btn:first-child:active {
+  border-radius: var(--m3-list-outer) var(--m3-list-inner) var(--m3-list-inner) var(--m3-list-outer);
+}
+.split-btn > .btn:last-child:active {
+  border-radius: var(--m3-list-inner) var(--m3-list-outer) var(--m3-list-outer) var(--m3-list-inner);
+}
 .sheet-foot > .btn:not(.text) + .split-btn > .btn:first-child { border-radius: var(--m3-list-inner); }
 .info-hero { display: flex; align-items: center; gap: 12px; padding-right: 36px; }
 .info-shape {
