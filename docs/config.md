@@ -61,6 +61,11 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `timeout_secs`, `ttl_secs` | `[usage]` defaults | per-source timeout and cache TTL overrides |
 | `[locks.<name>]` | `check_command` | none | gate command run after a lock holder exits before handoff |
 | | `timeout_secs` | 30 | timeout for `check_command` (1 to 300 s) |
+| `[ntfy]` | `url` | none | ntfy server base URL |
+| | `topic` | none | ntfy topic name to publish to |
+| | `token_file` | none | file with a Bearer token for protected topics |
+| | `click_url` | `[server] origin` | URL or app deep link (e.g. `seimei://chat`) opened on tap |
+| | `enabled` | `true` | turn ntfy off while keeping its keys |
 | `[asr]` | `mode` | `transcribe` | `transcribe` for text, or `voice_note` for native WAV |
 | | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
 | | `google_model` | `gemini-transcribe-live-1` | direct Google live transcription model |
@@ -150,6 +155,7 @@ Notes on the keys:
 
 - `accounts`, `label`, `resets_at`, and `detail` are optional; `resets_at` accepts an RFC3339 timestamp or Unix epoch seconds.
 - `[locks.<name>]` configures an optional `check_command` for shikigami summoned with `lock = "<name>"`. Only one running shikigami holds a given lock name at a time; others queue FIFO and auto-start when released. When `check_command` is set, seimei runs it after a holder exits with `SEIMEI_LOCK_NAME`, `SEIMEI_PREV_WORKER_ID`, `SEIMEI_PREV_WORKER_NAME`, `SEIMEI_PREV_WORKER_STATE`, `SEIMEI_NEXT_WORKER_ID`, and `SEIMEI_NEXT_WORKER_NAME` in its environment. A non-zero exit or timeout fails closed, marks ready waiters `blocked`, and wakes the dispatcher.
+- `[ntfy]` sends approval cards, pings, watch pings and test notifications to an ntfy topic over HTTP. Set `chmod 600` on `token_file`. Set `click_url = "seimei://chat"` to open the app directly (thread notifications append `?thread=<id>`); leave `click_url` empty to omit the tap URL.
 - `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset. `[workers] brief_prefix` prepends global rules to every worker prompt alongside any per-project `.seimei/workers.md` or `WORKERS.md`.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.
 - On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. The agent uses its own auto-compaction window, so `compact_window` applies to Claude Code only. `model` sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP. Idle and manual compaction work on Claude Code and Antigravity CLI.

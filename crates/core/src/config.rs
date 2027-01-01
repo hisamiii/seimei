@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::workers::{CONTEXTS, EFFORTS, MODELS, harness};
 use crate::{permissions, theme, util};
 
-pub const SECTIONS: [&str; 16] = [
+pub const SECTIONS: [&str; 17] = [
     "server",
     "theme",
     "host",
@@ -23,12 +23,13 @@ pub const SECTIONS: [&str; 16] = [
     "locks",
     "notify",
     "hooks",
+    "ntfy",
     "plugins",
     "asr",
     "voice",
 ];
 pub const LIVE_SECTIONS: [&str; 1] = ["theme"];
-pub const RESTART_SECTIONS: [&str; 15] = [
+pub const RESTART_SECTIONS: [&str; 16] = [
     "server",
     "host",
     "sessions",
@@ -41,6 +42,7 @@ pub const RESTART_SECTIONS: [&str; 15] = [
     "locks",
     "notify",
     "hooks",
+    "ntfy",
     "plugins",
     "asr",
     "voice",
@@ -66,6 +68,7 @@ pub struct Config {
     pub locks: Option<toml::Table>,
     pub notify: Option<toml::Table>,
     pub hooks: Option<toml::Table>,
+    pub ntfy: Option<toml::Value>,
     pub asr: Option<toml::Value>,
     pub voice: Option<toml::Value>,
     pub theme: Option<toml::Table>,
@@ -441,6 +444,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         "workers": {"harness": str_opt(cfg.workers.as_ref(), "harness"), "permissions": permissions::worker_permission_label(cfg.workers.as_ref(), &cfg.approvals), "brief_prefix": str_opt(cfg.workers.as_ref(), "brief_prefix")},
         "agents": agents, "usage": tbl_json(cfg.usage.as_ref()), "locks": tbl_json(cfg.locks.as_ref()),
         "notify": tbl_json(cfg.notify.as_ref()), "hooks": tbl_json(cfg.hooks.as_ref()),
+        "ntfy": cfg.ntfy.as_ref().and_then(|v| serde_json::to_value(v).ok()).unwrap_or_else(|| json!({})),
         "plugins": {"enabled": str_vec(Some(&cfg.plugins), "enabled"), "settings": plugin_settings},
         "asr": asr_json, "voice": crate::voice::Config::from_toml(cfg.voice.as_ref()),
     })
@@ -699,6 +703,15 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
         },
     );
     crate::hooks::validate(parsed.notify.as_ref(), parsed.hooks.as_ref(), &mut errs);
+    if let Some(v) = parsed.ntfy.as_ref() {
+        if v.is_table() {
+            if let Err(e) = crate::push::NtfyConfig::from_toml(Some(v), parsed.server.origin.as_deref()) {
+                errs.push(e);
+            }
+        } else {
+            errs.push("[ntfy] must be a table".into());
+        }
+    }
     for item in parsed.approvals.get("deny_paths").and_then(|v| v.as_array()).into_iter().flatten() {
         if !item.as_str().is_some_and(|p| crate::paths::expand(p).starts_with('/')) {
             errs.push(format!("[approvals] deny_paths entry {item} must be an absolute or ~/ path"));

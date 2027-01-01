@@ -189,7 +189,22 @@ pub fn result_text(content: &Value) -> String {
 #[derive(Clone)]
 pub enum Source {
     User(i64),
+    UserPc(i64),
     Event(String, Class),
+}
+
+impl Source {
+    fn user_id(&self) -> Option<(i64, bool)> {
+        match self {
+            Source::User(id) => Some((*id, false)),
+            Source::UserPc(id) => Some((*id, true)),
+            Source::Event(..) => None,
+        }
+    }
+
+    fn is_user(&self) -> bool {
+        matches!(self, Source::User(_) | Source::UserPc(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -580,6 +595,7 @@ impl Dispatcher {
         reply: Option<&Value>,
         thread: Option<(&str, &str)>,
         spoken: Option<&str>,
+        from_pc: bool,
     ) -> i64 {
         let mut ev = json!({"type": "user", "text": text});
         if spoken.is_some() {
@@ -658,7 +674,8 @@ impl Dispatcher {
                 listed.join("\n")
             );
         }
-        let _ = self.tx.send(Cmd::Deliver { text: body, images, src: Some(Source::User(id)) });
+        let src = if from_pc { Source::UserPc(id) } else { Source::User(id) };
+        let _ = self.tx.send(Cmd::Deliver { text: body, images, src: Some(src) });
         id
     }
 
@@ -671,15 +688,35 @@ impl Dispatcher {
         cid: Option<&str>,
         reply: Option<&Value>,
     ) {
-        self.post(text, names, images, files, cid, reply, None, None);
+        self.send_from(text, names, images, files, cid, reply, false);
+    }
+
+    /// Sends a user message, recording whether it originated from a PC client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_from(
+        &self,
+        text: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) {
+        self.post(text, names, images, files, cid, reply, None, None, from_pc);
     }
 
     pub fn send_from_thread(&self, text: &str, thread: (&str, &str), reply: Option<&Value>) {
-        self.post(text, &[], vec![], &[], None, reply, Some(thread), None);
+        self.send_from_thread_from(text, thread, reply, false);
+    }
+
+    /// Sends a project thread's message to Main, recording whether it originated from a PC client.
+    pub fn send_from_thread_from(&self, text: &str, thread: (&str, &str), reply: Option<&Value>, from_pc: bool) {
+        self.post(text, &[], vec![], &[], None, reply, Some(thread), None, from_pc);
     }
 
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(extra))
+        self.post(text, &[], vec![], &[], None, None, None, Some(extra), false)
     }
 
     pub fn send_spoken_audio(&self, wav_bytes: &[u8], extra: &str) -> i64 {
@@ -1357,7 +1394,7 @@ impl LoopState {
     fn offline_cmd(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Deliver { text, images, src } => {
-                let raw_user = matches!(src, Some(Source::User(_)));
+                let raw_user = src.as_ref().is_some_and(Source::is_user);
                 self.pending.push_back(Pending { text, images, src, raw_user });
                 self.set(None, Some(true));
             }
@@ -1409,7 +1446,7 @@ impl LoopState {
     }
 
     fn send_now(&mut self, h: &mut Box<dyn Harness>, mut p: Pending, allow_drift: bool) -> Result<(), String> {
-        let is_user = matches!(p.src, Some(Source::User(_)));
+        let is_user = p.src.as_ref().is_some_and(Source::is_user);
         if p.raw_user || !is_user {
             p.text = self.prepare_text(p.text, !p.images.is_empty(), is_user, allow_drift);
         }
@@ -1432,11 +1469,11 @@ impl LoopState {
         src: Option<Source>,
     ) -> Result<(), String> {
         if self.compact.compacting {
-            let raw_user = matches!(src, Some(Source::User(_)));
+            let raw_user = src.as_ref().is_some_and(Source::is_user);
             self.deferred.push_back(Pending { text, images, src, raw_user });
             return Ok(());
         }
-        let is_user = matches!(src, Some(Source::User(_)));
+        let is_user = src.as_ref().is_some_and(Source::is_user);
         if is_user {
             if let Some(bundled) = self.arrivals.flush() {
                 self.add_note(bundled.strip_prefix("[seimei] ").unwrap_or(&bundled).into(), None);
@@ -1594,6 +1631,7 @@ impl LoopState {
     }
 
     fn end_turn(&mut self, error: Option<String>, dropped: usize) {
+        self.d.tools.push.end_turn(None);
         self.route_held(self.class != Class::Noise);
         if self.d.tools.offer.swap(false, Ordering::SeqCst) {
             let _ = self.d.tools.offer_on(None);
@@ -1624,14 +1662,15 @@ impl LoopState {
                 self.set(None, Some(true));
                 (self.head_buf, self.head_done, self.block_lane) = (String::new(), false, None);
                 let drained: Vec<Source> = self.inputs.drain(..).collect();
-                if let Some(id) = drained.iter().rev().find_map(|s| match s {
-                    Source::User(id) => Some(*id),
-                    _ => None,
-                }) {
+                if let Some((id, from_pc)) = drained.iter().rev().find_map(Source::user_id) {
+                    self.d.tools.push.begin_turn(None, from_pc);
                     self.d
                         .events
                         .set_turn(serde_json::Map::from_iter([("lane".into(), json!("c")), ("re".into(), json!(id))]));
                 } else {
+                    if drained.iter().any(|s| matches!(s, Source::Event(..))) {
+                        self.d.tools.push.begin_turn(None, false);
+                    }
                     for s in &drained {
                         if let Source::Event(_, c) = s {
                             self.class = self.class.max(*c);
@@ -1964,6 +2003,7 @@ impl LoopState {
     }
 
     async fn on_disconnect(&mut self, h: &mut Box<dyn Harness>) {
+        self.d.tools.push.end_turn(None);
         self.route_held(false);
         self.compact.compacting = false;
         self.set(Some(false), None);

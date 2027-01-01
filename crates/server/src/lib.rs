@@ -970,8 +970,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/search", get(search))
         .route("/api/stream", get(stream))
         .route("/api/presence", post(|State(a): Shared, h: HeaderMap, JsonObj(b): JsonObj| async move {
-            let v = chars(&as_text(&b["view"]), 20);
-            if !v.is_empty() { a.push.shows(a.auth.as_ref().and_then(|x| x.client_of(&h)).as_deref(), &v); }
+            let v = chars(&as_text(&b["view"]), 80);
+            let dev = presence_client(&a, &h);
+            if !v.is_empty() { a.push.shows(dev.as_deref(), &v); }
+            if let Some(focused) = b.get("focused").and_then(Value::as_bool) {
+                a.push.set_focused(dev.as_deref(), focused);
+            }
             ok_true()
         }))
         .route("/api/config", get(|State(a): Shared| async move {
@@ -1113,7 +1117,7 @@ pub fn router(app: Arc<App>) -> Router {
                 ok(json!({"vapid": a.push.webpush.public(), "way": rec.as_ref().map(Push::way), "sending": rec.as_ref().is_some_and(|r| a.push.can_send(r))}))
             }).post(devices_push_set))
             .route("/api/devices/push/test", post(|State(a): Shared, PhoneDevice(dev): PhoneDevice| async move {
-                if auth(&a).device(&dev).and_then(|d| d.push).is_none() {
+                if auth(&a).device(&dev).and_then(|d| d.push).is_none() && !a.push.ntfy.ready() {
                     return Err(ApiError::status(StatusCode::CONFLICT, "this phone has no notifications registered"));
                 }
                 a.push.test(&dev);
@@ -1200,6 +1204,13 @@ fn sse(ev: &Value) -> Bytes {
     buf.extend_from_slice(b"\n\n");
     Bytes::from(buf)
 }
+/// Stable presence key for a connected client: paired device or cookie session with auth, or a synthetic key without auth.
+fn presence_client(app: &App, headers: &HeaderMap) -> Option<String> {
+    match &app.auth {
+        Some(a) => a.client_of(headers),
+        None => Some(if seimei_core::push::is_pc_client(headers) { "anon:pc".into() } else { "anon:client".into() }),
+    }
+}
 async fn send_sse(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     shut: &mut tokio::sync::watch::Receiver<bool>,
@@ -1218,7 +1229,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
     let ping = q.q_u64("ping").map(|s| Duration::from_secs(s.clamp(15, 75))).unwrap_or(DEFAULT_HEARTBEAT);
     let cap = q.q_u64("cap").map(|n| (n as usize).clamp(1, 1000)).unwrap_or(250);
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(256);
-    let (device, alive) = (app.auth.as_ref().and_then(|a| a.client_of(&headers)), tx.clone());
+    let (device, alive) = (presence_client(&app, &headers), tx.clone());
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
         let (mut shut, mut sub, ev_log) = (app.shutdown_rx(), app.events.subscribe_client(), app.events.clone());
@@ -1723,7 +1734,7 @@ fn requester(app: &App, headers: &HeaderMap) -> Option<String> {
     })
 }
 
-async fn send(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+async fn send(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     let (said_txt, raw_imgs) =
         (as_text(&b["text"]).trim().to_string(), b["images"].as_array().cloned().unwrap_or_default());
     let (mut infos, _) = resolve_uploads(&app, &b["files"])?;
@@ -1769,7 +1780,8 @@ async fn send(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
         None => None,
     };
     app.approvals.chat();
-    app.dispatcher.send(&said_txt, &names, saved, &infos, cid_opt, reply.as_deref());
+    let from_pc = seimei_core::push::is_pc_client(&headers);
+    app.dispatcher.send_from(&said_txt, &names, saved, &infos, cid_opt, reply.as_deref(), from_pc);
     ok_true()
 }
 
@@ -1987,7 +1999,7 @@ async fn thread_fork(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
     Ok(ok(json!({"ok": true, "thread": row, "workspace": row, "forked_count": forked_count})))
 }
 
-async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
+async fn thread_start(State(app): Shared, headers: HeaderMap, JsonObj(b): JsonObj) -> ApiResult {
     if flag(&b["fork"]) {
         return thread_fork(State(app), JsonObj(b)).await;
     }
@@ -2007,6 +2019,7 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
         }
     };
     let name = b["title"].as_str().or_else(|| b["name"].as_str()).map(String::from);
+    let from_pc = seimei_core::push::is_pc_client(&headers);
     let w = app
         .pool
         .start_thread(NewThread {
@@ -2016,6 +2029,7 @@ async fn thread_start(State(app): Shared, JsonObj(b): JsonObj) -> ApiResult {
             files,
             quote,
             by_seimei: false,
+            from_pc,
             ..NewThread::default()
         })
         .await
@@ -2043,7 +2057,12 @@ async fn thread_history(
     ))
 }
 
-async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, String)>, bytes: Bytes) -> ApiResult {
+async fn thread_post(
+    State(app): Shared,
+    headers: HeaderMap,
+    UrlPath((id, act)): UrlPath<(String, String)>,
+    bytes: Bytes,
+) -> ApiResult {
     let w = thread_of(&app, &id)?;
     match act.as_str() {
         "send" => {
@@ -2056,7 +2075,11 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
             if !cid.is_empty() {
                 extra.insert("cid".into(), json!(cid));
             }
-            app.pool.thread_say(&w, &said_txt, Some(&shown), files, false, extra).await.map_err(ApiError::conflict)?;
+            let from_pc = seimei_core::push::is_pc_client(&headers);
+            app.pool
+                .thread_say_from(&w, &said_txt, Some(&shown), files, false, extra, from_pc)
+                .await
+                .map_err(ApiError::conflict)?;
             ok_true()
         }
         "stop" => {
@@ -2078,7 +2101,8 @@ async fn thread_post(State(app): Shared, UrlPath((id, act)): UrlPath<(String, St
                 None => None,
             };
             app.approvals.chat();
-            app.dispatcher.send_from_thread(&said_txt, (&w.id, &w.name()), reply.as_deref());
+            let from_pc = seimei_core::push::is_pc_client(&headers);
+            app.dispatcher.send_from_thread_from(&said_txt, (&w.id, &w.name()), reply.as_deref(), from_pc);
             app.pool.thread_sent(&w);
             ok_true()
         }

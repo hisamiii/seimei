@@ -1788,9 +1788,13 @@ impl Tools {
         }
         let level = a["level"].as_str().unwrap_or("normal");
         let key = a["key"].as_str().filter(|s| !s.is_empty());
-        let n = self.push.ping(&title, &as_text(&a["body"]), level, key, flag(&a["reply"]));
+        let reply = flag(&a["reply"]);
+        let pc_suppressed = reply && self.push.turn_from_pc(None);
+        let n = self.push.ping(&title, &as_text(&a["body"]), level, key, reply);
         if n > 0 {
             text(&format!("Sent to {n} phone(s)."), false)
+        } else if pc_suppressed {
+            text("Not sent (0 phone(s)): suppressed because the user sent this message from PC.", false)
         } else {
             text("Not sent: no paired phone with notifications.", false)
         }
