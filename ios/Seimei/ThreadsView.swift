@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Side threads list matching Android's ThreadsTab: grouped Working / Idle, segmented rows, archive, and swipe-to-archive.
+/// Projects list matching Android's Projects screen: Active / Idle groups, segmented rows, and archive.
 struct ThreadsView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -23,14 +23,14 @@ struct ThreadsView: View {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if activeThreads.isEmpty && model.threadsArchived == 0 {
                     VStack(spacing: 6) {
-                        Text("No side threads yet").font(.system(size: 16, weight: .medium)).foregroundStyle(t.text)
-                        Text("Start one with the pen above, or hold a message of seimei's")
+                        Text("No projects yet").font(.system(size: 16, weight: .medium)).foregroundStyle(t.text)
+                        Text("Start a project to keep side work out of Chat.")
                             .font(.system(size: 14)).foregroundStyle(t.text3).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity).padding(.horizontal, 32).padding(.top, 80)
                 } else {
                     if !workingThreads.isEmpty {
-                        ListGroupHeader(title: "Working", color: t.primary)
+                        ListGroupHeader(title: "Active", color: t.primary)
                         ForEach(Array(workingThreads.enumerated()), id: \.element.id) { idx, th in
                             threadRow(th, shape: segmentShape(index: idx, count: workingThreads.count))
                         }
@@ -47,7 +47,7 @@ struct ThreadsView: View {
                         }
                     }
                     if model.threadsArchived > 0 {
-                        ArchivedSectionRow(subtitle: "\(model.threadsArchived) thread\(model.threadsArchived == 1 ? "" : "s")") {
+                        ArchivedSectionRow(subtitle: "\(model.threadsArchived) project\(model.threadsArchived == 1 ? "" : "s")") {
                             withAnimation(Motion.snappy) { model.showArchivedThreads = true }
                             Task { await model.refreshThreads() }
                         }
@@ -130,13 +130,19 @@ struct ThreadsView: View {
     }
 }
 
-/// Shared list group header used across Threads, Agents, and secondary views.
+/// Shared list group header used across Projects, Agents, and secondary views.
 struct ListGroupHeader: View {
     let title: String
     let color: Color
+    var trailing: String? = nil
     var body: some View {
-        Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(color)
-            .padding(.leading, 16).padding(.top, 18).padding(.bottom, 6)
+        HStack(spacing: 8) {
+            Text(title).font(.footnote.weight(.semibold)).foregroundStyle(color)
+            if let trailing {
+                Text(trailing).font(.caption.monospacedDigit()).foregroundStyle(color.opacity(0.75))
+            }
+        }
+        .padding(.leading, 16).padding(.top, 18).padding(.bottom, 6)
     }
 }
 
@@ -209,7 +215,7 @@ struct ArchivedSectionRow: View {
     }
 }
 
-/// Full-screen draft side thread composer (launched from header pen or "Ask on the side").
+/// Full-screen draft project composer (launched from the header pen or a message's project action).
 struct DraftThreadView: View {
     let quoteId: Int64
     let quoteText: String
@@ -229,7 +235,7 @@ struct DraftThreadView: View {
                         .frame(width: 42, height: 42).glassSurface(in: Circle(), tint: t.container, interactive: true).contentShape(Circle())
                 }
                 .buttonStyle(.plain).accessibilityLabel("Back")
-                Text("New side thread").font(.system(size: 18, weight: .semibold)).foregroundStyle(t.text)
+                Text("New project").font(.system(size: 18, weight: .semibold)).foregroundStyle(t.text)
                 Spacer()
             }
             .padding(.horizontal, 14).padding(.vertical, 6)
@@ -245,7 +251,7 @@ struct DraftThreadView: View {
                     }
                     .padding(12).background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous)).padding(.horizontal, 16)
                 }
-                Text("Ask a question on the side without cluttering seimei")
+                Text("Start a project to keep side work out of Chat.")
                     .font(.system(size: 14)).foregroundStyle(t.text3).multilineTextAlignment(.center).padding(.horizontal, 32)
             }
 
@@ -253,7 +259,7 @@ struct DraftThreadView: View {
 
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Ask anything", text: $draft, axis: .vertical)
-                    .lineLimit(1...6).font(.system(size: 16)).foregroundStyle(t.text).focused($focused)
+                    .lineLimit(1...6).font(.body).foregroundStyle(t.text).focused($focused)
                     .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 42)
                     .glassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous), tint: t.containerHigh)
 
@@ -496,11 +502,11 @@ struct ThreadDetailView: View {
     var body: some View {
         let sub = isBusy ? ((thread?.doing.isEmpty ?? true) ? "Working\u{2026}" : (thread?.doing ?? "")) : (thread?.model ?? "")
         DetailTimelineView(
-            kind: "thread", id: threadId, title: thread?.name ?? "Thread",
+            kind: "thread", id: threadId, title: thread?.name ?? "Project",
             subtitle: sub, subtitleColor: isBusy ? t.primary : t.text3,
-            emptyText: "No messages in this thread yet", composerPlaceholder: "Reply in thread",
+            emptyText: "No messages in this project yet", composerPlaceholder: "Reply in project",
             showComposer: !isReadOnly, isBusy: isBusy, showStop: true, showUnreadDot: true,
-            contextPercent: thread?.contextPercent, detailsAccessibilityLabel: "Thread details",
+            contextPercent: thread?.contextPercent, detailsAccessibilityLabel: "Project details",
             onOpenDetails: { showDetails = true }, model: model
         ) {
             if !isReadOnly {
@@ -513,8 +519,8 @@ struct ThreadDetailView: View {
         } banner: {
             if let th = thread, !th.shikigami.isEmpty {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkles").foregroundStyle(t.primary)
-                    Text("Promoted to shikigami. This thread is read-only.").font(.caption).foregroundStyle(t.text2)
+                    Image(systemName: "person.fill").foregroundStyle(t.primary)
+                    Text("Promoted to an agent. This project is read-only.").font(.caption).foregroundStyle(t.text2)
                 }
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(t.container, in: RoundedRectangle(cornerRadius: 14))
@@ -623,7 +629,7 @@ struct DetailComposer: View {
                 .buttonStyle(.plain).accessibilityLabel("Attach photo or file")
 
                 TextField(placeholder, text: $draft, axis: .vertical)
-                    .lineLimit(1...6).font(.system(size: 16)).foregroundStyle(t.text)
+                    .lineLimit(1...6).font(.body).foregroundStyle(t.text)
                     .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 42)
                     .glassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous), tint: t.containerHigh)
 
@@ -661,7 +667,7 @@ struct DetailPendingBubble: View {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 4) {
                 if !pending.text.isEmpty {
-                    Text(pending.text).font(.system(size: 16)).padding(.horizontal, 16).padding(.vertical, 11)
+                    Text(pending.text).font(.body).padding(.horizontal, 16).padding(.vertical, 11)
                         .background(pending.failed ? t.errorContainer : t.primaryContainer.opacity(0.62), in: shape)
                         .foregroundStyle(pending.failed ? t.onErrorContainer : t.onPrimaryContainer)
                         .onTapGesture { if pending.failed { onRetry() } }
@@ -817,7 +823,7 @@ private struct ThreadDetailsSheet: View {
                 .padding(20)
             }
             .background(t.container.ignoresSafeArea())
-            .navigationTitle(showPromote ? "Make this a shikigami" : thread.name)
+            .navigationTitle(showPromote ? "Make this an agent" : thread.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
         }
@@ -826,7 +832,7 @@ private struct ThreadDetailsSheet: View {
 
     @ViewBuilder
     private var detailsBody: some View {
-        Text("Side thread").font(.caption).foregroundStyle(t.text3)
+        Text("Project").font(.caption).foregroundStyle(t.text3)
         VStack(spacing: 8) {
             if !thread.harness.isEmpty { DetailFactRow(label: "Harness", value: thread.harness) }
             DetailFactRow(label: "Model", value: thread.model.isEmpty ? "default" : thread.model)
@@ -846,7 +852,7 @@ private struct ThreadDetailsSheet: View {
                 }
             }
             Button { withAnimation(Motion.snappy) { showPromote = true } } label: {
-                Label("Make this a shikigami", systemImage: "sparkles").font(.system(size: 15, weight: .medium))
+                Label("Make this an agent", systemImage: "person.fill").font(.subheadline.weight(.medium))
                     .foregroundStyle(t.onTonal).frame(maxWidth: .infinity).frame(height: 46)
                     .background(t.tonal, in: Capsule()).contentShape(Capsule())
             }

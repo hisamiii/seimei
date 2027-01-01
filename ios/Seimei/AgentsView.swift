@@ -1,7 +1,7 @@
 import SeimeiKit
 import SwiftUI
 
-/// Unified row model for shikigami workers and user terminal sessions on the Agents screen.
+/// Unified row model for agents and user terminal sessions on the Agents screen.
 private enum AgentListItem: Identifiable, Equatable {
     case worker(WorkerInfo)
     case session(SessionInfo)
@@ -9,6 +9,12 @@ private enum AgentListItem: Identifiable, Equatable {
     var id: String { switch self { case .worker(let w): return "w-\(w.id)"; case .session(let s): return "s-\(s.pid)" } }
     var name: String { switch self { case .worker(let w): return w.name; case .session(let s): return s.name } }
     var project: String { switch self { case .worker(let w): return w.project; case .session(let s): return s.project } }
+    var groupProject: String {
+        switch self {
+        case .worker(let w): return !w.workspaceName.isEmpty ? w.workspaceName : (w.project.isEmpty ? "General" : w.project)
+        case .session(let s): return s.project.isEmpty ? "General" : s.project
+        }
+    }
     var updated: Double { switch self { case .worker(let w): return w.updated; case .session(let s): return s.updated } }
     var archived: Bool { switch self { case .worker(let w): return w.archived; case .session(let s): return s.archived } }
     var failed: Bool { if case .worker(let w) = self { return w.state == "failed" }; return false }
@@ -69,38 +75,82 @@ struct AgentsView: View {
         return (ws + ss).sorted { $0.updated > $1.updated }
     }
 
+    private struct AgentProjectGroup: Identifiable {
+        let name: String
+        let items: [AgentListItem]
+        let active: Int
+        let latest: Double
+        let isOther: Bool
+        var id: String { name }
+    }
+
+    private static func rank(_ item: AgentListItem) -> Int {
+        if item.failed { return 1 }
+        switch item.uiState {
+        case "ask": return 0
+        case "work": return 2
+        case "idle": return 3
+        default: return 4
+        }
+    }
+
+    private var groupedItems: [AgentProjectGroup] {
+        let live = activeItems
+        let shownDone = showAllDone ? finished : Array(finished.prefix(15))
+        let all = (live + shownDone).filter { !$0.archived }
+        var order: [String] = []
+        var grouped: [String: [AgentListItem]] = [:]
+        for item in all {
+            let name = item.groupProject
+            if grouped[name] == nil { order.append(name) }
+            grouped[name, default: []].append(item)
+        }
+        return order.map { name in
+            let list = (grouped[name] ?? []).sorted {
+                let (l, r) = (Self.rank($0), Self.rank($1))
+                return l != r ? l < r : $0.updated > $1.updated
+            }
+            let active = list.filter { $0.uiState == "ask" || $0.uiState == "work" }.count
+            return AgentProjectGroup(
+                name: name, items: list, active: active,
+                latest: list.map(\.updated).max() ?? 0, isOther: name == "General"
+            )
+        }.sorted { a, b in
+            if a.isOther != b.isOther { return !a.isOther }
+            if (a.active > 0) != (b.active > 0) { return a.active > 0 }
+            if a.active != b.active { return a.active > b.active }
+            if a.latest != b.latest { return a.latest > b.latest }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+
     var body: some View { if showArchive { archiveList } else { mainList } }
 
     private var mainList: some View {
-        let active = activeItems
-        let askList = active.filter { $0.uiState == "ask" }.sorted { $0.updated > $1.updated }
-        let workList = active.filter { $0.uiState == "work" }.sorted { $0.updated > $1.updated }
-        let idleList = active.filter { $0.uiState == "idle" }.sorted { $0.updated > $1.updated }
-        let doneList = finished, archList = archivedItems
+        let groups = groupedItems
+        let archList = archivedItems
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if active.isEmpty && doneList.isEmpty && archList.isEmpty {
-                    Text("No shikigami or sessions yet").font(.system(size: 16, weight: .medium)).foregroundStyle(t.text3)
-                        .frame(maxWidth: .infinity).padding(.top, 80)
+                if groups.isEmpty && archList.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("No agents or sessions yet").font(.headline).foregroundStyle(t.text3)
+                        Text("Spawn an agent from a project to get started.").font(.footnote).foregroundStyle(t.text3)
+                    }
+                    .frame(maxWidth: .infinity).padding(.top, 80)
                 } else {
-                    if !askList.isEmpty {
-                        ListGroupHeader(title: "Needs you", color: t.warn)
-                        ForEach(Array(askList.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: askList.count, outer: 28, inner: 8), warm: true)
-                        }
-                    }
-                    if !workList.isEmpty {
-                        ListGroupHeader(title: "Working", color: t.primary)
-                        ForEach(Array(workList.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: workList.count), warm: false)
-                        }
-                    }
-                    if !idleList.isEmpty {
-                        ListGroupHeader(title: "Idle", color: t.text3)
-                        ForEach(Array(idleList.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: idleList.count), warm: false)
+                    ForEach(groups) { group in
+                        ListGroupHeader(
+                            title: group.name, color: t.text3,
+                            trailing: group.active > 0 ? "\(group.active) active" : "\(group.items.count) \(group.items.count == 1 ? "agent" : "agents")"
+                        )
+                        ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
+                            agentRow(item, shape: segmentShape(index: idx, count: group.items.count), warm: false, grouped: true)
                                 .contextMenu {
-                                    if case .session(let s) = item {
+                                    if case .worker(let w) = item, w.state != "asking", w.state != "running", w.state != "starting" {
+                                        Button { model.setWorkerArchived(id: w.id, archived: true) } label: {
+                                            Label("Archive", systemImage: "archivebox")
+                                        }
+                                    } else if case .session(let s) = item {
                                         Button { model.setSessionArchived(pid: s.pid, archived: true) } label: {
                                             Label("Archive", systemImage: "archivebox")
                                         }
@@ -108,29 +158,15 @@ struct AgentsView: View {
                                 }
                         }
                     }
-                    if !doneList.isEmpty {
-                        let shown = showAllDone ? doneList : Array(doneList.prefix(15))
-                        ListGroupHeader(title: "Finished", color: t.text3)
-                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: shown.count), warm: false)
-                                .contextMenu {
-                                    if case .worker(let w) = item {
-                                        Button { model.setWorkerArchived(id: w.id, archived: true) } label: {
-                                            Label("Archive", systemImage: "archivebox")
-                                        }
-                                    }
-                                }
+                    if !showAllDone && finished.count > 15 {
+                        Button { withAnimation(Motion.spring) { showAllDone = true } } label: {
+                            Text("Show all \(finished.count)").font(.subheadline.weight(.medium)).foregroundStyle(t.primary)
+                                .frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
                         }
-                        if doneList.count > shown.count {
-                            Button { withAnimation(Motion.spring) { showAllDone = true } } label: {
-                                Text("Show all \(doneList.count)").font(.system(size: 14, weight: .medium)).foregroundStyle(t.primary)
-                                    .frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                        .buttonStyle(.plain)
                     }
                     if !archList.isEmpty {
-                        ArchivedSectionRow(subtitle: "\(archList.count) shikigami and session\(archList.count == 1 ? "" : "s")") {
+                        ArchivedSectionRow(subtitle: "\(archList.count) agent\(archList.count == 1 ? "" : "s") and session\(archList.count == 1 ? "" : "s")") {
                             withAnimation(Motion.snappy) { showArchive = true }
                         }
                         .padding(.top, 12)
@@ -178,7 +214,7 @@ struct AgentsView: View {
         .background(t.surfaceLow)
     }
 
-    private func agentRow(_ item: AgentListItem, shape: UnevenRoundedRectangle, warm: Bool) -> some View {
+    private func agentRow(_ item: AgentListItem, shape: UnevenRoundedRectangle, warm: Bool, grouped: Bool = false) -> some View {
         Button {
             switch item {
             case .worker(let w): model.openWorker(w.id)
@@ -189,9 +225,9 @@ struct AgentsView: View {
                 tile(for: item)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(item.name).font(.system(size: 15, weight: .semibold))
+                        Text(item.name).font(.subheadline.weight(.semibold))
                             .foregroundStyle(warm ? t.onWarnContainer : t.text).lineLimit(1)
-                        if !item.project.isEmpty && item.project != item.name { chip(item.project, warm: warm) }
+                        if !grouped && !item.project.isEmpty && item.project != item.name { chip(item.project, warm: warm) }
                         if item.quiet { chip("Quiet", warm: warm) }
                         Spacer(minLength: 4)
                         if item.updated > 0 {
@@ -201,7 +237,7 @@ struct AgentsView: View {
                         }
                     }
                     if !item.line.isEmpty {
-                        Text(item.line).font(.system(size: 13))
+                        Text(item.line).font(.footnote)
                             .foregroundStyle(warm ? t.onWarnContainer.opacity(0.85) : t.text3).lineLimit(2)
                     }
                 }
@@ -224,7 +260,7 @@ struct AgentsView: View {
         let (bg, fg, sym): (Color, Color, String) = {
             switch item.uiState {
             case "ask": return (t.warn, t.onWarn, "questionmark")
-            case "work": return (t.primary, t.onPrimary, item.isSession ? "terminal" : "sparkles")
+            case "work": return (t.primary, t.onPrimary, item.isSession ? "terminal" : "person.fill")
             case "idle": return (t.containerHighest, t.text2, item.isSession ? "terminal" : "clock")
             default: return item.failed ? (t.containerHigh, t.error, "exclamationmark") : (t.containerHigh, t.text2, "checkmark")
             }
@@ -236,7 +272,7 @@ struct AgentsView: View {
     }
 }
 
-/// Live shikigami worker page matching Android's AgentPage (kind "worker").
+/// Live agent page matching Android's AgentPage (kind "worker").
 struct WorkerDetailView: View {
     let workerId: String
     @Bindable var model: Model
@@ -248,7 +284,7 @@ struct WorkerDetailView: View {
 
     var body: some View {
         let sub = [worker?.state, worker?.model, worker?.quiet == true ? "quiet" : nil, worker?.project]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         DetailTimelineView(
             kind: "worker", id: workerId, title: worker?.name ?? "Agent",
             subtitle: sub, subtitleColor: worker?.state == "asking" ? t.warn : (isRunning ? t.primary : t.text3),
@@ -265,11 +301,6 @@ struct WorkerDetailView: View {
                     HStack {
                         Text("Waiting for your answer").font(.caption.weight(.semibold)).foregroundStyle(t.onWarnContainer)
                         Spacer()
-                        Button { model.settleWorkerAsk(id: w.id) } label: {
-                            Text("Settle").font(.caption.weight(.semibold)).foregroundStyle(t.onWarn)
-                                .padding(.horizontal, 12).frame(minHeight: 32).background(t.warn, in: Capsule()).contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
                     }
                     Text(w.question).font(.system(size: 14)).foregroundStyle(t.onWarnContainer)
                 }
@@ -281,7 +312,7 @@ struct WorkerDetailView: View {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(t.primary)
                     let doing = worker?.doing ?? ""
-                    Text(doing.isEmpty ? "Working\u{2026}" : doing).font(.system(size: 13)).foregroundStyle(t.text3).lineLimit(1)
+                    Text(doing.isEmpty ? "Working\u{2026}" : doing).font(.footnote).foregroundStyle(t.text3).lineLimit(1)
                 }
                 .padding(.vertical, 4)
             }
@@ -384,7 +415,7 @@ private struct WorkerDetailsSheet: View {
                     })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Quiet wakeups").font(.system(size: 14, weight: .medium)).foregroundStyle(t.text)
-                            Text("Mute dispatcher notifications when this shikigami finishes").font(.caption).foregroundStyle(t.text3)
+                            Text("Mute dispatcher notifications when this agent finishes").font(.caption).foregroundStyle(t.text3)
                         }
                     }
                     .tint(t.primary).padding(14)
@@ -392,7 +423,7 @@ private struct WorkerDetailsSheet: View {
 
                     if worker.isActive {
                         Button { model.stopDetail(kind: "worker", id: worker.id); dismiss() } label: {
-                            Label("Stop shikigami", systemImage: "stop.circle").font(.system(size: 15, weight: .semibold))
+                            Label("Stop agent", systemImage: "stop.circle").font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(t.onErrorContainer).frame(maxWidth: .infinity).frame(height: 46)
                                 .background(t.errorContainer, in: Capsule()).contentShape(Capsule())
                         }
@@ -428,7 +459,7 @@ struct SessionDetailView: View {
 
     var body: some View {
         let reach = model.detailReach ?? session?.reach
-        let sub = [session?.project, session?.status].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        let sub = [session?.project, session?.status].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         DetailTimelineView(
             kind: "session", id: "\(pid)", title: session?.name ?? "Session",
             subtitle: sub, subtitleColor: t.text3, emptyText: nil,
