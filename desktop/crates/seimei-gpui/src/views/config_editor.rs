@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, ElementId, Entity, FontWeight, SharedString, div, px};
+use gpui::{Context, Div, ElementId, Entity, Focusable, FontWeight, SharedString, div, px};
 use seimei_client::models::canonical_harness_id;
 use serde_json::{Map, Value, json};
 
@@ -233,6 +233,11 @@ thread_local! {
 enum PendingDiscardAction {
     Reload,
     Close,
+}
+
+/// Returns true when the focused handle belongs to a cached server config form field.
+pub(crate) fn config_field_input_focused(focused: &gpui::FocusHandle, cx: &gpui::App) -> bool {
+    CONFIG_FIELD_INPUTS.with(|m| m.borrow().values().any(|inp| &inp.read(cx).focus_handle(cx) == focused))
 }
 
 pub(crate) fn clear_form_input_cache() {
@@ -955,6 +960,17 @@ fn render_config_fold(
     wrap
 }
 
+fn blank_agent_draft() -> Value {
+    let mut a = Map::new();
+    a.insert("name".into(), json!(""));
+    for f in AGENT_FIELDS {
+        a.insert(f.key.to_string(), field_form_value(f, None));
+    }
+    a.insert("__account_command".into(), json!(""));
+    a.insert("__usage_command".into(), json!(""));
+    Value::Object(a)
+}
+
 fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let title = draft_str(&a["name"]);
@@ -1016,6 +1032,19 @@ fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<Se
                         })),
                 ),
         );
+    let name_raw = draft_str(&a["name"]);
+    let name_key = format!("ag.{idx}.name");
+    card = card.child(render_text_field(
+        app,
+        &name_key,
+        "Name",
+        "agent name",
+        &name_raw,
+        move |app, v| {
+            set_agent_draft_key(&mut app.state.config_form_draft, idx, "name", json!(v));
+        },
+        cx,
+    ));
     let field = |f: &'static Field, card: Div, cx: &mut Context<SeimeiApp>| -> Div {
         let cur = &a[f.key];
         card.child(render_config_field(
@@ -1219,13 +1248,8 @@ fn render_section_body(
                 if !app.state.config_form_draft["agents"].is_array() {
                     app.state.config_form_draft["agents"] = json!([]);
                 }
-                let mut a = Map::new();
-                a.insert("name".into(), json!(""));
-                for f in AGENT_FIELDS {
-                    a.insert(f.key.to_string(), field_form_value(f, None));
-                }
                 if let Some(arr) = app.state.config_form_draft["agents"].as_array_mut() {
-                    arr.push(Value::Object(a));
+                    arr.push(blank_agent_draft());
                 }
                 app.state.config_open_sections.insert("agents".into());
                 mark_config_dirty(app, cx);
@@ -1747,7 +1771,7 @@ enabled = ["desktop", "watch"]
             "agents": {
                 "codex": {
                     "label": "Codex",
-                    "command": ["/usr/bin/codex"],
+                    "command": "/usr/bin/codex",
                     "args": ["--fast", "", "two words"],
                     "protocol": "codex",
                     "models": ["m1", "m2"],
@@ -1768,11 +1792,18 @@ enabled = ["desktop", "watch"]
         assert_eq!(draft["agents"][0]["__usage_command"], "/bin/usage --json");
         let payload = draft_to_payload(&draft).expect("valid payload");
         let agent = &payload["config"]["agents"]["codex"];
+        assert_eq!(agent["label"], "Codex");
+        assert_eq!(agent["command"], "/usr/bin/codex");
+        assert_eq!(agent["args"], json!(["--fast", "", "two words"]));
+        assert_eq!(agent["protocol"], "codex");
+        assert_eq!(agent["models"], json!(["m1", "m2"]));
+        assert_eq!(agent["efforts"], json!(["low", "high"]));
+        assert_eq!(agent["model"], "m2");
+        assert_eq!(agent["default_effort"], "high");
         assert_eq!(agent["account_command"], json!(["/bin/account", "--json"]));
         assert_eq!(agent["usage_command"], json!("/bin/usage --json"));
         assert_eq!(agent["env"], json!(["A=1", "B=2"]));
         assert_eq!(agent["unknown_table"], json!({"keep": true}));
-        assert_eq!(agent["args"], json!(["--fast", "", "two words"]));
 
         draft["agents"][0]["__account_command"] = json!("/bin/account --labelled");
         let payload = draft_to_payload(&draft).expect("valid payload");
@@ -1793,6 +1824,27 @@ enabled = ["desktop", "watch"]
         {
             assert!(plain_payload.get(key).is_none(), "empty {key} must not be emitted");
         }
+    }
+
+    #[test]
+    fn add_agent_card_name_edit_and_save_roundtrip() {
+        let cfg = json!({ "agents": {} });
+        let mut draft = make_form_draft(&cfg);
+        draft["agents"] = json!([blank_agent_draft()]);
+        assert_eq!(draft["agents"][0]["name"], "");
+        assert!(draft_to_payload(&draft).unwrap_err().contains("Agent name"));
+        set_agent_draft_key(&mut draft, 0, "name", json!("alpha"));
+        set_agent_field(&mut draft, 0, "command", json!("alpha-acp"));
+        let payload = draft_to_payload(&draft).expect("named agent saves");
+        let agent = &payload["config"]["agents"]["alpha"];
+        assert_eq!(agent["command"], "alpha-acp");
+        assert!(agent.get("account_command").is_none());
+        assert!(agent.get("usage_command").is_none());
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        assert!(toml_text.contains("[agents.alpha]"));
+        let parsed = toml_to_draft(&toml_text, &cfg);
+        assert_eq!(parsed["agents"][0]["name"], "alpha");
+        assert_eq!(draft_to_payload(&parsed).unwrap()["config"]["agents"]["alpha"]["command"], "alpha-acp");
     }
 
     #[test]

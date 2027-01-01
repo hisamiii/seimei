@@ -241,6 +241,9 @@ impl SeimeiApp {
             }
             "s" => {
                 let Some(row) = cur_idx.and_then(|i| rows.get(i)).cloned() else { return false };
+                if row.state == "done" && row.is_worker {
+                    return false;
+                }
                 self.stop_triage_rows(std::slice::from_ref(&row), "Stopped", cx);
                 true
             }

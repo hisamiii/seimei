@@ -89,6 +89,8 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
     let st = match w.state.as_str() {
         "asking" => "ask",
         "running" | "starting" => "work",
+        "blocked" => "blocked",
+        "idle" => "idle",
         _ => "done",
     };
     let st = if !card.is_empty() { "ask" } else { st };
@@ -103,11 +105,27 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
             .or_else(|| (!card.is_empty()).then_some(card.as_str()))
             .map(String::from)
             .unwrap_or_else(|| "Needs you".into()),
+        "blocked" => w
+            .question
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| live.and_then(|l| l.question.as_deref()).filter(|s| !s.is_empty()))
+            .or_else(|| (!card.is_empty()).then_some(card.as_str()))
+            .or_else(|| w.summary.as_deref().filter(|s| !s.is_empty()))
+            .map(String::from)
+            .unwrap_or_else(|| "Blocked".into()),
         "work" => {
             doing_line(w.doing.as_ref()).or_else(|| live.and_then(|l| doing_line(l.doing.as_ref()))).unwrap_or_else(
                 || if w.state == "starting" { "Starting".into() } else { worker_state_text(&w.state, since, now) },
             )
         }
+        "idle" => w
+            .summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| live.and_then(|l| l.summary.as_deref()).filter(|s| !s.is_empty()))
+            .map(String::from)
+            .unwrap_or_else(|| "Idle".into()),
         _ => w
             .summary
             .as_deref()
@@ -170,8 +188,9 @@ fn collect_agent_rows(
     let hist_workers = if !workers_all.is_empty() { workers_all } else { workers };
 
     // Exclude active workers from archived count
-    let is_arch_worker =
-        |w: &WorkerInfo| w.archived && !matches!(w.state.as_str(), "released" | "starting" | "running" | "asking");
+    let is_arch_worker = |w: &WorkerInfo| {
+        w.archived && !matches!(w.state.as_str(), "released" | "starting" | "running" | "asking" | "blocked")
+    };
     let mut archived_count =
         hist_workers.iter().filter(|w| is_arch_worker(w)).count() + sessions.iter().filter(|s| s.archived).count();
 
@@ -188,7 +207,7 @@ fn collect_agent_rows(
             if w.state == "released" || w.archived {
                 continue;
             }
-            if matches!(w.state.as_str(), "asking" | "running" | "starting") {
+            if matches!(w.state.as_str(), "asking" | "running" | "starting" | "blocked") {
                 active_ids.insert(w.id.as_str());
                 items.push(worker_to_row(w, &live_by_id, now));
             }
@@ -197,7 +216,7 @@ fn collect_agent_rows(
             if w.state == "released" || w.archived || active_ids.contains(w.id.as_str()) {
                 continue;
             }
-            if matches!(w.state.as_str(), "asking" | "running" | "starting") {
+            if matches!(w.state.as_str(), "asking" | "running" | "starting" | "blocked") {
                 continue;
             }
             items.push(worker_to_row(w, &live_by_id, now));
@@ -285,7 +304,7 @@ struct AgentHealth {
 }
 
 fn agent_rank(item: &AgentRowData) -> u8 {
-    if item.state == "ask" || !item.card.is_empty() {
+    if item.state == "ask" || item.state == "blocked" || !item.card.is_empty() {
         0
     } else if item.bad {
         1
@@ -315,7 +334,7 @@ fn agent_order(a: &AgentRowData, b: &AgentRowData) -> std::cmp::Ordering {
 fn agent_health<'a>(rows: impl IntoIterator<Item = &'a AgentRowData>) -> AgentHealth {
     let mut hc = AgentHealth::default();
     for item in rows {
-        if item.state == "ask" || !item.card.is_empty() {
+        if item.state == "ask" || item.state == "blocked" || !item.card.is_empty() {
             hc.ask += 1;
         } else if item.bad {
             hc.failed += 1;
@@ -419,7 +438,10 @@ fn group_rank(rows: &[&AgentRowData]) -> u8 {
 }
 
 fn group_oldest_ask(rows: &[&AgentRowData]) -> f64 {
-    rows.iter().filter(|r| r.state == "ask" || !r.card.is_empty()).map(|r| r.since).fold(f64::INFINITY, f64::min)
+    rows.iter()
+        .filter(|r| r.state == "ask" || r.state == "blocked" || !r.card.is_empty())
+        .map(|r| r.since)
+        .fold(f64::INFINITY, f64::min)
 }
 
 fn group_latest(rows: &[&AgentRowData]) -> f64 {
@@ -468,6 +490,7 @@ pub(crate) struct TriageRow {
     pub is_worker: bool,
     pub worker_id: Option<String>,
     pub session_pid: Option<u64>,
+    pub parent_id: String,
     pub state: &'static str,
     pub bad: bool,
     pub quiet: bool,
@@ -481,6 +504,7 @@ impl TriageRow {
             is_worker: item.is_worker,
             worker_id: item.worker_id.clone(),
             session_pid: item.session_pid,
+            parent_id: item.parent_id.clone(),
             state: item.state,
             bad: item.bad,
             quiet: item.quiet,
@@ -583,8 +607,12 @@ fn agent_state_label(item: &AgentRowData) -> &'static str {
     if item.state == "ask" {
         return "Needs you";
     }
+    if item.state == "blocked" {
+        return "Blocked";
+    }
     match item.end.as_str() {
         "asking" => "Needs you",
+        "blocked" => "Blocked",
         "running" | "working" => "Running",
         "starting" => "Starting",
         "failed" => "Failed",
@@ -625,7 +653,7 @@ fn render_agent_peek(
 ) -> Div {
     let state_bg = if item.bad {
         t.error_container
-    } else if item.state == "ask" {
+    } else if item.state == "ask" || item.state == "blocked" {
         t.warn_container
     } else if item.state == "work" {
         t.primary_container
@@ -636,7 +664,7 @@ fn render_agent_peek(
     };
     let state_fg = if item.bad {
         t.on_error_container
-    } else if item.state == "ask" {
+    } else if item.state == "ask" || item.state == "blocked" {
         t.on_warn_container
     } else if item.state == "work" {
         t.on_primary_container
@@ -823,7 +851,7 @@ fn render_grouped_row(
 ) -> Div {
     let t = &app.theme;
     let reduced = is_reduced_motion();
-    let is_ask = item.state == "ask";
+    let is_ask = item.state == "ask" || item.state == "blocked";
     let is_done = item.state == "done";
     let selected = app.state.agents_selected.contains(&item.key);
     let selecting = app.state.agents_selecting || !app.state.agents_selected.is_empty();
@@ -1321,6 +1349,19 @@ fn idle_selection(selected: &[TriageRow]) -> Vec<TriageRow> {
     selected.iter().filter(|r| r.state == "idle").cloned().collect()
 }
 
+fn find_selected_lead(selected: &[TriageRow], all: &[TriageRow]) -> Option<TriageRow> {
+    selected
+        .iter()
+        .find(|row| {
+            if row.role == "lead" {
+                return true;
+            }
+            let Some(wid) = row.worker_id.as_deref().filter(|id| !id.is_empty()) else { return false };
+            all.iter().any(|other| !other.parent_id.is_empty() && other.parent_id == wid)
+        })
+        .cloned()
+}
+
 fn agent_toolbar(app: &SeimeiApp, all: &[TriageRow], cx: &mut Context<SeimeiApp>) -> Option<Div> {
     let selected: Vec<TriageRow> = all.iter().filter(|r| app.state.agents_selected.contains(&r.key)).cloned().collect();
     if selected.is_empty() {
@@ -1331,7 +1372,7 @@ fn agent_toolbar(app: &SeimeiApp, all: &[TriageRow], cx: &mut Context<SeimeiApp>
     let all_quiet = !workers.is_empty() && workers.iter().all(|r| r.quiet);
     let stoppable: Vec<TriageRow> = stoppable_selection(&selected);
     let idle: Vec<TriageRow> = idle_selection(&selected);
-    let lead = selected.iter().find(|r| r.role == "lead").cloned();
+    let lead = find_selected_lead(&selected, all);
     let main_stop: Vec<TriageRow> = idle.clone();
 
     let mut inner = div().row(2.0).p(px(6.0)).rounded(px(999.0)).bg(t.container_highest).shadow_lg();
@@ -1676,7 +1717,7 @@ fn render_agent_row(
 ) -> gpui::Stateful<Div> {
     let t = &app.theme;
     let reduced = is_reduced_motion();
-    let is_ask = item.state == "ask";
+    let is_ask = item.state == "ask" || item.state == "blocked";
     let is_done = item.state == "done";
 
     let bg = if is_ask {
@@ -1861,6 +1902,7 @@ fn agent_tile(item: &AgentRowData, t: &SeimeiTheme, freeze_motion: bool) -> AnyE
     };
     let badge_spec = match item.state {
         "ask" => Some((t.warn, t.on_warn, Icon::Question, false)),
+        "blocked" => Some((t.warn, t.on_warn, Icon::Alert, false)),
         "work" => Some((t.primary, t.on_primary, Icon::Groups, true)),
         "idle" => Some((t.container_highest, t.text_2, Icon::Clock, false)),
         _ => None,
@@ -3853,6 +3895,43 @@ mod tests {
         let lead_kids: Vec<&str> = children.get("w-lead").unwrap().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(lead_kids, vec!["child", "grand"]);
         assert!(!children.contains_key("w-child"));
+    }
+
+    #[test]
+    fn worker_to_row_maps_blocked_and_idle_and_finds_implicit_lead() {
+        let live = HashMap::new();
+        let blocked = WorkerInfo {
+            id: "b1".into(),
+            name: "blocked".into(),
+            state: "blocked".into(),
+            updated: 10.0,
+            ..Default::default()
+        };
+        let row = worker_to_row(&blocked, &live, 100.0);
+        assert_eq!(row.state, "blocked");
+        assert_eq!(agent_rank(&row), 0);
+        assert_eq!(agent_health(std::iter::once(&row)).ask, 1);
+        let idle = WorkerInfo {
+            id: "i1".into(),
+            name: "idle".into(),
+            state: "idle".into(),
+            updated: 10.0,
+            ..Default::default()
+        };
+        let row = worker_to_row(&idle, &live, 100.0);
+        assert_eq!(row.state, "idle");
+        assert_eq!(agent_rank(&row), 3);
+
+        let mut lead = test_row("w-lead", "lead", "alpha", "work", "running", 100.0);
+        lead.role.clear();
+        let mut child = test_row("w-child", "child", "alpha", "work", "running", 110.0);
+        child.parent_id = "lead".into();
+        let mut explicit = test_row("w-exp", "exp", "alpha", "work", "running", 120.0);
+        explicit.role = "lead".into();
+        let all = vec![TriageRow::from_row(&lead), TriageRow::from_row(&child), TriageRow::from_row(&explicit)];
+        assert_eq!(find_selected_lead(&[TriageRow::from_row(&lead)], &all).map(|r| r.key), Some("w-lead".into()));
+        assert_eq!(find_selected_lead(&[TriageRow::from_row(&explicit)], &all).map(|r| r.key), Some("w-exp".into()));
+        assert!(find_selected_lead(&[TriageRow::from_row(&child)], &all).is_none());
     }
 
     #[test]

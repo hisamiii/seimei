@@ -834,11 +834,16 @@ impl SeimeiApp {
 
     fn is_editable_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         let Some(focused) = window.focused(cx) else { return false };
-        self.all_text_inputs()
+        if self
+            .all_text_inputs()
             .into_iter()
             .chain(self.approval_notes.values())
             .chain(self.secret_inputs.values())
             .any(|inp| inp.read(cx).focus_handle(cx) == focused)
+        {
+            return true;
+        }
+        crate::views::config_editor::config_field_input_focused(&focused, cx)
     }
 
     fn effective_preset(&self) -> &str {
@@ -1886,7 +1891,18 @@ impl SeimeiApp {
             && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
             && !ev.keystroke.modifiers.alt
         {
+            let vw: f32 = window.viewport_size().width.into();
+            let modal_open = self.state.sheet.is_some()
+                || self.state.lightbox.is_some()
+                || self.state.confirm.is_some()
+                || (vw < header::RAIL_BREAKPOINT_PX && self.state.drawer_open);
             cx.stop_propagation();
+            if modal_open {
+                if self.state.palette_open {
+                    self.close_command_palette(cx);
+                }
+                return;
+            }
             if self.state.palette_open {
                 self.close_command_palette(cx);
             } else {
@@ -1903,7 +1919,8 @@ impl SeimeiApp {
     }
 
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.palette_open {
+        let palette_modal = self.state.sheet.is_some() || self.state.lightbox.is_some() || self.state.confirm.is_some();
+        if self.state.palette_open && !palette_modal {
             match ev.keystroke.key.as_str() {
                 "escape" => {
                     self.close_command_palette(cx);
@@ -2161,7 +2178,11 @@ impl Render for SeimeiApp {
         // Mount scroll pump before the shell so smooth-scroll offsets advance before ActiveScreenView lays out.
         root = root.child(self.scroll_pump_view.clone()).child(shell);
 
-        if self.state.palette_open {
+        if self.state.palette_open
+            && self.state.sheet.is_none()
+            && self.state.lightbox.is_none()
+            && self.state.confirm.is_none()
+        {
             root = root.child(views::palette::render_command_palette(self, is_rail, cx));
         }
 

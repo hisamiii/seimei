@@ -406,7 +406,8 @@ where
         .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
         .unwrap_or_default();
     let account_cap = harness_capability(&current, "account");
-    if models.is_empty() && efforts.is_empty() && !account_cap {
+    let account_visible = account_cap && show_account;
+    if models.is_empty() && efforts.is_empty() && !account_visible {
         return wrap;
     }
 
@@ -479,7 +480,7 @@ where
         cascade = cascade.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Effort")).child(group);
     }
 
-    if account_cap && show_account {
+    if account_visible {
         let accounts = app.state.harness_accounts.get(&selected_id).cloned().unwrap_or_default();
         let current_label = if cur_account == "auto" {
             "Auto (best quota)".to_string()
