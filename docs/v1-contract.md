@@ -115,7 +115,7 @@ Empty `sections`, `items`, and `actions` arrays are omitted from serialized JSON
 
 | Value | Runtime mode | Behavior |
 | --- | --- | --- |
-| `"auto"` (default) | `auto` | Autonomous in workspace; prompts on external or destructive actions. |
+| `"auto"` (default) | `auto` | Working directory autonomy; prompts on external or destructive actions. |
 | `"bypass"` | `bypassPermissions` | Hands-off orchestration; recommended during `seimei init`. |
 | `"ask"` | `default` | Prompts on worker edits and shell commands. |
 

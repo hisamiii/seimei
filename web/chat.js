@@ -708,7 +708,7 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
     return wcard('done', { ...ds, workspace: ev.workspace_id || '' },
       h('span.badge', svg(ICON.thread, 20)),
       button('sl', { onClick: () => ev.workspace_id && openThread(ev.workspace_id) },
-        h('b', ev.workspace_name || 'Workspace')),
+        h('b', ev.workspace_name || 'Project')),
       'Archived', null, mdEl(ev.text));
   }
   const simple = {
@@ -930,8 +930,8 @@ bindLongPress(threadEl, (el) => {
   sheetMenu('Message', [
     { label: 'Reply', icon: ICON.reply, onClick: () => setReply({ id, text }) },
     ...(el.dataset.kind === 'assistant'
-      ? [{ label: 'New workspace from message', icon: ICON.thread, onClick: () => openDraftThread(id) }] : []),
-    { label: 'Fork chat to workspace', icon: ICON.newthread, onClick: () => forkWorkspace() },
+      ? [{ label: 'New project from message', icon: ICON.thread, onClick: () => openDraftThread(id) }] : []),
+    { label: 'Fork chat to project', icon: ICON.newthread, onClick: () => forkWorkspace() },
     {
       label: 'Copy', icon: ICON.copy,
       onClick: () => (navigator.clipboard?.writeText(el.querySelector('.md')?.innerText || text), snack('Copied')),
@@ -1174,6 +1174,7 @@ export function recentAgents(limit = 4) {
   const r = { ask: 0, work: 1 };
   return list.sort((a, b) => (r[a.state] ?? 2) - (r[b.state] ?? 2) || b.since - a.since).slice(0, limit);
 }
+const projectOf = (x) => x.workspaceName || x.project || 'General';
 export function tile(x, mini = false) {
   const live = x.state !== 'done';
   const ic = x.icon || { work: ICON.spark, ask: ICON.ask, idle: ICON.time }[x.state]
@@ -1199,7 +1200,7 @@ const mkArch = (stateKey, title, url, key, fields, rowFn, onExit) => createArchi
 });
 const archAgents = mkArch('arch', 'Archived agents', 'api/workers', 'workers',
   ['name', 'project', 'task', 'summary'], (w) => agentRow(norm(w, 'worker'), true), () => renderAgents());
-const archThreads = mkArch('tarchive', 'Archived workspaces', 'api/threads', 'threads',
+const archThreads = mkArch('tarchive', 'Archived projects', 'api/threads', 'threads',
   ['name', 'preview', 'last'], (t) => threadRow(t), () => renderThreads());
 export const openThreadsArch = () => (archThreads.open(), renderThreads());
 export const agentsPop = () => archAgents.pop() || archThreads.pop();
@@ -1240,17 +1241,28 @@ export function renderAgents() {
     ...S.workers.filter((w) => ACT.has(w.state)).map((w) => norm(w, 'worker')),
     ...S.sessions.map((s) => norm(s, 'session')),
   ].filter((x) => !x.archived);
-  const by = (st) => live.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
   const done = S.workers.filter((w) => !ACT.has(w.state) && !w.archived && w.state !== 'released')
     .sort((a, b) => (b.updated || 0) - (a.updated || 0)).map((w) => norm(w, 'worker'));
-  const parts = [];
-  const sec = (title, cls, items) => items.length && parts.push(
-    h(`h2.shd.tg${cls === 'ask' ? '.ask' : cls === 'work' ? '.run' : ''}`, title),
-    h(`div.grp${cls === 'ask' ? '.needs' : cls === 'done' ? '.done' : ''}`, ...items.map((x) => agentRow(x))),
-  );
-  [['Needs you', 'ask'], ['Working', 'work'], ['Idle', 'idle']].forEach(([t, k]) => sec(t, k, by(k)));
   const shown = A.showAll ? done : done.slice(0, 15);
-  sec('Finished', 'done', shown);
+  const rank = (x) => (x.state === 'ask' ? 0 : x.bad ? 1 : x.state === 'work' ? 2 : x.state === 'idle' ? 3 : 4);
+  const groups = new Map();
+  for (const x of [...live, ...shown]) {
+    const name = projectOf(x);
+    if (!groups.has(name)) groups.set(name, { name, rows: [], active: 0, latest: 0 });
+    const g = groups.get(name);
+    g.rows.push(x);
+    if (x.state === 'ask' || x.state === 'work') g.active++;
+    g.latest = Math.max(g.latest, x.since || 0);
+  }
+  const ordered = [...groups.values()].map((g) => ({
+    ...g, rows: g.rows.sort((a, b) => rank(a) - rank(b) || b.since - a.since),
+  })).sort((a, b) => (Number(a.name === 'General') - Number(b.name === 'General'))
+    || (Number(b.active > 0) - Number(a.active > 0)) || (b.active - a.active) || (b.latest - a.latest));
+  const parts = ordered.flatMap((g) => [
+    h('div.pgh', h(`h2.shd.tg${g.active > 0 ? '.run' : ''}`, g.name),
+      h(`span.pbadge${g.active > 0 ? '.on' : ''}`, g.active > 0 ? `${g.active} active` : String(g.rows.length))),
+    h('div.grp', ...g.rows.map((x) => agentRow(x))),
+  ]);
   if (done.length > shown.length) {
     parts.push(button('older sl', { onClick: () => ((A.showAll = true), renderAgents()) }, `Show all ${done.length}`));
   }
@@ -1281,7 +1293,7 @@ function threadRow(t) {
     Number(t.active_workers || 0),
   ];
   const x = {
-    kind: 'thread', id: t.id, name: t.name || 'Workspace', state: work ? 'work' : 'idle',
+    kind: 'thread', id: t.id, name: t.name || 'Project', state: work ? 'work' : 'idle',
     since: t.updated || t.started || 0, line: t.last || t.preview || (work ? 'Working' : ''), icon: ICON.thread,
   };
   const agentTag = wc > 0 ? (aw > 0 ? `${aw}/${wc} active` : `${wc} agent${wc === 1 ? '' : 's'}`) : '';
@@ -1297,12 +1309,11 @@ export function renderThreads() {
   const isWork = (t) => ACT.has(t.state) || Number(t.active_workers || 0) > 0;
   const [work, idle] = [live.filter(isWork), live.filter((t) => !isWork(t))];
   const parts = [h('div.cbg.ws-bar',
-    button('btn filled sl', { onClick: () => openDraftThread() }, svg(ICON.newthread, 18), 'New workspace'),
-    button('btn tonal sl', { onClick: () => forkWorkspace() }, svg(ICON.open, 18), 'Fork chat'))];
+    button('btn filled sl', { onClick: () => openDraftThread() }, svg(ICON.newthread, 18), 'New project'))];
   if (work.length) parts.push(h('h2.shd.tg.run', 'Working'), h('div.grp', ...work.map(threadRow)));
   if (idle.length) parts.push(h('h2.shd.tg', 'Idle'), h('div.grp', ...idle.map(threadRow)));
   if (!live.length) {
-    parts.push(emptyCard(ICON.thread, 'No workspaces', 'Fork chat or spawn child agents without crowding main chat.'));
+    parts.push(emptyCard(ICON.thread, 'No projects', 'Start a project for side work without crowding main chat.'));
   }
   if (S.threadsArchived) parts.push(archRow(`${S.threadsArchived} archived`, openThreadsArch));
   setKids(thrEl, ...parts);
@@ -1332,7 +1343,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
   const [approvals, url, isDraft, st] = [new Map(), BASE[kind] ? `${BASE[kind]}/${enc(id)}` : '',
     kind === 'draft', { meta: {}, lastEv: 0, run: null, next: 0 }];
   const [titleEl, subEl, actBtn] = [
-    h('h1.trunc', isDraft ? 'New workspace' : 'Loading...'), h('span.sub.trunc'),
+    h('h1.trunc', isDraft ? 'New project' : 'Loading...'), h('span.sub.trunc'),
     button('btn tonal sm sl', { hidden: true }),
   ];
   const infoBtn = ibtn('', ICON.info, 'Details', () => openInfoSheet(kind, id, st.meta, (u) => {
@@ -1345,7 +1356,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     h('div.attachments', { hidden: true }), h('input', { type: 'file', multiple: true, hidden: true }),
   ];
   const inp = h('textarea', {
-    rows: 1, placeholder: isDraft ? 'Start a workspace...' : 'Send a message...', autocomplete: 'off',
+    rows: 1, placeholder: isDraft ? 'Start a project...' : 'Send a message...', autocomplete: 'off',
   });
   const sendB = button('fab sl', { type: 'submit', 'aria-label': 'Send', disabled: true }, svg(ICON.send, 20));
   const stopB = button('fab tonal sl morph', {
@@ -1378,7 +1389,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
       if (isDraft) {
         return post('api/threads', { text, files: fids, ...(quoteId && { quote: quoteId }), cid })
           .then((r) => r.thread?.id && openThread(r.thread.id))
-          .catch((e) => snack(e.message || 'Could not start thread'));
+          .catch((e) => snack(e.message || 'Could not start project'));
       }
       tl.append(h('article.msg.user.pending', { dataset: { cid } }, text));
       tl.scrollTop = tl.scrollHeight;
@@ -1508,7 +1519,7 @@ function openInfoSheet(kind, id, m, onUpdate) {
   const wsKids = kind === 'thread' && Array.isArray(m.workers) ? m.workers : [];
   const kvs = [
     ['Harness', isW && (m.harness || hs?.label)], ['Folder', m.cwd], ['Worktree', m.worktree],
-    ['Workspace', isW && (m.workspace_name || m.workspace_id)],
+    ['Project', isW && (m.workspace_name || m.workspace_id)],
     ['Cohort', isW && m.cohort],
     ['Project', isS && (m.project || 'General')], ['Model', isS && (m.model || 'Unknown')],
     ['Forked', kind === 'thread' && m.forked_count && `${m.forked_count} recent messages`],
@@ -1537,10 +1548,10 @@ function openInfoSheet(kind, id, m, onUpdate) {
       const r = await post(`${url}/archive`, { archived: !m.archived, ...(kind === 'thread' && { summary: true }) });
       onUpdate({ archived: !m.archived });
       closeSheet();
-      if (r?.archive_summary) snack('Workspace archived (summary posted to chat)');
+      if (r?.archive_summary) snack('Project archived (summary posted to chat)');
     }));
   }
-  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : 'Workspace';
+  const sub = isS ? `PID ${id}` : isW ? stLbl(m.state) : 'Project';
   const childGrp = wsKids.length > 0 ? h('div.grp',
     ...wsKids.map((cw) => kvRow(cw.name, [stLbl(cw.state), cw.cohort && `cohort: ${cw.cohort}`].filter(Boolean).join(', '),
       () => (closeSheet(), openWorker(cw.id))))) : null;
@@ -1599,7 +1610,7 @@ function openPromoteSheet(id, t, onUpdate = null) {
   };
   sync();
   const fld = (l, el, tag = 'label') => h(`${tag}.lab.col`, l, el);
-  setKids(sheet.body, h('h2.sheet-title', 'Spawn workspace agent'),
+  setKids(sheet.body, h('h2.sheet-title', 'Spawn project agent'),
     fld('Name', nameIn), fld('Folder', cwdIn),
     hsList.length > 1 && fld('Harness', segmented({
       values: hsList.map((x) => x.id), value: selH, labelOf: (v) => harnessOf(v)?.label || v,

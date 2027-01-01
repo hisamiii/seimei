@@ -990,23 +990,6 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     return err
   }
 
-  fun forkWorkspace(title: String = "") {
-    viewModelScope.launch {
-      val body = JSONObject().apply { if (title.isNotBlank()) put("title", title.trim()) }
-      val (r, err) = postResult("api/threads/fork", body)
-      if (err != null) {
-        snack = err
-        return@launch
-      }
-      val row = r?.optJSONObject("thread") ?: return@launch
-      val id = row.str("id")
-      if (id.isNotEmpty()) {
-        if (threads.none { it.str("id") == id }) threads = listOf(row) + threads
-        openThread(id)
-      }
-    }
-  }
-
   fun panelAction(panelId: String, actionId: String, itemId: String = "") {
     viewModelScope.launch {
       val err =

@@ -3,6 +3,7 @@ package com.hisamiowo.seimei
 import androidx.activity.compose.*
 import androidx.activity.result.*
 import androidx.activity.result.contract.*
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
@@ -68,6 +69,50 @@ private fun harnessLabel(vm: Seimei, r: JSONObject): String {
 }
 
 @Composable
+private fun ProjectHeader(name: String, active: Int, total: Int, open: Boolean, onClick: () -> Unit) {
+  val still = reducedMotion()
+  val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
+  val fg by animateColorAsState(if (active > 0) Colors.primary else Palette.text2, colorSpec, label = "phFg")
+  val badgeBg by
+    animateColorAsState(
+      if (active > 0) Colors.primaryContainer else Colors.surfaceContainerHighest, colorSpec, label = "phBadgeBg"
+    )
+  val badgeFg by
+    animateColorAsState(
+      if (active > 0) Colors.onPrimaryContainer else Palette.text3, colorSpec, label = "phBadgeFg"
+    )
+  val turn by
+    animateFloatAsState(if (open) 180f else 0f, if (still) snap<Float>() else ExpressiveMotion.fastSpatial(),
+      label = "phTurn"
+    )
+  ListRow(
+    RoundedCornerShape(16.dp),
+    Modifier.padding(top = 16.dp).semantics { heading() },
+    bg = Colors.surfaceContainerHigh,
+    onClick = onClick,
+    minHeight = 48.dp,
+    padding = PaddingValues(start = 16.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
+    pressCorner = 12.dp,
+    trailing = {
+      Text(
+        if (active > 0) "$active active" else "$total",
+        Modifier.clip(RoundedCornerShape(999.dp)).background(badgeBg)
+          .padding(horizontal = 8.dp, vertical = 2.dp),
+        style = Type.labelSmall.copy(fontFeatureSettings = "tnum"),
+        fontWeight = FontWeight.SemiBold,
+        color = badgeFg
+      )
+      Spacer(Modifier.width(8.dp))
+      Icon(Icons.chev, null, Modifier.size(20.dp).rotate(turn), tint = fg)
+    }
+  ) {
+    Text(name, style = Type.labelLarge, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
+  }
+}
+
+@Composable
 fun AgentsTab(vm: Seimei) {
   if (vm.archOpen) return ArchiveList(vm)
   var showAll by remember { mutableStateOf(false) }
@@ -89,23 +134,25 @@ fun AgentsTab(vm: Seimei) {
     )
     return
   }
-  val (exceptions, rest) =
+  val (activeAgents, doneAgents) =
     remember(all) {
-      val (exc, norm) = all.partition { agentRank(it) <= 1 }
-      exc.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since }) to
-        norm.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since })
+      val (done, rest) = all.partition { it.state == "done" }
+      rest.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since }) to
+        done.sortedByDescending { it.since }
     }
-  val activeRest = remember(rest) { rest.filter { it.state != "done" } }
-  val doneRest = remember(rest) { rest.filter { it.state == "done" } }
-  val shownDone = if (showAll) doneRest else doneRest.take(15)
+  val shownDone = if (showAll) doneAgents else doneAgents.take(15)
   val projectGroups =
-    remember(activeRest, shownDone) {
-      (activeRest + shownDone)
-        .groupBy { it.project.ifEmpty { "General" } }
-        .entries
-        .map { (proj, rows) -> proj to rows.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since }) }
+    remember(activeAgents, shownDone) {
+      (activeAgents + shownDone)
+        .groupBy(::agentProject)
+        .map { (project, rows) ->
+          val sorted = rows.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since })
+          Triple(project, sorted, sorted.count { it.state == "work" || it.state == "ask" })
+        }
         .sortedWith(
-          compareBy<Pair<String, List<Agent>>> { it.second.minOf(::agentRank) }
+          compareBy<Triple<String, List<Agent>, Int>> { it.first == "General" }
+            .thenBy { if (it.third > 0) 0 else 1 }
+            .thenByDescending { it.third }
             .thenByDescending { it.second.maxOf { r -> r.since } }
         )
     }
@@ -114,31 +161,11 @@ fun AgentsTab(vm: Seimei) {
   LazyColumn(Modifier.fillMaxSize(), state = list,
     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)
   ) {
-    if (exceptions.isNotEmpty()) {
-      item("h-needs") { GroupTitle("Needs attention", PEACH) }
-      grouped(
-        "exc",
-        exceptions.map { a ->
-          GroupRow("${a.kind}-${a.id}") { shape ->
-            val retry = if (a.kind == "worker" && a.end == "failed") ({ vm.workerRetry(a.id) }) else null
-            if (a.state == "done")
-              SwipeToArchive(a, vm, shape) { AgentRow(a, shape = shape, gap = false, onRetry = retry) { vm.open(a) } }
-            else AgentRow(a, shape = shape, onRetry = retry) { vm.open(a) }
-          }
-        },
-        gap = 0.dp
-      )
-    }
-    for ((project, rows) in projectGroups) {
+    for ((project, rows, active) in projectGroups) {
       val open = project !in collapsed
-      val hasRunning = rows.any { it.state == "work" }
       item("h-proj-$project") {
-        Row(Modifier.fillMaxWidth().clickable { collapsed = if (open) collapsed + project else collapsed - project },
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          GroupTitle(project, if (hasRunning) MAUVE else Palette.text3)
-          Spacer(Modifier.weight(1f))
-          Icon(if (open) Icons.expand else Icons.chev, null, Modifier.size(20.dp), tint = Palette.text3)
+        ProjectHeader(project, active, rows.size, open) {
+          collapsed = if (open) collapsed + project else collapsed - project
         }
       }
       if (open)
@@ -146,21 +173,22 @@ fun AgentsTab(vm: Seimei) {
           "p-$project",
           rows.map { a ->
             GroupRow("${a.kind}-${a.id}") { shape ->
+              val retry = if (a.kind == "worker" && a.end == "failed") ({ vm.workerRetry(a.id) }) else null
               if (a.state == "idle" || a.state == "done")
                 SwipeToArchive(a, vm, shape) {
-                  AgentRow(a, shape = shape, gap = false, showProject = false) { vm.open(a) }
+                  AgentRow(a, shape = shape, gap = false, showProject = false, onRetry = retry) { vm.open(a) }
                 }
-              else AgentRow(a, shape = shape, showProject = false) { vm.open(a) }
+              else AgentRow(a, shape = shape, showProject = false, onRetry = retry) { vm.open(a) }
             }
           },
           gap = 0.dp
         )
     }
-    if (doneRest.size > shownDone.size)
+    if (doneAgents.size > shownDone.size)
       item("all") {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
           TextButton({ showAll = true }) {
-            Text("Show all ${doneRest.size} finished", style = Type.labelLarge.copy(fontFeatureSettings = "tnum"))
+            Text("Show all ${doneAgents.size} finished", style = Type.labelLarge.copy(fontFeatureSettings = "tnum"))
           }
         }
       }
@@ -588,7 +616,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
           if (!draft) ContextRing(a.context) { pg.details = true }
         }
       ) {
-        Text(if (draft) "New workspace" else a.name, style = Type.titleLarge, maxLines = 1,
+        Text(if (draft) "New project" else a.name, style = Type.titleLarge, maxLines = 1,
           overflow = TextOverflow.Ellipsis
         )
         if (thread) {
@@ -1172,7 +1200,7 @@ fun Details(vm: Seimei, pg: Page) {
           if (v.isNotEmpty()) add(Triple(k, v, mono))
         }
         fact("Harness", harnessDisplay)
-        fact("Workspace", r.str("workspace_name").ifEmpty { r.str("workspace_id") })
+        fact("Project", r.str("workspace_name").ifEmpty { r.str("workspace_id") })
         fact("Cohort", r.str("cohort"))
         if (!tunable || !hasModel) fact("Model", r.str("model"))
         if (!tunable && effortText.isNotEmpty()) fact("Effort", effortText)

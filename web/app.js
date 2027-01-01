@@ -247,7 +247,7 @@ function renderSearch(focus = false) {
   let [inp, res] = [searchEl.querySelector('input'), searchEl.querySelector('.search-res')];
   if (!inp) {
     inp = h('input', {
-      type: 'search', placeholder: 'Search messages, threads, and agents...', 'aria-label': 'Search', value: SR.q,
+      type: 'search', placeholder: 'Search messages, projects, and agents...', 'aria-label': 'Search', value: SR.q,
       onInput: () => ((SR.q = inp.value), clearTimeout(SR.t), (SR.t = setTimeout(() => runSearch(), 250))),
       onKeydown: (e) => e.key === 'Enter' && (clearTimeout(SR.t), runSearch()),
     });
@@ -359,7 +359,7 @@ function renderUsage() {
           ['Cache write', tok.cache_write], ['Output', tok.output]].map(([l, v]) => h('div.utok-cell',
           h('span', l), h('b', fmtTok(v))))),
         s.worker && btn('tonal sm', 'Open agent', () => openWorker(s.worker)),
-        s.thread && btn('tonal sm', 'Open thread', () => openThread(s.thread))));
+        s.thread && btn('tonal sm', 'Open project', () => openThread(s.thread))));
   });
   parts.push(h('section.usec',
     h('div.usec-bar', h('h2.shd', 'Agents & sessions ', h('small', String(sessions.length))),
@@ -660,7 +660,7 @@ function renderSettings() {
 const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
 const PAGES = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
 const TITLES = {
-  search: 'Search', threads: 'Workspaces', agents: 'Agents',
+  search: 'Search', threads: 'Projects', agents: 'Agents',
   watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings',
 };
 const onBadge = (n) => (n > 99 ? '99+' : String(n));
@@ -693,8 +693,8 @@ function renderDrawer() {
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
     tabItem(svg(ICON.search, 22), 'Search', 'search'),
-    h('hr'), head('Workspaces', 'threads'),
-    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Workspace', {
+    h('hr'), head('Projects', 'threads'),
+    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 22), t.name || 'Project', {
       on: open?.kind === 'thread' && open.id === t.id,
       badge: Number(t.unread || t.attn || 0),
       trail: Number(t.worker_count || 0) > 0 && h('span.tag', String(t.worker_count)),
@@ -705,7 +705,7 @@ function renderDrawer() {
     }),
     h('hr'), head('Agents', 'agents'),
     ...recentAgents(4).map((x) => {
-      const proj = x.project && x.project !== x.name ? x.project : '';
+      const proj = (x.workspaceName || x.project) !== x.name ? (x.workspaceName || x.project) : '';
       return item(tile(x, true), [h('b', x.name), proj && h('small', proj)], {
         cls: `ag ${x.state}`, on: open?.kind === x.kind && String(open.id) === String(x.id),
         trail: h('time', x.state === 'done' ? when(x.since) : relTime(x.since)),

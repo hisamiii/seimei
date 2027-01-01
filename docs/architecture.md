@@ -42,7 +42,7 @@ seimei tracks three kinds of session: the dispatcher, the shikigami and the user
 - **Shikigami** are worker sessions inside seimei, each with a name, a folder, a model and an effort. Each runs on its own Claude Code process, or on an ACP or Codex agent. Their tools, `mcp__shikigami__*`, let them ask the user, move along the board, and show the user an image or a file. The chat marks those as the shikigami's.
   - A summon with `worktree` (a branch name) gives the shikigami a git worktree of its own, so two writers never share a checkout. seimei makes it in `worktrees/<id>-<name>` in the state folder, from the HEAD of the checkout that holds its folder. A branch that exists is checked out as it is, never reset. The shikigami works in the same subfolder there, and its record keeps the worktree's path, checkout and branch.
   - The dispatcher's archive tool archives a shikigami that ended, as the user's Archive action does. With `remove_worktree` it also runs `git worktree remove` on its worktree, and the branch stays. A worktree with changes not committed stays unless `force`.
-- **Side threads** are small chats for tangents, apart from the dispatcher's context. Each runs on Claude Code or an ACP agent with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
+- **Projects** (side threads in code) are small chats for tangents, apart from the dispatcher's context. Each runs on Claude Code or an ACP agent with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A project archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
 - **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs turns only in its API request files, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line. seimei keeps that link in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
 
 **The user's dsh web sessions** list next to them, as kind "dsh". A session counts as running while a `dsh web` process holds its `session.lock`. seimei finds them in that process's open files, and the server's port by its listening socket. seimei reads and messages them through that server's own HTTP API, `POST /api/<namespace>/<method>`, and never touches dsh's session files. The dispatcher's sessions, session_peek, alias and session_message tools reach them.
@@ -120,11 +120,11 @@ A browser turns on notifications in Settings, under Notifications. The page subs
 
 ## Search
 
-Search, in the drawer, finds messages in the chat, side threads and shikigami matching every query word, newest first. It searches spoken and written text (messages, voice turns, reports, notes and captions) and skips tool calls.
+Search, in the drawer, finds messages in the chat, projects and shikigami matching every query word, newest first. It searches spoken and written text (messages, voice turns, reports, notes and captions) and skips tool calls.
 
 `GET /api/search?q=` scans the logs the server already holds in memory, so there is no index to keep in step. A page holds 50 hits, and `before=<t>`, the last hit's time, gives the next. Each hit is `{in, log, name, id, t, type, lane, parts}`, where `in` is `chat`, `thread` or `worker` and `parts` alternate plain and matched text around the first match.
 
-A hit in the chat opens the chat at its message, loading earlier history until it is in. A hit in a side thread or a shikigami opens its page. The web page also scrolls to the message when it is among the 400 the page loads.
+A hit in the chat opens the chat at its message, loading earlier history until it is in. A hit in a project or a shikigami opens its page. The web page also scrolls to the message when it is among the 400 the page loads.
 
 ## Cards
 
@@ -150,7 +150,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds watch rules, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds events, the session id, workers, projects (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds watch rules, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -189,14 +189,14 @@ The code map lists where each part lives. Paths are relative to the repo root.
 `crates/proto` talks to the agents:
 
 - `client.rs` runs one Claude Code process over stream-json. `options.rs` is its command line and `message.rs` is what it writes.
-- `acp.rs` drives ACP agents. When an agent advertises `session/close`, the sessions in one folder share one process, started in that folder. That holds for the dispatcher, the shikigami and the side threads alike. A session in another folder gets a process of its own. An agent may write every folder its process serves into each session's system prompt, which would void the prompt cache of the others. A process with no session left exits after 5 minutes. `codex.rs` drives `codex app-server` through that client.
+- `acp.rs` drives ACP agents. When an agent advertises `session/close`, the sessions in one folder share one process, started in that folder. That holds for the dispatcher, the shikigami and the projects alike. A session in another folder gets a process of its own. An agent may write every folder its process serves into each session's system prompt, which would void the prompt cache of the others. A process with no session left exits after 5 minutes. `codex.rs` drives `codex app-server` through that client.
 - `proc.rs` owns the child process for all three.
 
 `crates/core/src` holds the sessions:
 
 - `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`.
-- `harness/`: the `Harness` trait that dispatcher, shikigami and side-thread turns read as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
-- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions, and `workers/worktree.rs` a shikigami's own git worktree.
+- `harness/`: the `Harness` trait that dispatcher, shikigami and project turns read as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
+- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the projects, which run on the same sessions, and `workers/worktree.rs` a shikigami's own git worktree.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
 - `tools.rs`: the dispatcher's MCP tools, with schemas in `data/tools.json`.
 - `sessions.rs`, `transcripts.rs` and `adopt.rs`: the user's own sessions.
@@ -208,7 +208,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `plan.rs`: the `[models]` plan.
 - `style.rs`: the user's writing style, from `style.md` in the state folder.
 - `recall.rs`: what survives a compaction.
-- `search.rs`: the history search over the chat, side threads and shikigami.
+- `search.rs`: the history search over the chat, projects and shikigami.
 
 `crates/core/src` also holds the checks:
 
@@ -230,9 +230,9 @@ Dictation, voice and plugins:
 
 The binary, the server and the clients:
 
-- `crates/server/src/lib.rs`: every HTTP route. `commands.rs` holds server-driven slash commands. `threads.rs` handles side threads, watch rules and the files gallery, and `adb.rs` runs the watch's adb relay.
+- `crates/server/src/lib.rs`: every HTTP route. `commands.rs` holds server-driven slash commands. `threads.rs` handles projects, watch rules and the files gallery, and `adb.rs` runs the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A project's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Dictation.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller.
 
 ## Tests

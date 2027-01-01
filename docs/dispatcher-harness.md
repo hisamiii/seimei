@@ -92,7 +92,7 @@ pub trait Harness: Send {
 
 - **Permission handler**: `Seimei` in `dispatcher.rs` owns permission cards and questions. Each harness wraps it in its protocol handler (`seimei_proto::Handler` or `acp::Handler`).
 - **Audit log**: `audit.rs` logs every tool call from `Ev::Tool`, so auditing works identically on every harness.
-- **Shared ACP pool**: when an ACP agent advertises `session/close`, sessions in the same folder share one process through `seimei_proto::acp::Pool`. This applies to the dispatcher, shikigami, and side threads.
+- **Shared ACP pool**: when an ACP agent advertises `session/close`, sessions in the same folder share one process through `seimei_proto::acp::Pool`. This applies to the dispatcher, shikigami, and projects.
 
 ## Rollover without resume
 

@@ -113,4 +113,15 @@ class BaseModelTest {
     assertEquals("time", rows[0].str("group"))
     assertEquals("1d", rows[0].str("every"))
   }
+
+  @Test
+  fun agentProjectPrefersWorkspaceThenProjectThenGeneral() {
+    val inProject =
+      fromWorker(obj("id" to "w1", "name" to "a", "state" to "running", "project" to "kernels", "workspace_name" to "Motion"))
+    assertEquals("Motion", agentProject(inProject))
+    val inFolder = fromWorker(obj("id" to "w2", "name" to "b", "state" to "done", "project" to "kernels"))
+    assertEquals("kernels", agentProject(inFolder))
+    val plain = fromWorker(obj("id" to "w3", "name" to "c", "state" to "done"))
+    assertEquals("General", agentProject(plain))
+  }
 }

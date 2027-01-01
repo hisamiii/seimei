@@ -371,7 +371,7 @@ pub(crate) async fn call_summon_with(
                 item.push_str(&format!(", board {tid}"));
             }
             if let Some(ws_id) = &r.workspace_id {
-                item.push_str(&format!(", workspace {ws_id}"));
+                item.push_str(&format!(", project {ws_id}"));
             }
             lines.push(item);
         }
@@ -429,7 +429,7 @@ pub(crate) async fn call_summon_with(
         r.mode.as_deref().unwrap_or(&pool.mode)
     );
     if let Some(ws_id) = &r.workspace_id {
-        out.push_str(&format!(" Workspace: {ws_id}."));
+        out.push_str(&format!(" Project: {ws_id}."));
     }
     if let Some(c) = &r.cohort {
         let arr = r.arrival.as_deref().unwrap_or("each");
@@ -1170,7 +1170,7 @@ impl Tools {
         }
         if let Some(ws) = r["workspace_name"].as_str().or_else(|| r["workspace_id"].as_str()).filter(|x| !x.is_empty())
         {
-            s.push_str(&format!(", workspace {ws}"));
+            s.push_str(&format!(", project {ws}"));
         }
         if let Some(c) = r["cohort"].as_str().filter(|x| !x.is_empty()) {
             s.push_str(&format!(", cohort {c}"));
@@ -1452,22 +1452,22 @@ impl Tools {
         let ws_key = a["workspace"].as_str().or_else(|| a["thread"].as_str()).map(str::trim).filter(|s| !s.is_empty());
         if let Some(wk) = ws_key {
             let Some(w) = self.pool.thread(wk) else {
-                return text(&format!("No workspace named \"{wk}\"."), true);
+                return text(&format!("No project named \"{wk}\"."), true);
             };
             let post_summary = a.get("summary").and_then(Value::as_bool).unwrap_or(true);
             let custom = a["summary_text"].as_str();
             return match self.pool.archive_workspace(&w, true, post_summary, custom) {
                 Ok(Some(_)) => text(
-                    &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
+                    &format!("Archived project \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
                     false,
                 ),
-                Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", w.name(), w.id), false),
+                Ok(None) => text(&format!("Archived project \"{}\" ({}).", w.name(), w.id), false),
                 Err(e) => text(&e.to_string(), true),
             };
         }
         let key = as_text(&a["worker"]);
         if key.trim().is_empty() {
-            return text("worker or workspace is required", true);
+            return text("worker or project is required", true);
         }
         let Some(w) = self.pool.find(&key) else {
             if let Some(ws) = self.pool.thread(&key) {
@@ -1475,14 +1475,14 @@ impl Tools {
                 let custom = a["summary_text"].as_str();
                 return match self.pool.archive_workspace(&ws, true, post_summary, custom) {
                     Ok(Some(_)) => text(
-                        &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", ws.name(), ws.id),
+                        &format!("Archived project \"{}\" ({}) and posted summary to main chat.", ws.name(), ws.id),
                         false,
                     ),
-                    Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", ws.name(), ws.id), false),
+                    Ok(None) => text(&format!("Archived project \"{}\" ({}).", ws.name(), ws.id), false),
                     Err(e) => text(&e.to_string(), true),
                 };
             }
-            return text(&format!("No shikigami or workspace named \"{key}\"."), true);
+            return text(&format!("No shikigami or project named \"{key}\"."), true);
         };
         let st = w.state();
         if !ENDED.contains(&st.as_str()) {
@@ -1933,7 +1933,7 @@ impl Tools {
                     }
                 }
                 if live.is_empty() && arch.is_empty() {
-                    return text("No side threads.", false);
+                    return text("No projects.", false);
                 }
                 let mut out = live;
                 if !arch.is_empty() {
@@ -1944,14 +1944,14 @@ impl Tools {
             }
             "read" => {
                 let k = as_text(&a["thread"]);
-                let Some(w) = self.pool.thread(&k) else { return text(&format!("No side thread \"{k}\"."), true) };
+                let Some(w) = self.pool.thread(&k) else { return text(&format!("No project \"{k}\"."), true) };
                 text(&self.pool.thread_transcript(&w), false)
             }
             "send" => {
                 let (k, body) = (as_text(&a["thread"]), as_text(&a["text"]));
-                let Some(w) = self.pool.thread(&k) else { return text(&format!("No side thread \"{k}\"."), true) };
+                let Some(w) = self.pool.thread(&k) else { return text(&format!("No project \"{k}\"."), true) };
                 match self.pool.thread_say(&w, &body, None, vec![], true, Map::new()).await {
-                    Ok(()) => text(&format!("Sent to side thread \"{}\".", w.name()), false),
+                    Ok(()) => text(&format!("Sent to project \"{}\".", w.name()), false),
                     Err(e) => text(&e, true),
                 }
             }
@@ -1989,7 +1989,7 @@ impl Tools {
                     })
                     .await
                 {
-                    Ok(w) => text(&format!("Started the side thread \"{}\" ({}).", w.name(), w.id), false),
+                    Ok(w) => text(&format!("Started the project \"{}\" ({}).", w.name(), w.id), false),
                     Err(e) => text(&e, true),
                 }
             }
@@ -2000,25 +2000,22 @@ impl Tools {
                 match self.pool.fork_workspace(title, body, &self.events, limit, true).await {
                     Ok(w) => {
                         let n = w.with_rec(|r| r.thread.as_ref().and_then(|t| t.forked_count).unwrap_or(0));
-                        text(
-                            &format!("Forked workspace \"{}\" ({}) with {n} recent message(s).", w.name(), w.id),
-                            false,
-                        )
+                        text(&format!("Forked project \"{}\" ({}) with {n} recent message(s).", w.name(), w.id), false)
                     }
                     Err(e) => text(&e, true),
                 }
             }
             "archive" => {
                 let k = as_text(&a["thread"]);
-                let Some(w) = self.pool.thread(&k) else { return text(&format!("No workspace \"{k}\"."), true) };
+                let Some(w) = self.pool.thread(&k) else { return text(&format!("No project \"{k}\"."), true) };
                 let post_summary = a.get("summary").and_then(Value::as_bool).unwrap_or(true);
                 let custom = a["summary_text"].as_str();
                 match self.pool.archive_workspace(&w, true, post_summary, custom) {
                     Ok(Some(_)) => text(
-                        &format!("Archived workspace \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
+                        &format!("Archived project \"{}\" ({}) and posted summary to main chat.", w.name(), w.id),
                         false,
                     ),
-                    Ok(None) => text(&format!("Archived workspace \"{}\" ({}).", w.name(), w.id), false),
+                    Ok(None) => text(&format!("Archived project \"{}\" ({}).", w.name(), w.id), false),
                     Err(e) => text(&e.to_string(), true),
                 }
             }
@@ -2026,10 +2023,10 @@ impl Tools {
                 let q = a["quote"].as_str().map(str::trim).filter(|s| !s.is_empty());
                 if q.is_none() {
                     self.offer.store(true, Ordering::SeqCst);
-                    return text("Will offer a side thread on this reply.", false);
+                    return text("Will offer a project on this reply.", false);
                 }
                 match self.offer_on(q) {
-                    Ok(()) => text("Offered a side thread on that reply.", false),
+                    Ok(()) => text("Offered a project on that reply.", false),
                     Err(e) => text(&e, true),
                 }
             }

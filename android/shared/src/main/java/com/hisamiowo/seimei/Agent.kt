@@ -111,6 +111,8 @@ data class Agent(
   val activeWorkers: Int = 0
 )
 
+fun agentProject(a: Agent): String = a.workspaceName.ifEmpty { a.project }.ifEmpty { "General" }
+
 private val RAW_SESSION_NAME = Regex("^(?:(vibe|dsh) [0-9a-f]{6,}|pid \\d+)$", RegexOption.IGNORE_CASE)
 
 fun sessionDisplayName(raw: String, project: String, kind: String): Pair<String, Boolean> {

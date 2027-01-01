@@ -125,7 +125,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       }
       DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
       Spacer(Modifier.height(8.dp))
-      DrawerHead("Workspaces", tab == "threads") { pick { vm.show("threads") } }
+      DrawerHead("Projects", tab == "threads") { pick { vm.show("threads") } }
       for (t in vm.threads.take(RECENT_THREADS)) {
         val tid = t.str("id")
         val u = t.optInt("unread")
@@ -148,8 +148,9 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       Spacer(Modifier.height(8.dp))
       DrawerHead("Agents", tab == "agents") { pick { vm.show("agents") } }
       for (a in recentAgents(vm)) {
+        val proj = a.workspaceName.ifEmpty { a.project }
         DrawerItem(a.name, { MiniTile(a) }, selected = vm.page?.kind == a.kind && vm.page?.id == a.id,
-          sub = if (a.project.isNotEmpty() && a.project != a.name) a.project else "",
+          sub = if (proj.isNotEmpty() && proj != a.name && proj != "General") proj else "",
           trail = { DrawerBadge(if (a.state == "done") whenText(a.since) else short(a.since)) }
         ) {
           pick { vm.open(a) }

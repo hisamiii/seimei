@@ -876,7 +876,7 @@ pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String],
     if own.iter().any(|o| o == tool) {
         Mode::Allow
     } else if !THREAD_TOOLS.contains(&tool) {
-        Mode::Deny("workspaces are read-only directly; summon a shikigami for edits or commands".into())
+        Mode::Deny("projects are read-only directly; summon a shikigami for edits or commands".into())
     } else if path_denied(input, cwd, denied) {
         Mode::Deny("that path is denied".into())
     } else {

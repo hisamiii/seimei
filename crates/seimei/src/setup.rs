@@ -585,7 +585,7 @@ pub fn run(read_secret: impl Fn(&str) -> String, builtins: &[seimei_core::plugin
             println!("Note: for dsh, add contrib/dsh/ to its acp profile (see contrib/dsh/cordis.patch.yml).");
         }
         println!(
-            "\nWorker permissions ([workers] permissions):\n  auto   - workspace-autonomous inside worker cwd/worktree; prompts on destructive or external actions (default)\n  bypass - recommended for hands-off multi-agent orchestration (no approval prompts; deny_paths still apply)\n  ask    - prompt before worker edits and commands"
+            "\nWorker permissions ([workers] permissions):\n  auto   - autonomous inside worker cwd/worktree; prompts on destructive or external actions (default)\n  bypass - recommended for hands-off multi-agent orchestration (no approval prompts; deny_paths still apply)\n  ask    - prompt before worker edits and commands"
         );
         let w_perms =
             ask_choice("Worker permissions (auto/bypass/ask)", &seimei_core::permissions::WORKER_PERMISSIONS, "auto");

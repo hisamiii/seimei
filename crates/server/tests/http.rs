@@ -367,14 +367,11 @@ async fn workspaces_fork_aliases_and_archive_summary() {
         .events
         .add(json!({"type": "assistant", "text": "Rust incremental builds are fast with sccache.", "lane": "c"}));
 
-    // /fork slash command creates a Workspace with snapshotted context.
+    // /fork slash command creates a project with snapshotted context.
     let (st, _, res) = fx.post_json("/api/send", &[], json!({"text": "/fork build bench", "cid": "fk1"})).await;
     assert_eq!((st, res["mode"].as_str(), res["command"].as_str()), (200, Some("command"), Some("fork")));
     let reply = res["reply"]["text"].as_str().unwrap();
-    assert!(
-        reply.contains("Forked workspace") && reply.contains("build bench") && reply.contains("2 recent"),
-        "{reply}"
-    );
+    assert!(reply.contains("Forked project") && reply.contains("build bench") && reply.contains("2 recent"), "{reply}");
 
     // POST /api/threads/fork and POST /api/workspaces/fork and fork:true on POST /api/threads all work.
     let (st_f, _, f1) = fx.post_json("/api/threads/fork", &[], json!({"title": "API Fork"})).await;

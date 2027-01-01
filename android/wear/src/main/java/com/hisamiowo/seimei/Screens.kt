@@ -119,7 +119,7 @@ fun Drawer(vm: Model) {
       }
     }
     item("r1") { Gap(8.dp) }
-    item("h-threads") { Head("Side threads", spec, Screen.Threads) }
+    item("h-threads") { Head("Projects", spec, Screen.Threads) }
     items(vm.threads.take(3), key = { "t" + it.str("id") }) { th ->
       val u = th.optInt("unread")
       WearRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) },
@@ -506,9 +506,9 @@ fun Threads(vm: Model) {
   val all = vm.allThreads ?: vm.threads
   val (archived, open) = all.partition { it.optBoolean("archived") }
   Screen { spec ->
-    item("h") { Label("Side threads", t.text2) }
+    item("h") { Label("Projects", t.text2) }
     if (all.isEmpty())
-      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.thread, "No side threads") } }
+      item("none") { Box(Modifier.fillMaxWidth().height(180.dp)) { EmptyState(Icons.thread, "No projects") } }
     items(open, key = { "o" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }
     if (archived.isNotEmpty()) item("ha") { Label("Archived", t.text3) }
     items(archived, key = { "a" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }

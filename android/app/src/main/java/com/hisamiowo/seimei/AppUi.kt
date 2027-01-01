@@ -389,7 +389,7 @@ fun status(vm: Seimei): Status =
 val TABS = listOf("chat", "trajectory", "tasks", "search", "threads", "agents", "watches", "files", "usage", "settings")
 val TITLES =
   mapOf("chat" to "seimei", "trajectory" to "Trajectory", "tasks" to "Tasks", "search" to "Search",
-    "threads" to "Workspaces", "agents" to "Agents", "watches" to "Watches", "files" to "Files", "usage" to "Usage",
+    "threads" to "Projects", "agents" to "Agents", "watches" to "Watches", "files" to "Files", "usage" to "Usage",
     "settings" to "Settings"
   )
 
@@ -619,7 +619,7 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     if (vm.tab == "chat" && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
     if (vm.tab == "chat" || vm.tab == "threads")
       IconButton({ vm.openDraft() }, Modifier.size(48.dp)) {
-        Icon(Icons.compose, "New side thread", Modifier.size(22.dp))
+        Icon(Icons.compose, "New project", Modifier.size(22.dp))
       }
   }
 }

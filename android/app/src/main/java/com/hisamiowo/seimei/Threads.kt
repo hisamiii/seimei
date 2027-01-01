@@ -26,8 +26,8 @@ fun ThreadsTab(vm: Seimei) {
       Triple(list, list.filter { it.state == "work" }, list.filter { it.state != "work" })
     }
   if (open.isEmpty() && vm.threadsArchived == 0) {
-    EmptyState(Icons.thread, "No workspaces yet", "Start one here, use /fork in chat, or hold a message.",
-      "Fork chat" to { vm.forkWorkspace() }
+    EmptyState(Icons.thread, "No projects yet", "Start a project to keep side work out of main chat.",
+      "New project" to { vm.openDraft() }
     )
     return
   }
@@ -40,32 +40,17 @@ fun ThreadsTab(vm: Seimei) {
       val still = reducedMotion()
       val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
       val newSrc = remember { MutableInteractionSource() }
-      val forkSrc = remember { MutableInteractionSource() }
       val newDown by newSrc.collectIsPressedAsState()
-      val forkDown by forkSrc.collectIsPressedAsState()
-      val newInner by animateDpAsState(if (newDown) 4.dp else 8.dp, cornerSpec, label = "wsNewR")
-      val forkInner by animateDpAsState(if (forkDown) 4.dp else 8.dp, cornerSpec, label = "wsForkR")
-      Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        Button(
-          onClick = { vm.openDraft() },
-          modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-          shape = RoundedCornerShape(24.dp, newInner, newInner, 24.dp),
-          interactionSource = newSrc
-        ) {
-          Icon(Icons.compose, null, Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
-          Text("New workspace")
-        }
-        FilledTonalButton(
-          onClick = { vm.forkWorkspace() },
-          modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-          shape = RoundedCornerShape(forkInner, 24.dp, 24.dp, forkInner),
-          interactionSource = forkSrc
-        ) {
-          Icon(Icons.thread, null, Modifier.size(18.dp))
-          Spacer(Modifier.width(8.dp))
-          Text("Fork chat")
-        }
+      val newCorner by animateDpAsState(if (newDown) 12.dp else 24.dp, cornerSpec, label = "wsNewR")
+      Button(
+        onClick = { vm.openDraft() },
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).heightIn(min = 48.dp),
+        shape = RoundedCornerShape(newCorner),
+        interactionSource = newSrc
+      ) {
+        Icon(Icons.compose, null, Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("New project")
       }
     }
     for ((title, color, rows) in listOf(Triple("Working", 0, work), Triple("Idle", 1, idle))) {
@@ -84,7 +69,7 @@ fun ThreadsTab(vm: Seimei) {
     }
     if (vm.threadsArchived > 0)
       item("archived") {
-        ArchivedRow(vm.threadsArchived, "${vm.threadsArchived} workspace${if (vm.threadsArchived == 1) "" else "s"}") {
+        ArchivedRow(vm.threadsArchived, "${vm.threadsArchived} project${if (vm.threadsArchived == 1) "" else "s"}") {
           vm.threadArchOpen = true
           vm.loadThreads()
         }
@@ -103,7 +88,7 @@ private fun ThreadArchive(vm: Seimei) {
   val q = vm.threadArchQuery.trim().lowercase()
   val hits =
     remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
-  ArchiveScreen("Archived", vm.threadArchQuery, { vm.threadArchQuery = it },
+  ArchiveScreen("Archived projects", vm.threadArchQuery, { vm.threadArchQuery = it },
     if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}",
     if (q.isEmpty()) "Nothing archived. Quiet ones move here after a day." else "No matches", close
   ) {
@@ -170,7 +155,7 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
     else ->
       SheetScaffold(close, r.str("name")) {
         val forkedCount = r.optInt("forked_count")
-        val subText = if (forkedCount > 0) "Workspace (forked from $forkedCount messages)" else "Workspace"
+        val subText = if (forkedCount > 0) "Project (forked from $forkedCount messages)" else "Project"
         Text(subText, fontSize = 13.sp, color = Palette.text3)
         val tunableModel = vm.modelsFor(r, thread = true).isNotEmpty()
         val children = remember(r) {
@@ -278,7 +263,7 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
     if (models.isNotEmpty() && model !in models) model = models.first()
     if (efforts.isNotEmpty() && effort !in efforts) effort = efforts.first()
   }
-  SheetScaffold(back, "Spawn workspace agent") {
+  SheetScaffold(back, "Spawn project agent") {
     FormField("Name", name, { name = it })
     FormField("Folder", cwd, { folder = it }, mono = true)
     if (harnessList.size > 1) {

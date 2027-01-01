@@ -130,11 +130,11 @@
      },
      "workspace": {
       "type": "string",
-      "description": "optional workspace id or name; scopes summoned shikigami to that workspace so results arrive there instead of main chat"
+      "description": "optional project id or name; scopes summoned shikigami to that project so results arrive there instead of main chat"
      },
      "workspace_id": {
       "type": "string",
-      "description": "alias for workspace"
+      "description": "alias for the workspace parameter"
      },
      "cohort": {
       "type": "string",
@@ -190,7 +190,7 @@
      },
      "workspace": {
       "type": "string",
-      "description": "optional workspace id or name to filter child shikigami"
+      "description": "optional project id or name to filter child shikigami"
      },
      "cohort": {
       "type": "string",
@@ -318,7 +318,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Archive an ended shikigami (pass worker) or a workspace (pass workspace or thread). Archiving a non-empty workspace optionally posts a crisp 1-block archive summary back to main chat (summary defaults to true). For shikigami, remove_worktree: true also removes its worktree folder while keeping its branch and commits.",
+   "description": "Archive an ended shikigami (pass worker) or a project (pass the workspace or thread key). Archiving a non-empty project optionally posts a crisp 1-block archive summary back to main chat (summary defaults to true). For shikigami, remove_worktree: true also removes its worktree folder while keeping its branch and commits.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -327,20 +327,20 @@
      },
      "workspace": {
       "type": "string",
-      "description": "workspace id or name to archive"
+      "description": "project id or name to archive"
      },
      "thread": {
       "type": "string",
-      "description": "alias for workspace"
+      "description": "alias for the workspace parameter"
      },
      "summary": {
       "type": "boolean",
       "default": true,
-      "description": "when archiving a workspace: post a crisp 1-block archive summary back to main chat if non-empty"
+      "description": "when archiving a project: post a crisp 1-block archive summary back to main chat if non-empty"
      },
      "summary_text": {
       "type": "string",
-      "description": "when archiving a workspace: optional custom 1-block summary text"
+      "description": "when archiving a project: optional custom 1-block summary text"
      },
      "remove_worktree": {
       "type": "boolean",
@@ -926,7 +926,7 @@
    "name": "secret"
   },
   {
-   "description": "Workspaces (side threads): focused sub-orchestrators with their own context and 0..N child shikigami, kept out of main chat. action: list | read | send | start | offer | fork | archive. list: open and archived workspaces with child counts. read: workspace transcript. send: message a workspace. start: open a new workspace with an initial message. fork: snapshot recent main-chat context into a fresh workspace. archive: archive a workspace and optionally post a crisp 1-block summary back to main chat. offer: attach a quick-open chip on a chat reply.",
+   "description": "Projects: focused sub-orchestrators with their own context and 0..N child shikigami, kept out of main chat. action: list | read | send | start | offer | fork | archive. list: open and archived projects with child counts. read: project transcript. send: message a project. start: open a new project with an initial message. fork: snapshot recent main-chat context into a fresh project. archive: archive a project and optionally post a crisp 1-block summary back to main chat. offer: attach a quick-open chip on a chat reply.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -935,11 +935,11 @@
      },
      "thread": {
       "type": "string",
-      "description": "read, send, archive: workspace id or name"
+      "description": "read, send, archive: project id or name"
      },
      "title": {
       "type": "string",
-      "description": "fork: optional workspace title"
+      "description": "fork: optional project title"
      },
      "text": {
       "type": "string",

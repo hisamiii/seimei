@@ -139,7 +139,7 @@ async fn dispatcher_cli_orchestration_threads_worktrees_and_secrets() {
     assert!(after(&app, from).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
 
     let (out, err) = call_tool(&app, "threads", json!({"action": "start", "text": "check docs"})).await;
-    assert!(!err && out.starts_with("Started the side thread"), "{out}");
+    assert!(!err && out.starts_with("Started the project"), "{out}");
     let (list, _) = call_tool(&app, "threads", json!({"action": "list"})).await;
     assert!(!list.is_empty());
 
@@ -386,7 +386,7 @@ async fn workspaces_scoping_batched_summon_and_cohort_arrival() {
     // 1. Fork main chat into a workspace and verify snapshot + 0..N shikigami scoping.
     let _ = turn(&app, "main chat context seed").await;
     let (fork_out, err) = call_tool(&app, "threads", json!({"action": "fork", "title": "Research WS"})).await;
-    assert!(!err && fork_out.contains("Forked workspace \"Research WS\""), "{fork_out}");
+    assert!(!err && fork_out.contains("Forked project \"Research WS\""), "{fork_out}");
     let ws = app.pool.thread("Research WS").unwrap();
     assert_eq!(app.pool.workspace_workers(&ws.id).len(), 0);
 

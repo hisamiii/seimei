@@ -459,7 +459,7 @@ async def thread(self: Fake, text: str):
     t = command(text)
     first = not getattr(self, "titled", False)
     self.titled = True
-    if text.startswith(("[seimei] The user sends this thread", "[seimei] The user sends this workspace")):
+    if text.startswith(("[seimei] The user sends this thread", "[seimei] The user sends this workspace", "[seimei] The user sends this project")):
         said = "the thread in short: reuse the sheet."
     elif t == "slow":
         said = "Looking it up slowly. " * 20

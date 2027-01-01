@@ -79,7 +79,7 @@ fun SearchTab(vm: Seimei) {
             EmptyState(
               Icons.search,
               if (first) "Search your history" else "No matches",
-              if (first) "Search messages, side threads, and agents"
+              if (first) "Search messages, projects, and agents"
               else "All search terms must appear in the same message."
             )
           }
@@ -113,7 +113,7 @@ private fun HitRow(h: JSONObject, shape: Shape, brand: String, onClick: () -> Un
         )
         val tag =
           when (where) {
-            "thread" -> "Side thread"
+            "thread" -> "Project"
             "worker" -> "Agent"
             else -> if (h.str("lane") == "t") "Trajectory" else ""
           }

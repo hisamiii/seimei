@@ -1092,7 +1092,7 @@ impl Worker {
                     rows.push(line);
                 }
                 if rows.is_empty() {
-                    tools::text("No child shikigami in this workspace yet.", false)
+                    tools::text("No child shikigami in this project yet.", false)
                 } else {
                     tools::text(&rows.join("\n"), false)
                 }
@@ -1104,7 +1104,7 @@ impl Worker {
                     .into_iter()
                     .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
                 else {
-                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this project."), true);
                 };
                 if crate::util::flag(&a["flush"])
                     && let Some(cid) = pool.cohort_holds_worker(&cw.id)
@@ -1135,7 +1135,7 @@ impl Worker {
                     .into_iter()
                     .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
                 else {
-                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this project."), true);
                 };
                 match cw.send(&body, Some(&body), vec![]).await {
                     Ok(()) => tools::text(&format!("Sent to {}.", cw.name()), false),
@@ -1148,7 +1148,7 @@ impl Worker {
                         return tools::text(&format!("No cohort named \"{cid}\"."), true);
                     };
                     if c.workspace_id.as_deref() != Some(self.id.as_str()) {
-                        return tools::text(&format!("Cohort \"{cid}\" does not belong to this workspace."), true);
+                        return tools::text(&format!("Cohort \"{cid}\" does not belong to this project."), true);
                     }
                     for wid in &c.members {
                         if let Some(cw) = pool.get(wid)
@@ -1166,7 +1166,7 @@ impl Worker {
                     .into_iter()
                     .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
                 else {
-                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this project."), true);
                 };
                 cw.stop().await;
                 if let Some(cid) = pool.cohort_holds_worker(&cw.id) {
@@ -1181,7 +1181,7 @@ impl Worker {
                     .into_iter()
                     .find(|w| w.id == key || w.name().eq_ignore_ascii_case(key.trim()))
                 else {
-                    return tools::text(&format!("No child shikigami named \"{key}\" in this workspace."), true);
+                    return tools::text(&format!("No child shikigami named \"{key}\" in this project."), true);
                 };
                 if !archive::ENDED.contains(&cw.state().as_str()) {
                     return tools::text(&format!("{} has not ended ({}); stop it first.", cw.name(), cw.state()), true);
@@ -1191,7 +1191,7 @@ impl Worker {
                     Err(e) => tools::text(&e.to_string(), true),
                 }
             }
-            _ => tools::text(&format!("Unknown workspace tool: {tool}"), true),
+            _ => tools::text(&format!("Unknown project tool: {tool}"), true),
         }
     }
 
@@ -3342,7 +3342,7 @@ impl Pool {
         let w = self.find(key).ok_or_else(|| format!("no shikigami named \"{key}\""))?;
         let r = w.rec();
         if r.thread.is_some() {
-            return Err(format!("{} is a side thread", r.name));
+            return Err(format!("{} is a project", r.name));
         }
         if r.state == "released" {
             return Err(format!("{} is released", r.name));
@@ -3675,7 +3675,7 @@ impl Pool {
             return Err("batch must contain at least one shikigami".into());
         }
         let resolved_ws = match workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no workspace named \"{k}\""))?.id.clone()),
+            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no project named \"{k}\""))?.id.clone()),
             None => None,
         };
         let cohort_id = match cohort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3729,7 +3729,7 @@ impl Pool {
         inherited: Option<InheritedComms>,
     ) -> Result<Arc<Worker>, String> {
         let workspace_id = match s.workspace_id.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
-            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no workspace named \"{k}\""))?.id.clone()),
+            Some(k) => Some(self.thread(k).ok_or_else(|| format!("no project named \"{k}\""))?.id.clone()),
             None => None,
         };
         let cohort_name = s.cohort.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(String::from);

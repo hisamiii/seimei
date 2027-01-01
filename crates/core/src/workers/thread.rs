@@ -1,4 +1,4 @@
-//! Workspaces (evolved side threads): focused sub-orchestrators with 0..N child shikigami.
+//! Projects (workspace threads): focused sub-orchestrators with 0..N child shikigami.
 
 use super::*;
 
@@ -9,8 +9,8 @@ const FORK_MAX_MSGS: usize = 12;
 const FORK_MAX_CHARS: usize = 6_000;
 const ARCHIVE_SUMMARY_MAX: usize = 900;
 const PROMPT: &str = include_str!("thread.txt");
-const SUMMARY: &str = "[seimei] The user sends this workspace to seimei's main chat now. Write a short summary of the whole \
-                       workspace for seimei: what was asked, what you found, and the answer, in a few sentences. Reply \
+const SUMMARY: &str = "[seimei] The user sends this project to seimei's main chat now. Write a short summary of the whole \
+                       project for seimei: what was asked, what you found, and the answer, in a few sentences. Reply \
                        with the summary only.";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -352,11 +352,10 @@ impl Pool {
             if !prompt.is_empty() {
                 thread_name(prompt)
             } else if !snap.is_empty() {
-                let first_user =
-                    snap.lines().rev().find_map(|l| l.strip_prefix("[user] ")).unwrap_or("forked workspace");
+                let first_user = snap.lines().rev().find_map(|l| l.strip_prefix("[user] ")).unwrap_or("forked project");
                 thread_name(first_user)
             } else {
-                "forked workspace".into()
+                "forked project".into()
             }
         });
         let fork_context = (!snap.is_empty()).then_some(snap);
@@ -469,7 +468,7 @@ impl Pool {
         mut extra: Map<String, Value>,
     ) -> Result<(), String> {
         let fork_ctx = w.with_rec(|r| {
-            let t = r.thread.as_ref().ok_or("not a workspace")?;
+            let t = r.thread.as_ref().ok_or("not a project")?;
             Ok::<_, String>((!t.fork_context_injected).then(|| t.fork_context.clone()).flatten())
         })?;
         let mut body = if by_seimei {
@@ -566,7 +565,7 @@ impl Pool {
         if custom_clean.is_none() && last_assistant.is_none() && children.is_empty() {
             return None;
         }
-        let mut lines = vec![format!("Workspace \"{}\" ({}) archived.", r.name, r.id)];
+        let mut lines = vec![format!("Project \"{}\" ({}) archived.", r.name, r.id)];
         if let Some(c) = custom_clean {
             lines.push(chars(c, 500));
         } else if let Some(ans) = last_assistant {
@@ -645,7 +644,7 @@ impl Pool {
                 "type": "system",
                 "level": "warn",
                 "kind": "workspace_arrival",
-                "text": format!("{summary}\n(Could not wake workspace session: {e})"),
+                "text": format!("{summary}\n(Could not wake project session: {e})"),
             }));
         }
     }
@@ -659,14 +658,14 @@ impl Pool {
     }
 
     pub async fn thread_to_shikigami(&self, w: &Arc<Worker>, mut s: Summon) -> Result<Arc<Worker>, String> {
-        let name = w.with_rec(|r| r.thread.as_ref().ok_or("not a workspace").map(|_| r.name.clone()))?;
+        let name = w.with_rec(|r| r.thread.as_ref().ok_or("not a project").map(|_| r.name.clone()))?;
         if s.task.trim().is_empty() {
             return Err("Task is required.".into());
         }
         let transcript = self.thread_transcript(w);
         if !transcript.trim().is_empty() {
             s.task = format!(
-                "{}\n\nThis task was spawned from workspace \"{name}\" ({}). Workspace context:\n\n{transcript}",
+                "{}\n\nThis task was spawned from project \"{name}\" ({}). Project context:\n\n{transcript}",
                 s.task.trim(),
                 w.id
             );

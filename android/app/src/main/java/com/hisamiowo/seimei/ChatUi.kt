@@ -477,7 +477,7 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
   }
   Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
     if (m.thread.isNotEmpty())
-      EvLine(m.threadName.ifEmpty { "Side thread" }, " (Side thread)", "", modifier = Modifier.padding(bottom = 6.dp)) {
+      EvLine(m.threadName.ifEmpty { "Project" }, " (Project)", "", modifier = Modifier.padding(bottom = 6.dp)) {
         vm.openThread(m.thread)
       }
     if (m.sender.isNotEmpty())

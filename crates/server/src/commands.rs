@@ -24,8 +24,8 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "stop", args: "[worker]", summary: "Stop the active turn, or a named shikigami" },
     Spec { name: "model", args: "[name]", summary: "Show or switch the dispatcher model, effort, or mode" },
     Spec { name: "task", args: "<title>", summary: "Add an open task to the Tasks board" },
-    Spec { name: "fork", args: "[title]", summary: "Fork recent chat context into a new workspace" },
-    Spec { name: "thread", args: "<topic>", summary: "Start a new workspace" },
+    Spec { name: "fork", args: "[title]", summary: "Fork recent chat context into a new project" },
+    Spec { name: "thread", args: "<topic>", summary: "Start a new project" },
     Spec { name: "usage", args: "", summary: "Show today's usage, quota, and cache hit rate" },
     Spec { name: "workers", args: "", summary: "List active and recent shikigami" },
     Spec { name: "watches", args: "", summary: "List active watch rules" },
@@ -98,17 +98,17 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
                 Ok(w) => {
                     let n = w.with_rec(|r| r.thread.as_ref().and_then(|t| t.forked_count).unwrap_or(0));
                     format!(
-                        "Forked workspace **{}** (`{}`) with {n} recent message(s).\nOpen in Workspaces or `#thread={}`.",
+                        "Forked project **{}** (`{}`) with {n} recent message(s).\nOpen in Projects or `#thread={}`.",
                         w.name(),
                         w.id,
                         w.id
                     )
                 }
-                Err(e) => format!("Could not fork workspace: {e}"),
+                Err(e) => format!("Could not fork project: {e}"),
             }
         }
         "thread" => match arg.trim() {
-            "" => "Usage: `/thread <topic>` - start a new workspace.".into(),
+            "" => "Usage: `/thread <topic>` - start a new project.".into(),
             t => {
                 let req = NewThread {
                     text: t.into(),
@@ -120,12 +120,12 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
                 };
                 match app.pool.start_thread(req).await {
                     Ok(w) => format!(
-                        "Started workspace **{}** (`{}`)\nOpen in Workspaces or `#thread={}`.",
+                        "Started project **{}** (`{}`)\nOpen in Projects or `#thread={}`.",
                         w.name(),
                         w.id,
                         w.id
                     ),
-                    Err(e) => format!("Could not start workspace: {e}"),
+                    Err(e) => format!("Could not start project: {e}"),
                 }
             }
         },
