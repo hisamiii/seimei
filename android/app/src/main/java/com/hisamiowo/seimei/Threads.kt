@@ -281,49 +281,41 @@ private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
 @Composable
 private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit) {
   LaunchedEffect(Unit) { if (vm.lastCwd.isEmpty()) vm.loadThreads() }
-  val harnessList =
-    remember(vm.harnesses) { vm.harnesses.entries.map { (id, caps) -> id to caps.label.ifEmpty { id.cap() } } }
   var harness by remember {
     mutableStateOf(
       pg.row
         .str("harness")
         .removePrefix("acp:")
         .ifEmpty { vm.defaultHarness }
-        .ifEmpty { harnessList.firstOrNull()?.first.orEmpty() }
+        .ifEmpty { vm.harnesses.keys.firstOrNull().orEmpty() }
     )
   }
-  val probeRow =
-    remember(pg.row, harness) { if (harness.isNotEmpty()) pg.row.copyWith("harness" to harness) else pg.row }
-  val models = vm.modelsFor(probeRow)
-  val efforts = vm.effortsFor(probeRow)
+  var model by remember { mutableStateOf("") }
+  var effort by remember { mutableStateOf("") }
+  var account by remember { mutableStateOf("auto") }
+  LaunchedEffect(harness) {
+    val c = vm.harnesses[harness]
+    val ms = c?.models.orEmpty()
+    model = c?.defaultModel?.takeIf { it.isNotEmpty() && it in ms } ?: ms.firstOrNull().orEmpty()
+    val es = if (c?.effort == false) emptyList() else c?.efforts.orEmpty().ifEmpty { EFFORTS }
+    effort = c?.defaultEffort?.takeIf { it.isNotEmpty() && it in es } ?: es.firstOrNull().orEmpty()
+    account = "auto"
+  }
   var name by remember { mutableStateOf(pg.row.str("name")) }
   var folder by remember { mutableStateOf<String?>(null) }
-  var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
-  var effort by remember { mutableStateOf("high") }
   var task by remember { mutableStateOf("") }
   var busy by remember { mutableStateOf(false) }
   var error by remember { mutableStateOf<String?>(null) }
   val scope = rememberCoroutineScope()
   val cwd = folder ?: home(vm.lastCwd).ifEmpty { "~" }
-  LaunchedEffect(models, efforts) {
-    if (models.isNotEmpty() && model !in models) model = models.first()
-    if (efforts.isNotEmpty() && effort !in efforts) effort = efforts.first()
-  }
   SheetScaffold(back, "Spawn agent") {
     FormField("Name", name, { name = it })
     FormField("Folder", cwd, { folder = it }, mono = true)
-    if (harnessList.size > 1) {
-      Label("Harness")
-      ConnectedButtonGroup(harnessList, harness, { harness = it })
-    }
-    if (models.isNotEmpty()) {
-      Label("Model")
-      Pills(models, model) { model = it }
-    }
-    if (efforts.isNotEmpty()) {
-      Label("Effort")
-      Pills(efforts, effort) { effort = it }
-    }
+    Label("Harness")
+    HarnessPicker(
+      vm, harness, { harness = it }, model = model, onModel = { model = it },
+      effort = effort, onEffort = { effort = it }, account = account, onAccount = { account = it }
+    )
     FormField("Task", task, { task = it }, placeholder = "What it should do", lines = 3)
     error?.let { Text(it, style = Type.bodySmall, color = Colors.error) }
     SheetButtons("Start", !busy && task.isNotBlank(), back) {
@@ -331,7 +323,8 @@ private fun AgentSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit)
       val body =
         JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("task", task.trim())
       if (harness.isNotEmpty()) body.put("harness", harness)
-      if (efforts.isNotEmpty()) body.put("effort", effort)
+      if (effort.isNotEmpty()) body.put("effort", effort)
+      if (vm.harnesses[harness]?.account == true) body.put("account", account)
       scope.launch {
         error = vm.threadShikigami(pg.id, body)
         busy = false

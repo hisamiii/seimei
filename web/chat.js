@@ -2,7 +2,7 @@
 import {
   $, h, setKids, button, btn, ibtn, svg, svgEl, onActivate, groupHead, ICON, S, api, post, req, keep, brand,
   hooks, enc, ls, harnessList, harnessOf, relTime, when, fmtTime, dur, formatBytes, fmtUsd, fmtTok,
-  reduced, finePointer, passkey, setPresence,
+  reduced, finePointer, passkey, setPresence, harnessClean, harnessCap, harnessMonogram, harnessAccounts,
 } from './core.js';
 import { reportDictationEdit } from './voice.js';
 
@@ -1198,11 +1198,15 @@ const nameOf = (it) => {
 };
 function norm(x, kind) {
   const isS = kind === 'session';
+  const card = !isS && !!x.card;
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const askText = str(x.ask) || str(x.question_text) || str(x.waiting_text);
   const state = isS
     ? (x.question || x.ask || x.status === 'waiting' ? 'ask' : x.status === 'busy' || x.busy ? 'work' : 'idle')
-    : (x.state === 'asking' ? 'ask' : ACT.has(x.state) ? 'work' : 'done');
-  const line = isS ? (x.line || (state === 'idle' ? 'Idle in terminal' : 'Working'))
-    : state === 'ask' ? (x.question || x.line || '')
+    : (x.state === 'asking' || card ? 'ask' : ACT.has(x.state) ? 'work' : 'done');
+  const line = isS
+    ? (str(x.line) || askText || (state === 'idle' ? 'Idle in terminal' : state === 'ask' ? 'Waiting on the server' : 'Working'))
+    : state === 'ask' ? (str(x.question) || str(x.card) || str(x.line) || '')
       : state === 'work' ? (x.doing?.summary || x.doing?.text || x.line || 'Working')
         : (x.summary || x.line || stLbl(x.state));
   return {
@@ -1212,8 +1216,14 @@ function norm(x, kind) {
     cohort: !isS ? (x.cohort || '') : '',
     workspaceId: !isS ? (x.workspace_id || '') : '',
     workspaceName: !isS ? (x.workspace_name || '') : '',
+    card: card ? String(x.card || '') : '', role: (!isS && x.role) || '',
+    parentId: (!isS && x.parent_id) || '', threadId: (!isS && x.thread_id) || '',
+    raw: x, summary: !isS ? str(x.summary) : '', question: isS ? askText : str(x.question),
+    doing: x.doing || null, cwd: x.cwd || '', model: x.model || '', harness: x.harness || '',
+    effort: x.effort || '', mode: x.mode || '',
   };
 }
+const shortPath = (p) => String(p || '').replace(/^\/(?:home|Users)\/[^/]+/, '~');
 const projectOf = (x) => x.workspaceName || x.project || 'General';
 export function tile(x, mini = false) {
   const live = x.state !== 'done';
@@ -1224,7 +1234,13 @@ export function tile(x, mini = false) {
   }, svg(ic, mini ? 16 : 20));
 }
 
-const A = { showAll: false, sub: null, pollT: 0, backoff: 4000, seenT: 0 };
+const A = {
+  showAll: false, sub: null, pollT: 0, backoff: 4000, seenT: 0,
+  view: ['project', 'swarm', 'status'].includes(ls.get('seimei.agents-view', 'project'))
+    ? ls.get('seimei.agents-view', 'project') : 'project',
+  collapsed: ls.get('seimei.agents-collapsed', {}) || {},
+  selected: new Set(), peek: new Set(), selecting: false, rows: [],
+};
 export const pageOpen = () => !!A.sub;
 export const activePage = () => A.sub;
 const mkArch = (stateKey, title, url, key, fields, rowFn, onExit) => createArchiveView({
@@ -1245,21 +1261,162 @@ const archThreads = mkArch('tarchive', 'Archived projects', 'api/threads', 'thre
 export const openThreadsArch = () => (archThreads.open(), renderThreads());
 export const agentsPop = () => archAgents.pop() || archThreads.pop();
 
-function agentRow(x, isArch = false, grouped = false) {
-  const open = () => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id));
+const agentKey = (x) => `${x.kind}:${x.id}`;
+const agentApi = (x) => `${BASE[x.kind]}/${enc(x.id)}`;
+const agentRank = (x) => (x.state === 'ask' || x.card ? 0 : x.bad ? 1 : x.state === 'work' ? 2 : x.state === 'idle' ? 3 : 4);
+const agentOrder = (a, b) => {
+  const d = agentRank(a) - agentRank(b);
+  if (d) return d;
+  return agentRank(a) === 0 ? (a.since || 0) - (b.since || 0) : (b.since || 0) - (a.since || 0);
+};
+const agentHealth = (rows) => {
+  const h = { ask: 0, failed: 0, run: 0, idle: 0, done: 0, total: rows.length };
+  for (const x of rows) {
+    if (x.state === 'ask' || x.card) h.ask++;
+    else if (x.bad) h.failed++;
+    else if (x.state === 'work') h.run++;
+    else if (x.state === 'idle') h.idle++;
+    else h.done++;
+  }
+  return h;
+};
+const openAgent = (x) => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id));
+const stopAgent = (x) => post(`${agentApi(x)}/stop`).catch(() => snack("Couldn't stop"));
+const quietAgent = (x, quiet) => post(`${agentApi(x)}/tune`, { quiet })
+  .catch(() => snack("Couldn't update"));
+const retryAgent = (x) => post(`${agentApi(x)}/send`, { text: 'Please retry.', files: [] })
+  .then(() => snack('Retrying…')).catch(() => snack("Couldn't retry"));
+
+function healthStrip(rows) {
+  const hc = agentHealth(rows);
+  const bar = h('div.ag-health', { role: 'img', 'aria-label':
+    `${hc.ask} asks, ${hc.failed} failed, ${hc.run} running, ${hc.idle} idle, ${hc.done} done` });
+  for (const [n, cls] of [[hc.ask, 'ask'], [hc.failed, 'bad'], [hc.run, 'run'], [hc.idle, 'idle'], [hc.done, 'done']]) {
+    if (n > 0) bar.append(h(`span.h-${cls}`, { style: { flex: `${n} 1 0` } }));
+  }
+  return bar;
+}
+
+function healthPills(rows) {
+  const hc = agentHealth(rows);
+  const defs = [[hc.ask, 'ask', 'ask'], [hc.failed, 'bad', 'fail'], [hc.run, 'run', 'run'],
+    [hc.idle, 'idle', 'idle'], [hc.done, 'done', 'ok']];
+  return h('span.ag-pills', ...defs.filter(([n]) => n > 0)
+    .map(([n, cls, label]) => h(`span.ag-pill.${cls}`, `${n} ${label}`)));
+}
+
+function agentTree(rows) {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const parentOf = new Map();
+  for (const r of rows) {
+    let p = r.parentId ? byId.get(r.parentId) : null;
+    if (!p || p.id === r.id) continue;
+    if (p.parentId && byId.has(p.parentId)) p = byId.get(p.parentId);
+    parentOf.set(r.id, p.id);
+  }
+  const children = new Map();
+  for (const r of rows) {
+    const pid = parentOf.get(r.id);
+    if (!pid) continue;
+    if (!children.has(pid)) children.set(pid, []);
+    children.get(pid).push(r);
+  }
+  return { roots: rows.filter((r) => !parentOf.has(r.id)), children };
+}
+
+function toggleSelect(x, on) {
+  const key = agentKey(x);
+  const next = on ?? !A.selected.has(key);
+  if (next) {
+    A.selected.add(key);
+    A.selecting = true;
+  } else {
+    A.selected.delete(key);
+    if (!A.selected.size) A.selecting = false;
+  }
+}
+function togglePeek(x) {
+  const key = agentKey(x);
+  if (A.peek.has(key)) A.peek.delete(key);
+  else A.peek.add(key);
+  renderAgents();
+}
+
+function agentPeek(x) {
+  const stop = x.state !== 'done' || x.kind === 'session'
+    ? btn('tonal sm', 'Stop', () => stopAgent(x).then(() => renderAgents())) : null;
+  const quiet = x.kind === 'worker'
+    ? btn('tonal sm', x.quiet ? 'Wake' : 'Quiet', () => {
+      const next = !x.quiet;
+      if (x.raw) x.raw.quiet = next;
+      x.quiet = next;
+      quietAgent(x, next).then(renderAgents);
+    }) : null;
+  const retry = x.bad && x.kind === 'worker' ? btn('tonal sm', 'Retry', () => retryAgent(x)) : null;
+  const open = btn('tonal sm', 'Open', () => openAgent(x));
+  const latest = x.doing && typeof x.doing === 'object'
+    ? [x.doing.name, x.doing.summary || x.doing.text].filter(Boolean).join(': ') : '';
+  return h('div.agent-peek',
+    h('div.peek-meta', h(`span.ag-pill.${x.bad ? 'bad' : x.state}`,
+      x.state === 'ask' ? 'Needs you' : stLbl(x.end || x.state)),
+    h('span.peek-time', x.since ? `Seen ${relTime(x.since)} ago` : '')),
+    x.card && h('div.peek-card', mdEl(x.card)),
+    x.question && x.question !== x.line && h('div.peek-line', { html: mdInline(x.question) }),
+    x.summary && x.summary !== x.line && h('div.peek-line', { html: mdInline(x.summary) }),
+    latest && h('div.peek-tool', latest),
+    x.cwd && h('div.peek-tool', shortPath(x.cwd)),
+    h('div.peek-actions', retry, stop, quiet, open));
+}
+
+function agentRow(x, isArch = false, grouped = false, opts = {}) {
+  const key = agentKey(x);
+  const open = () => openAgent(x);
+  const selected = !isArch && A.selected.has(key);
+  const selecting = !isArch && (A.selecting || A.selected.size > 0);
+  const peekOpen = !isArch && A.peek.has(key);
+  const rowClick = () => {
+    if (selecting) {
+      toggleSelect(x);
+      renderAgents();
+    } else {
+      open();
+    }
+  };
   const parts = [];
   const proj = x.workspaceName || x.project;
   if (!grouped && proj && proj !== x.name) parts.push(h('span.proj', proj));
   if (x.line) parts.push(h('span.line', { html: mdInline(x.line) }));
-  const meta = [x.quiet && 'Quiet', x.cohort && `Cohort ${x.cohort}`].filter(Boolean);
+  const meta = [x.quiet && 'Quiet', x.cohort && `Cohort ${x.cohort}`,
+    opts.childrenCount > 0 && `${opts.childrenCount} ${opts.childrenCount === 1 ? 'child' : 'children'}`]
+    .filter(Boolean);
   if (meta.length) parts.push(h('span.meta', meta.join(', ')));
   const sub = parts.flatMap((p, i) => (i ? [' - ', p] : [p]));
-  const row = button(`agent sl ${x.state}${x.bad ? ' bad' : ''}`, { onClick: open }, tile(x),
-    h('span.tx', h('span.top', h('b', x.name),
-      h('time.rel', { dataset: { ts: x.since, fmt: x.state === 'done' ? 'when' : 'rel' } },
-        x.state === 'done' ? when(x.since) : relTime(x.since))), h('span.sub', ...sub)));
-  if (x.state === 'done' || x.state === 'idle') {
-    const path = `${BASE[x.kind]}/${enc(x.id)}/archive`;
+  const actions = [];
+  if (!isArch) {
+    actions.push(button('peek-btn sl', {
+      'aria-expanded': String(peekOpen), 'aria-label': `Peek at ${x.name}`,
+      onClick: (e) => { e.stopPropagation(); togglePeek(x); },
+    }, h('span', 'Peek'), svg(ICON.eye, 15)));
+    if (x.bad && x.kind === 'worker') {
+      actions.push(btn('tonal sm retry-btn', 'Retry', (e) => { e.stopPropagation(); retryAgent(x); }));
+    }
+  }
+  const lead = x.role === 'lead' || opts.childrenCount > 0;
+  const row = h(`div.agent.sl.${x.state}${x.bad ? ' bad' : ''}${selected ? ' sel' : ''}`, {
+    role: 'button', tabIndex: 0, 'aria-selected': selecting ? String(selected) : undefined,
+    onClick: rowClick, onKeydown: onActivate(rowClick),
+  },
+  selecting && button(`ag-check sl${selected ? ' on' : ''}`, {
+    'aria-label': `${selected ? 'Deselect' : 'Select'} ${x.name}`,
+    onClick: (e) => { e.stopPropagation(); toggleSelect(x); renderAgents(); },
+  }, selected && svg(ICON.check, 14)),
+  tile(x),
+  h('span.tx', h('span.top', h('b', x.name), lead && h('span.ag-lead', 'Lead'),
+    h('time.rel', { dataset: { ts: x.since, fmt: x.state === 'done' ? 'when' : 'rel' } },
+      x.state === 'done' ? when(x.since) : relTime(x.since))), h('span.sub', ...sub)),
+  actions.length > 0 && h('span.ag-actions', ...actions));
+  if (!isArch && (x.state === 'done' || x.state === 'idle')) {
+    const path = `${agentApi(x)}/archive`;
     bindLongPress(row, () => sheetMenu(x.name, [
       { label: 'Open', icon: ICON.open, onClick: open },
       {
@@ -1276,7 +1433,93 @@ function agentRow(x, isArch = false, grouped = false) {
       },
     ]));
   }
-  return row;
+  return peekOpen
+    ? h(`div.ag-item${selected ? '.sel' : ''}${opts.child ? '.child' : ''}`, row, agentPeek(x))
+    : h(`div.ag-item${selected ? '.sel' : ''}${opts.child ? '.child' : ''}`, row);
+}
+
+function agentToolbar(rows) {
+  const selected = rows.filter((x) => A.selected.has(agentKey(x)));
+  if (!selected.length) return null;
+  const workers = selected.filter((x) => x.kind === 'worker');
+  const allQuiet = workers.length > 0 && workers.every((x) => x.quiet);
+  const stoppable = selected.filter((x) => x.state !== 'done' || x.kind === 'session');
+  const idle = selected.filter((x) => x.state === 'idle');
+  const leadKey = selected.find((x) => x.role === 'lead');
+  const mainStop = (idle.length ? idle : stoppable).filter((x) => x.state !== 'done' || x.kind === 'session');
+  const stopMany = (list, label) => {
+    if (!list.length) return snack('Nothing to stop');
+    Promise.all(list.map(stopAgent)).then(() => snack(`${label} ${list.length}`));
+  };
+  const toggleQuiet = () => {
+    const next = !allQuiet;
+    if (!workers.length) return snack('Select a worker to quiet');
+    workers.forEach((w) => {
+      if (w.raw) w.raw.quiet = next;
+      w.quiet = next;
+      quietAgent(w, next);
+    });
+    snack(next ? 'Quiet on' : 'Quiet off');
+    renderAgents();
+  };
+  const more = () => sheetMenu('Stop selected', [
+    { label: 'Stop idle', sub: `${idle.length || stoppable.length} selected`, icon: ICON.end,
+      onClick: () => stopMany(mainStop, 'Stopped') },
+    { label: `Stop all ${stoppable.length}`, sub: 'Stop every active agent in the selection', icon: ICON.end,
+      danger: true, onClick: () => stopMany(stoppable, 'Stopped') },
+    ...(leadKey ? [{ label: 'Open lead', icon: ICON.open, onClick: () => openWorker(leadKey.id) }] : []),
+  ]);
+  return h('div.m3-floating-toolbar', { role: 'toolbar', 'aria-label': 'Selected agent actions' },
+    button(`ft-btn sl${allQuiet ? ' on' : ''}`, { 'aria-pressed': String(allQuiet), onClick: toggleQuiet },
+      svg(ICON.mute, 18), h('span', 'Quiet')),
+    button('ft-btn sl', {
+      onClick: () => {
+        selected.forEach((x) => A.peek.add(agentKey(x)));
+        renderAgents();
+      },
+    }, svg(ICON.eye, 18), h('span', 'Peek all')),
+    h('div.ft-split',
+      button('ft-btn danger sl ft-main', { onClick: () => stopMany(mainStop, 'Stopped') },
+        svg(ICON.end, 16), h('span', 'Stop idle')),
+      button('ft-btn danger sl ft-trail', { 'aria-label': 'More stop actions', onClick: more }, svg(ICON.down, 16))),
+    leadKey && button('ft-btn sl', { onClick: () => openWorker(leadKey.id) }, h('span', 'Open lead')),
+    button('ft-btn sl ft-close', {
+      'aria-label': 'Clear selection',
+      onClick: () => { A.selected.clear(); A.selecting = false; renderAgents(); },
+    }, svg(ICON.close, 16)));
+}
+
+function agentGroup(title, rows, mode, sub = '') {
+  const hc = agentHealth(rows);
+  const auto = hc.ask > 0 || hc.failed > 0;
+  const key = `${mode}:${title}`;
+  const open = key in A.collapsed ? !A.collapsed[key] : auto;
+  const tree = agentTree(rows);
+  const nodes = tree.roots.flatMap((r) => {
+    const kids = tree.children.get(r.id) || [];
+    return [agentRow(r, false, true, { childrenCount: kids.length }),
+      ...kids.map((c) => agentRow(c, false, true, { child: true }))];
+  });
+  const head = h('div.ag-head-wrap',
+    button('ag-head sl', {
+      'aria-expanded': String(open),
+      onClick: () => {
+        A.collapsed[key] = open;
+        ls.set('seimei.agents-collapsed', A.collapsed);
+        renderAgents();
+      },
+    }, svg(ICON.chev, 18, 'ag-chev'), h('span.ag-title', h('b', title), sub && h('small.ag-sub', sub)), healthPills(rows)),
+    button('ag-sel-btn sl', {
+      'aria-label': `Select group ${title}`, title: 'Select group',
+      onClick: () => {
+        A.selecting = true;
+        rows.forEach((x) => A.selected.add(agentKey(x)));
+        renderAgents();
+      },
+    }, svg(ICON.select, 18)));
+  const body = h(`div.ag-body${open ? '.open' : ''}`, { inert: open ? null : true },
+    h('div.ag-body-in', h('div.grp', ...nodes)));
+  return h('section.ag-group', { dataset: { key } }, head, healthStrip(rows), body);
 }
 
 export function renderAgents() {
@@ -1288,25 +1531,52 @@ export function renderAgents() {
   const done = S.workers.filter((w) => !ACT.has(w.state) && !w.archived && w.state !== 'released')
     .sort((a, b) => (b.updated || 0) - (a.updated || 0)).map((w) => norm(w, 'worker'));
   const shown = A.showAll ? done : done.slice(0, 15);
-  const rank = (x) => (x.state === 'ask' ? 0 : x.bad ? 1 : x.state === 'work' ? 2 : x.state === 'idle' ? 3 : 4);
-  const groups = new Map();
-  for (const x of [...live, ...shown]) {
-    const name = projectOf(x);
-    if (!groups.has(name)) groups.set(name, { name, rows: [], active: 0, latest: 0 });
-    const g = groups.get(name);
-    g.rows.push(x);
-    if (x.state === 'ask' || x.state === 'work') g.active++;
-    g.latest = Math.max(g.latest, x.since || 0);
+  const all = [...live, ...shown].sort(agentOrder);
+  A.rows = all;
+  const parts = [h('div.agents-head',
+    segmented({
+      values: ['project', 'swarm', 'status'], value: A.view, ariaLabel: 'Agents view', cls: 'seg sm fill',
+      labelOf: (v) => (v === 'project' ? 'Project' : v === 'swarm' ? 'Swarm' : 'Status'),
+      onChange: (v) => ((A.view = v), ls.set('seimei.agents-view', v), renderAgents()),
+    }),
+    button(`ag-sel-btn sl${A.selecting ? ' on' : ''}`, {
+      'aria-label': A.selecting ? 'Done selecting' : 'Select agents',
+      title: A.selecting ? 'Done selecting' : 'Select agents',
+      onClick: () => {
+        A.selecting = !A.selecting;
+        if (!A.selecting) A.selected.clear();
+        renderAgents();
+      },
+    }, svg(ICON.select, 18)))];
+  if (A.view === 'status') {
+    parts.push(h('div.ag-status-head', healthPills(all), healthStrip(all)));
+    if (all.length) parts.push(h('div.grp', ...all.map((x) => agentRow(x, false, true))));
+  } else {
+    const keyOf = A.view === 'swarm'
+      ? (x) => x.cohort || x.workspaceName || x.workspaceId || projectOf(x)
+      : projectOf;
+    const groups = new Map();
+    for (const x of all) {
+      const name = keyOf(x);
+      if (!groups.has(name)) groups.set(name, { name, rows: [] });
+      groups.get(name).rows.push(x);
+    }
+    const rankOf = (g) => {
+      const hc = agentHealth(g.rows);
+      return hc.ask ? 0 : hc.failed ? 1 : hc.run ? 2 : hc.idle ? 3 : 4;
+    };
+    const oldestAsk = (g) => Math.min(...g.rows.filter((x) => x.state === 'ask' || x.card).map((x) => x.since || 0));
+    const latest = (g) => Math.max(...g.rows.map((x) => x.since || 0));
+    [...groups.values()].sort((a, b) => {
+      const [ra, rb] = [rankOf(a), rankOf(b)];
+      const general = Number(a.name === 'General') - Number(b.name === 'General');
+      return general || ra - rb || (ra === 0 ? oldestAsk(a) - oldestAsk(b) : latest(b) - latest(a));
+    }).forEach((g) => {
+      const title = A.view === 'swarm' && !g.name.startsWith('#') ? `#${g.name}` : g.name;
+      parts.push(agentGroup(title, g.rows, A.view, A.view === 'swarm' ? `${g.rows.length} agents` : ''));
+    });
+    if (!all.length) parts.push(emptyCard(ICON.agents, 'No agents or sessions yet', 'Spawn an agent from a project to get started.'));
   }
-  const ordered = [...groups.values()].map((g) => ({
-    ...g, rows: g.rows.sort((a, b) => rank(a) - rank(b) || b.since - a.since),
-  })).sort((a, b) => (Number(a.name === 'General') - Number(b.name === 'General'))
-    || (Number(b.active > 0) - Number(a.active > 0)) || (b.active - a.active) || (b.latest - a.latest));
-  const parts = ordered.flatMap((g) => [
-    groupHead(g.name, g.active > 0 ? `${g.active} active`
-      : `${g.rows.length} ${g.rows.length === 1 ? 'agent' : 'agents'}`),
-    h('div.grp', ...g.rows.map((x) => agentRow(x, false, true))),
-  ]);
   if (done.length > shown.length) {
     parts.push(button('older sl', { onClick: () => ((A.showAll = true), renderAgents()) }, `Show all ${done.length}`));
   }
@@ -1314,8 +1584,9 @@ export function renderAgents() {
   if (archN) {
     parts.push(archRow(`${archN} ${archN === 1 ? 'agent' : 'agents'}`, () => (archAgents.open(), renderAgents())));
   }
-  setKids(agEl, ...(parts.length ? parts
-    : [emptyCard(ICON.agents, 'No agents or sessions yet', 'Spawn an agent from a project to get started.')]));
+  const toolbar = agentToolbar(all);
+  if (toolbar) parts.push(toolbar);
+  setKids(agEl, ...parts);
 }
 
 async function forkWorkspace(title = '') {
@@ -1805,40 +2076,122 @@ async function openSendSheet(id) {
   }
 }
 
+const hkAccts = new Map();
+const effortLabel = (v) => (v === 'medium' ? 'Med' : String(v || '').replace(/^./, (c) => c.toUpperCase()));
+
+export function harnessPicker({ value = '', ariaLabel = 'Harness', onChange = () => {} } = {}) {
+  const list = harnessList();
+  const clean = harnessClean(value);
+  let cur = list.find((x) => x.id === clean || x.id === S.harnesses?.default) || list[0]
+    || { id: clean || 'claude', label: clean || 'Claude', models: [], efforts: [], capabilities: {} };
+  let model = '';
+  let effort = '';
+  let account = 'auto';
+  let drawSeq = 0;
+  const wrap = h('div.hk-picker');
+  const reset = () => {
+    const models = cur.models || [];
+    model = cur.default_model && models.includes(cur.default_model) ? cur.default_model : (models[0] || '');
+    const efforts = cur.efforts || [];
+    effort = cur.default_effort && efforts.includes(cur.default_effort) ? cur.default_effort : (efforts[0] || '');
+    account = 'auto';
+  };
+  const emit = () => onChange({ harness: cur.id, model, effort, account });
+  const pick = (next) => {
+    cur = next;
+    reset();
+    emit();
+    draw();
+  };
+  const draw = () => {
+    const token = ++drawSeq;
+    const caps = cur.capabilities || {};
+    const models = cur.models || [];
+    if (!model || !models.includes(model)) model = cur.default_model || models[0] || '';
+    const efforts = cur.efforts || [];
+    if (efforts.length && !effort) effort = cur.default_effort || efforts[0] || '';
+    if (effort && efforts.length && !efforts.includes(effort)) effort = cur.default_effort || efforts[0] || '';
+    const selector = list.length <= 3
+      ? segmented({
+        values: list.map((x) => x.id), value: cur.id, ariaLabel,
+        labelOf: (id) => harnessOf(id)?.label || list.find((x) => x.id === id)?.label || id,
+        cls: 'seg sm fill', onChange: (id) => pick(list.find((x) => x.id === id) || cur),
+      })
+      : h('div.hk-cards', { role: 'radiogroup', 'aria-label': ariaLabel },
+        ...list.map((h0) => button(`hk-card sl${h0.id === cur.id ? ' on' : ''}`, {
+          role: 'radio', 'aria-checked': String(h0.id === cur.id), onClick: () => pick(h0),
+        }, h('span.hk-badge', harnessMonogram(h0)),
+        h('span.hk-meta', h('b.hk-label', harnessClean(h0.label || h0.id)),
+          h('span.hk-sub', h0.default_model || h0.models?.[0] || (h0.id === 'claude' ? 'opus' : 'default'))))));
+    const cascade = [];
+    if (models.length) {
+      cascade.push(h('div.hk-field.col', h('span.lab', 'Model'), h('div.hk-chips', ...models.map((m) => button(
+        `hk-chip sl${m === model ? ' on' : ''}`, {
+          'aria-pressed': String(m === model),
+          onClick: () => { model = m; emit(); draw(); },
+        }, m === model && svg(ICON.check, 14), h('span', m))))));
+    }
+    if (efforts.length) {
+      cascade.push(h('div.hk-field.col', h('span.lab', 'Effort'), segmented({
+        values: efforts, value: effort || efforts[0], labelOf: effortLabel,
+        ariaLabel: `${cur.label || cur.id} effort`, cls: 'seg sm fill',
+        onChange: (v) => { effort = v; emit(); draw(); },
+      })));
+    }
+    if (harnessCap(cur, 'account') || caps.accounts) {
+      const accounts = hkAccts.get(cur.id) || [];
+      if (!hkAccts.has(cur.id)) {
+        harnessAccounts(cur.id).then((rows) => {
+          hkAccts.set(cur.id, Array.isArray(rows) ? rows : []);
+          if (token === drawSeq) draw();
+        });
+      }
+      const sel = h('select.sfield.hk-account', {
+        'aria-label': `${cur.label || cur.id} account`,
+        onChange: () => { account = sel.value; emit(); },
+      }, h('option', { value: 'auto', selected: account === 'auto' }, 'Auto (best quota)'),
+      ...accounts.map((a) => h('option', { value: a.id, selected: account === a.id }, a.label || a.id)));
+      cascade.push(h('div.hk-field.col', h('span.lab', 'Account'), sel,
+        h('small.hk-note', accounts.length
+          ? `${accounts.length} ${accounts.length === 1 ? 'account' : 'accounts'} from account_command`
+          : 'account_command')));
+    }
+    setKids(wrap, selector, cascade.length > 0 && h('div.hk-cascade', ...cascade));
+  };
+  reset();
+  draw();
+  return {
+    el: wrap,
+    get: () => ({ harness: cur.id, model, effort, account }),
+    hasAccount: () => !!(harnessCap(cur, 'account') || cur.capabilities?.accounts),
+    redraw: draw,
+  };
+}
+
 function openPromoteSheet(id, t, onUpdate = null) {
-  const hsList = harnessList();
-  let [selH, selM, selE] = [S.harnesses?.default || hsList[0]?.id || 'claude', '', ''];
-  const [nameIn, cwdIn, taskIn, mWrap, eWrap] = [
+  const [nameIn, cwdIn, taskIn] = [
     h('input.sfield', {
       value: (t.name || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 24), placeholder: 'agent-name',
     }),
     h('input.sfield', { value: S.cwd || '', placeholder: '/path/to/repo' }),
     h('textarea.sfield', { rows: 4, value: t.preview || t.last || '', placeholder: 'Task prompt...' }),
-    h('div'), h('div'),
   ];
-  const segIn = (w, vs, v, fn) => setKids(w, vs?.length ? segmented({ values: vs, value: v, onChange: fn }) : null);
-  const sync = () => {
-    const hs = harnessOf(selH);
-    selM = hs?.models?.includes(selM) ? selM : (hs?.default_model || hs?.models?.[0] || '');
-    selE = hs?.efforts?.includes(selE) ? selE : (hs?.default_effort || '');
-    segIn(mWrap, hs?.models, selM, (v) => (selM = v));
-    segIn(eWrap, hs?.efforts, selE || hs?.efforts?.[0], (v) => (selE = v));
-  };
-  sync();
+  const picker = harnessPicker({ value: S.harnesses?.default || harnessList()[0]?.id || 'claude' });
   const fld = (l, el, tag = 'label') => h(`${tag}.lab.col`, l, el);
   setKids(sheet.body, h('h2.sheet-title', 'Spawn agent'),
     fld('Name', nameIn), fld('Folder', cwdIn),
-    hsList.length > 1 && fld('Harness', segmented({
-      values: hsList.map((x) => x.id), value: selH, labelOf: (v) => harnessOf(v)?.label || v,
-      onChange: (v) => ((selH = v), sync()),
-    }), 'div'),
-    fld('Model', mWrap, 'div'), fld('Effort', eWrap, 'div'), fld('Task', taskIn),
+    fld('Harness', picker.el, 'div'), fld('Task', taskIn),
     shFoot(btn('text', 'Cancel', () => closeSheet()), btn('filled morph', 'Spawn agent', async () => {
       try {
-        const r = await post(`api/threads/${enc(id)}/shikigami`, {
-          name: nameIn.value.trim(), cwd: cwdIn.value.trim(), harness: selH,
-          model: selM, effort: selE, task: taskIn.value.trim(),
-        });
+        const picked = picker.get();
+        const body = {
+          name: nameIn.value.trim(), cwd: cwdIn.value.trim(), task: taskIn.value.trim(),
+          harness: harnessClean(picked.harness),
+        };
+        if (picked.model) body.model = picked.model;
+        if (picked.effort) body.effort = picked.effort;
+        if (picker.hasAccount() && picked.account) body.account = picked.account;
+        const r = await post(`api/threads/${enc(id)}/shikigami`, body);
         if (r.thread && onUpdate) onUpdate(r.thread);
         closeSheet();
         snack(`Spawned ${r.name || 'agent'}`, { action: 'Open', onAction: () => openWorker(r.worker) });

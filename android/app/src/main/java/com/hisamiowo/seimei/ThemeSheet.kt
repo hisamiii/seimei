@@ -19,6 +19,7 @@ private val MODES = listOf("system" to "System", "light" to "Light", "dark" to "
 @Composable
 fun ThemeSheet(vm: Seimei, done: () -> Unit) {
   val ctx = LocalContext.current
+  val view = LocalView.current
   val dark = isDark(vm.themeMode)
   SheetScaffold(done, "Theme") {
     ConnectedButtonGroup(MODES, vm.themeMode, { vm.setTheme(mode = it) })
@@ -69,10 +70,13 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
         for (n in accents.keys()) {
           val c = hex(accents.getJSONObject(n).getString("primary"))
           val active = n == on
-          Box(
-            Modifier.size(48.dp)
+            Box(
+              Modifier.size(48.dp)
               .clip(CircleShape)
-              .clickable { vm.setTheme(accent = n) }
+              .clickable {
+                Haptics.segment(view)
+                vm.setTheme(accent = n)
+              }
               .semantics {
                 contentDescription = "Accent $n"
                 selected = active
@@ -109,12 +113,16 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
 private fun Tile(name: String, sub: String, t: Tokens, picked: Boolean, usable: Boolean, modifier: Modifier,
   pick: () -> Unit
 ) {
+  val view = LocalView.current
   Column(
     modifier
       .clip(RoundedCornerShape(28.dp))
       .background(Colors.surfaceContainerHigh)
       .then(if (picked) Modifier.border(2.dp, Colors.primary, RoundedCornerShape(28.dp)) else Modifier)
-      .clickable(enabled = usable, onClick = pick)
+      .clickable(enabled = usable, onClick = {
+        Haptics.segment(view)
+        pick()
+      })
       .alpha(if (usable) 1f else .5f)
       .padding(6.dp)
       .semantics { selected = picked },

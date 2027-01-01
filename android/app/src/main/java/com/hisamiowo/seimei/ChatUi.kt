@@ -81,12 +81,14 @@ private fun TimeRow(t: Double, color: Color, modifier: Modifier = Modifier, copy
 ) {
   val clip = LocalClipboard.current
   val scope = rememberCoroutineScope()
+  val view = LocalView.current
   Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
     Text(clock(t), style = Type.labelMedium.copy(fontFeatureSettings = "tnum"), color = color)
     if (copyText != null)
       IconButton(
         {
           scope.launch { clip.setClipEntry(ClipEntry(ClipData.newPlainText("message", copyText))) }
+          Haptics.clock(view)
           onCopied()
         },
         Modifier.size(48.dp)
@@ -465,10 +467,10 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
   var time by remember { mutableStateOf(false) }
   val clip = LocalClipboard.current
   val scope = rememberCoroutineScope()
-  val haptic = LocalHapticFeedback.current
+  val view = LocalView.current
   val copyUser = {
     if (m.text.isNotEmpty()) {
-      haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+      Haptics.clock(view)
       scope.launch { clip.setClipEntry(ClipEntry(ClipData.newPlainText("message", m.text))) }
       vm.snack = "Copied"
     }
@@ -529,7 +531,6 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
         TimeRow(m.t, Colors.onPrimaryContainer.copy(alpha = .7f), copyText = m.text.takeIf { it.isNotEmpty() },
           copyTint = Colors.onPrimaryContainer.copy(alpha = .8f)
         ) {
-          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
           vm.snack = "Copied"
         }
     }
@@ -725,6 +726,7 @@ private val CMD_WORD_RE = Regex("[\\s'\"=]+")
 fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
   val clip = LocalClipboard.current
   val scope = rememberCoroutineScope()
+  val view = LocalView.current
   val flat = m.text.replace(WHITESPACE_RE, " ").trim()
   val preview = if (flat.length > 90) flat.take(90) + "…" else flat
   SheetScaffold(done, preview, titleAnnotated = mdInline(preview)) {
@@ -745,6 +747,7 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
       Opt(Icons.thread, "Ask on the side") { vm.openDraft(ReplyTo(id, m.text, "c")) }
       Opt(Icons.copy, "Copy") {
         scope.launch { clip.setClipEntry(ClipEntry(ClipData.newPlainText("message", m.text))) }
+        Haptics.clock(view)
         vm.snack = "Copied"
       }
     }
@@ -1380,13 +1383,13 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         value = true
       }
     }
-  val haptic = LocalHapticFeedback.current
+  val view = LocalView.current
   fun answer(approve: Boolean, option: String?, note: String? = null, key: String = option ?: "") {
     if (sent) return
     sent = true
     tapped = key
     vm.decide(a.aid, approve, option, note,
-      landed = { ok -> haptic.performHapticFeedback(if (ok) HapticFeedbackType.Confirm else HapticFeedbackType.Reject) }
+      landed = { ok -> if (ok) Haptics.confirm(view) else Haptics.reject(view) }
     ) {
       sent = false
     }
@@ -1535,14 +1538,14 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
   var value by remember(a.aid) { mutableStateOf("") }
   var sent by remember(a.aid) { mutableStateOf("") }
   var error by remember(a.aid) { mutableStateOf("") }
-  val haptic = LocalHapticFeedback.current
+  val view = LocalView.current
   LaunchedEffect(a.outcome) { if (a.outcome != null) value = "" }
   SecureWhile(a.outcome == null)
   val (bg, fg) = decisionColors(a.outcome)
   fun landed(err: String?) {
     sent = ""
     if (err == null) value = "" else error = err
-    haptic.performHapticFeedback(if (err == null) HapticFeedbackType.Confirm else HapticFeedbackType.Reject)
+    if (err == null) Haptics.confirm(view) else Haptics.reject(view)
   }
   fun give() {
     if (sent.isNotEmpty() || value.isBlank()) return
@@ -1554,7 +1557,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
     if (sent.isNotEmpty()) return
     sent = "refuse"
     vm.decide(a.aid, false,
-      landed = { ok -> haptic.performHapticFeedback(if (ok) HapticFeedbackType.Confirm else HapticFeedbackType.Reject) }
+      landed = { ok -> if (ok) Haptics.confirm(view) else Haptics.reject(view) }
     ) {
       sent = ""
     }
@@ -1659,6 +1662,7 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
   modifier: Modifier = Modifier, topSlot: (@Composable () -> Unit)? = null
 ) {
   var menu by remember { mutableStateOf(false) }
+  val view = LocalView.current
   val d = vm.dictation
   val typing = draft.isNotBlank() || attachments.isNotEmpty()
   Column(modifier.fillMaxWidth()) {
@@ -1768,7 +1772,10 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
               .clip(RoundedCornerShape(stopR))
               .background(if (stopping) Colors.onSurface.copy(alpha = .12f) else Colors.primaryContainer)
               .clickable(interactionSource = src, indication = LocalIndication.current, enabled = !stopping,
-                onClickLabel = if (stopping) "Stopping" else "Stop", onClick = onStop
+                onClickLabel = if (stopping) "Stopping" else "Stop", onClick = {
+                  Haptics.reject(view)
+                  onStop()
+                }
               )
               .semantics { contentDescription = if (stopping) "Stopping" else "Stop" },
             contentAlignment = Alignment.Center
@@ -1789,7 +1796,10 @@ fun ComposerBar(vm: Seimei, draft: String, onDraft: (String) -> Unit, hint: Stri
               .clip(RoundedCornerShape(sendR))
               .background(bg)
               .clickable(interactionSource = src, indication = LocalIndication.current, enabled = active,
-                onClickLabel = "Send", onClick = onSend
+                onClickLabel = "Send", onClick = {
+                  Haptics.clock(view)
+                  onSend()
+                }
               )
               .semantics { contentDescription = "Send" },
             contentAlignment = Alignment.Center

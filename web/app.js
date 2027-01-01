@@ -1,7 +1,7 @@
 // App shell and views: single-header chat, expanded/modal navigation rail, tasks, watches, files, search, usage, settings.
 import {
   $, h, setKids, button, btn, svg, onActivate, groupHead, ICON, S, api, post, put, hooks, brand, createStream,
-  enc, ls, groupBy, groupByDay, harnessList, harnessOf, relTime, when, fmtDay, fmtTime, dur,
+  enc, ls, groupBy, groupByDay, harnessList, harnessOf, harnessClean, harnessCap, relTime, when, fmtDay, fmtTime, dur,
   formatBytes, fmtPct, fmtUsd, fmtTok, passkey, unb64, initTheme, applyServerTheme, phoneTheme,
   availableThemes, themeFile, themeTokens, setThemeVars, themePrefs, setTheme, isDarkTheme,
   phoneSeed, seedOf, onTheme, setPresence,
@@ -12,7 +12,7 @@ import {
   viewing, viewPop, closeView, artifactOpen, artifactPop, closeArtifact, bootChat, handleChatSse,
   getLastId, setOnlineState, syncFpCard, navCallbacks, dismissSlash, resizeInput, nearEnd, toEnd,
   goToEvent, renderAgents, renderThreads, openDraftThread, openWorker, openSession,
-  openThread, pageOpen, activePage, subpagePop, agentsPop, closeActiveSubpage,
+  openThread, pageOpen, activePage, subpagePop, agentsPop, closeActiveSubpage, harnessPicker,
 } from './chat.js';
 import { initMic, initVoice } from './voice.js';
 
@@ -388,11 +388,16 @@ function renderUsage() {
   });
   const parts = [];
   if (hs.length > 1) {
-    parts.push(segmented({
-      values: hs, value: U.h, labelOf: (id) => u.by_harness?.[id]?.title || harnessOf(id)?.label || id,
-      ariaLabel: 'Harness',
-      onChange: (v) => ((U.h = v), ls.set('seimei.usage-harness', v), renderUsage(), renderDrawer()),
-    }));
+    parts.push(harnessPicker({
+      value: U.h, ariaLabel: 'Usage harness',
+      onChange: ({ harness }) => {
+        if (harness === U.h) return;
+        U.h = harness;
+        ls.set('seimei.usage-harness', harness);
+        renderUsage();
+        renderDrawer();
+      },
+    }).el);
   }
   const qRows = winList(hu).map((w) => {
     const [pct, rem, t] = [
@@ -547,6 +552,17 @@ onTheme(() => sheet.view === 'theme' && renderThemeSheet());
 function renderFields(obj, pre, dirty) {
   return Object.entries(obj || {}).flatMap(([k, v]) => {
     const [path, labelText] = [pre ? `${pre}.${k}` : k, fieldLabel(k)];
+    if (path === 'dispatcher.harness' || path === 'workers.harness') {
+      const picker = harnessPicker({
+        value: harnessClean(String(v ?? '')) || S.harnesses?.default || '',
+        ariaLabel: labelText,
+        onChange: ({ harness }) => {
+          obj[k] = harness;
+          dirty();
+        },
+      });
+      return [h('div.lab.col', labelText, picker.el)];
+    }
     if (v && typeof v === 'object' && !Array.isArray(v)) return renderFields(v, path, dirty);
     if (typeof v === 'boolean') {
       return [h('div.row.between', h('span', labelText), m3Switch(v, (c) => ((obj[k] = c), dirty()), labelText))];
@@ -564,6 +580,69 @@ function renderFields(obj, pre, dirty) {
     });
     return [h('label.lab.col', labelText, inp)];
   });
+}
+
+function renderAgentsConfig(agents, dirty) {
+  const entries = Object.entries(agents && typeof agents === 'object' ? agents : {});
+  if (!entries.length) {
+    return h('p.sheet-sub', 'No agents configured. Add [agents.<name>] entries in config.toml.');
+  }
+  const textIn = (obj, k, ph = '', arr = false) => {
+    const cur = Array.isArray(obj[k]) ? obj[k].join(', ') : (obj[k] ?? '');
+    const inp = h('input.sfield', {
+      value: cur, placeholder: ph,
+      onInput: () => {
+        obj[k] = arr ? inp.value.split(',').map((s) => s.trim()).filter(Boolean) : inp.value;
+        dirty();
+      },
+    });
+    return h('label.lab.col', fieldLabel(k), inp);
+  };
+  const chips = (obj, k, values) => {
+    const wrap = h('div.hk-chips');
+    const sync = () => [...wrap.children].forEach((b) => {
+      const on = String(obj[k] || '') === b.dataset.v;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    for (const v of values) {
+      wrap.append(button(`hk-chip sl${String(obj[k] || '') === v ? ' on' : ''}`, {
+        dataset: { v }, 'aria-pressed': String(String(obj[k] || '') === v),
+        onClick: () => { obj[k] = v; dirty(); sync(); },
+      }, h('span', v)));
+    }
+    return wrap;
+  };
+  return h('div.cfg-agents.col', ...entries.map(([name, raw]) => {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const label = harnessClean(String(obj.label || name));
+    const models = Array.isArray(obj.models) ? obj.models : [];
+    const efforts = Array.isArray(obj.efforts) ? obj.efforts : [];
+    const transport = h('details.box.cfg-transport', h('summary', 'Transport'),
+      h('div.cfg-fields.col', textIn(obj, 'protocol', 'acp'), textIn(obj, 'command', 'agent binary'),
+        textIn(obj, 'args', 'acp, ...', true)));
+    const usage = h('details.box', h('summary', 'Usage hook'),
+      h('div.cfg-fields.col', textIn(obj, 'usage_command', 'usage helper --json'),
+        textIn(obj, 'usage_timeout_secs', '20'), textIn(obj, 'usage_ttl_secs', '120')));
+    return h('div.cfg-agent.col', { dataset: { harness: name } },
+      h('div.row.between', h('b', label), h('span.info-pill', name)),
+      textIn(obj, 'label', name),
+      models.length
+        ? h('div.lab.col', 'Model', chips(obj, 'model', models))
+        : textIn(obj, 'model', 'default model'),
+      textIn(obj, 'models', 'model-a, model-b', true),
+      efforts.length
+        ? h('div.lab.col', 'Effort', chips(obj, 'default_effort', efforts))
+        : null,
+      textIn(obj, 'efforts', 'low, medium, high', true),
+      textIn(obj, 'account_command', 'optional account helper path'),
+      obj.account_command
+        ? h('div.row.wrap.hk-account-note',
+          h('span.info-pill.pri', 'Account cascade'),
+          h('span.lab', 'Auto (best quota) or a named account from account_command'))
+        : null,
+      transport, usage);
+  }));
 }
 
 function openConfigSheet() {
@@ -591,6 +670,9 @@ function openConfigSheet() {
         setKids(body, ta);
       } else {
         setKids(body, ...Object.entries(st.draft).map(([s, val], i) => {
+          if (s === 'agents') {
+            return h('details.box', { open: false }, h('summary', 'Agents'), renderAgentsConfig(val, dirty));
+          }
           if (s !== 'plugins') {
             return h('details.box', { open: i === 0 }, h('summary', sectionLabel(s)),
               h('div.cfg-fields.col', ...renderFields(val, s, dirty)));

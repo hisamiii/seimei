@@ -108,7 +108,12 @@ data class Agent(
   val workspaceId: String = "",
   val workspaceName: String = "",
   val workerCount: Int = 0,
-  val activeWorkers: Int = 0
+  val activeWorkers: Int = 0,
+  val parentId: String = "",
+  val role: String = "",
+  val cwd: String = "",
+  val summary: String = "",
+  val question: String = ""
 )
 
 fun agentProject(a: Agent): String = a.workspaceName.ifEmpty { a.project }.ifEmpty { "General" }
@@ -158,7 +163,12 @@ fun fromWorker(w: JSONObject): Agent {
     card = w.str("card"),
     cohort = w.str("cohort"),
     workspaceId = w.str("workspace_id"),
-    workspaceName = w.str("workspace_name")
+    workspaceName = w.str("workspace_name"),
+    parentId = w.str("parent_id"),
+    role = w.str("role"),
+    cwd = w.str("cwd"),
+    summary = w.str("summary"),
+    question = w.str("question")
   )
 }
 
@@ -190,7 +200,10 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
       state == "idle" && !untitledIdle && s.optDouble("active", 0.0) > seen.optDouble(s.str("session_id"), 0.0) + 1,
     archived = s.optBoolean("archived"),
     find = listOf(displayName, rawName, project, rawLine),
-    untitled = untitledIdle
+    untitled = untitledIdle,
+    cwd = s.str("cwd"),
+    summary = s.str("line"),
+    question = if (q) s.str("ask") else ""
   )
 }
 

@@ -1049,6 +1049,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     )
   }
 
+  fun workerQuiet(id: String, quiet: Boolean) {
+    launchPost("api/workers/$id/tune", JSONObject().put("quiet", quiet),
+      onOk = { snack = if (quiet) "Quiet on" else "Quiet off" }
+    )
+  }
+
   fun search(q: String, more: Boolean = false) {
     val run = ++searchRun
     if (q.isBlank()) {

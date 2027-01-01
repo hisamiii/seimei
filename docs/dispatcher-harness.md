@@ -115,7 +115,7 @@ A rollover seed is the system prompt where needed, then `handoff.md`, then the A
 
 ## Configuration
 
-`[dispatcher] harness` selects the dispatcher harness. It defaults to `claude`, or takes `acp:<name>` for any `[agents.<name>]` entry (including entries with `protocol = "codex"`).
+`[dispatcher] harness` defaults to `claude`, or takes the name of any `[agents.<name>]` entry, including entries with `protocol = "codex"`. Legacy `acp:<name>` values are accepted on read.
 
 - `[dispatcher] model` (or `[agents.<name>] model`) sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP.
 - `[approvals] dispatcher` applies the permission mode on every harness; calls not allowed or denied by the mode become cards.

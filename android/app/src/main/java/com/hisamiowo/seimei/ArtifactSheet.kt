@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -55,6 +56,7 @@ private fun artifactError(e: Exception) =
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
+  val view = LocalView.current
   val ctx = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   var content by remember(artifact.id) { mutableStateOf<String?>(null) }
@@ -118,6 +120,7 @@ fun ArtifactSheet(vm: Seimei, artifact: ArtifactRef, onDismiss: () -> Unit) {
       if (body != null)
         IconButton({
           ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("artifact", body))
+          Haptics.clock(view)
           vm.tell("Copied artifact source", null)
         }) {
           Icon(Icons.copy, "Copy", Modifier.size(20.dp), tint = Colors.onSurfaceVariant)

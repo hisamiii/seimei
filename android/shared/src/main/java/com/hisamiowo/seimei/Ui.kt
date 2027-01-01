@@ -390,6 +390,7 @@ fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, 
   modifier: Modifier = Modifier, fillWidth: Boolean = true, compact: Boolean = false, height: Dp = 48.dp
 ) {
   val cs = Colors
+  val view = LocalView.current
   val still = reducedMotion()
   val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
   val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
@@ -425,6 +426,7 @@ fun ConnectedButtonGroup(options: List<Pair<String, String>>, selected: String, 
       val cell = (if (fillWidth) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
       Box(
         cell.selectable(selected = on, interactionSource = src, indication = null, role = Role.RadioButton) {
+          if (!on) Haptics.segment(view)
           onSelect(value)
         },
         contentAlignment = Alignment.Center
@@ -997,11 +999,15 @@ fun FormField(label: String, value: String, onChange: (String) -> Unit, placehol
 
 @Composable
 fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+  val view = LocalView.current
   Row(
     Modifier.fillMaxWidth()
       .heightIn(min = 48.dp)
       .clip(RoundedCornerShape(12.dp))
-      .toggleable(value = checked, onValueChange = onChange)
+      .toggleable(value = checked, onValueChange = {
+        Haptics.toggle(view, it)
+        onChange(it)
+      })
       .padding(horizontal = 12.dp, vertical = 8.dp),
     verticalAlignment = Alignment.CenterVertically
   ) {
@@ -1016,6 +1022,7 @@ fun ChipRow(label: String, options: List<String>, selected: String, labelOf: (St
   onSelect: (String) -> Unit
 ) {
   val cs = Colors
+  val view = LocalView.current
   val still = reducedMotion()
   val cornerSpec = if (still) snap<Dp>() else ExpressiveMotion.fastSpatial()
   val colorSpec = if (still) snap<Color>() else ExpressiveMotion.fastEffects()
@@ -1035,7 +1042,10 @@ fun ChipRow(label: String, options: List<String>, selected: String, labelOf: (St
             .background(bg)
             .selectable(selected = on, interactionSource = src, indication = LocalIndication.current,
               role = Role.RadioButton
-            ) { onSelect(o) }
+            ) {
+              if (!on) Haptics.segment(view)
+              onSelect(o)
+            }
             .padding(horizontal = 14.dp, vertical = 8.dp),
           contentAlignment = Alignment.Center
         ) {

@@ -14,6 +14,7 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import java.io.IOException
 import kotlinx.coroutines.launch
@@ -112,6 +113,23 @@ private fun parseDraft(cfg: JSONObject): Map<String, String> {
   }
   out["dispatcher.harness"] = out["dispatcher.harness"].orEmpty().removePrefix("acp:")
   out["workers.harness"] = out["workers.harness"].orEmpty().removePrefix("acp:")
+  val agents = cfg.optJSONObject("agents")
+  if (agents != null) {
+    for (name in agents.keys()) {
+      val a = agents.optJSONObject(name) ?: continue
+      val pre = "agents.$name."
+      out[pre + "label"] = a.optString("label", "")
+      out[pre + "model"] = a.optString("model", "")
+      out[pre + "default_effort"] = a.optString("default_effort", "")
+      out[pre + "account_command"] = a.optString("account_command", "")
+      out[pre + "protocol"] = a.optString("protocol", "acp")
+      out[pre + "command"] = a.optString("command", "")
+      out[pre + "usage_command"] =
+        a.optJSONArray("usage_command")?.strList()?.joinToString(" ") ?: a.optString("usage_command", "")
+      out[pre + "models"] = a.optJSONArray("models")?.strList()?.joinToString(", ") ?: ""
+      out[pre + "efforts"] = a.optJSONArray("efforts")?.strList()?.joinToString(", ") ?: ""
+    }
+  }
   return out
 }
 
@@ -167,6 +185,27 @@ private fun buildPayload(d: Map<String, String>, baseCfg: JSONObject): Result<JS
     val base = baseCfg.optJSONObject(key) ?: JSONObject()
     root.put(key, base.copyWith(*group.map { it.second to it.third }.toTypedArray()))
   }
+  val agentKeys = d.keys.filter { it.startsWith("agents.") }
+  if (agentKeys.isNotEmpty()) {
+    val agents = JSONObject(baseCfg.optJSONObject("agents")?.toString() ?: "{}")
+    for ((name, keys) in agentKeys.groupBy { it.removePrefix("agents.").substringBeforeLast(".") }) {
+      val obj = JSONObject(agents.optJSONObject(name)?.toString() ?: "{}")
+      for (key in keys) {
+        val field = key.removePrefix("agents.$name.")
+        val raw = d[key].orEmpty().trim()
+        when (field) {
+          "models", "efforts" ->
+            obj.put(field, JSONArray(raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }))
+          "usage_command" -> obj.put(field, raw)
+          else -> {
+            if (raw.isNotEmpty() || obj.has(field)) obj.put(field, raw)
+          }
+        }
+      }
+      agents.put(name, obj)
+    }
+    root.put("agents", agents)
+  }
   return Result.success(JSONObject().put("config", root))
 }
 
@@ -186,7 +225,7 @@ private fun needsMetaRefresh(changed: List<String>) =
 
 @Composable
 private fun Fields(fields: List<FieldSpec>, draft: Map<String, String>, onDraft: (Map<String, String>) -> Unit,
-  harnessChoices: List<Pair<String, String>> = emptyList()
+  harnessChoices: List<Pair<String, String>> = emptyList(), vm: Seimei? = null
 ) {
   for (f in fields) {
     val value = draft[f.path].orEmpty()
@@ -195,11 +234,84 @@ private fun Fields(fields: List<FieldSpec>, draft: Map<String, String>, onDraft:
       "toggle" -> ToggleRow(f.label, value == "true") { set(it.toString()) }
       "chip" -> ChipRow(f.label, f.options, value, f.labelOf, set)
       "harness" ->
-        if (harnessChoices.size > 1) {
-          val ids = harnessChoices.map { it.first }
+        if (vm != null) {
+          val current = value.ifEmpty { vm.defaultHarness.ifEmpty { vm.harnesses.keys.firstOrNull().orEmpty() } }
+          val dispatcher = f.path == "dispatcher.harness"
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(f.label, style = Type.labelMedium, color = Palette.text3)
+            HarnessPicker(
+              vm, current, { id -> set(id) },
+              model = if (dispatcher) draft["dispatcher.model"].orEmpty() else "",
+              onModel = if (dispatcher) ({ m -> onDraft(draft + ("dispatcher.model" to m)) }) else null,
+              effort = if (dispatcher) draft["dispatcher.effort"].orEmpty() else "",
+              onEffort = if (dispatcher) ({ e -> onDraft(draft + ("dispatcher.effort" to e)) }) else null,
+              showCascade = dispatcher, ariaLabel = f.label
+            )
+          }
+        } else if (harnessChoices.size > 1) {
+          val ids = harnessChoices.map { it.first }.filter { it.isNotEmpty() }
           ChipRow(f.label, ids, value, { id -> harnessChoices.firstOrNull { it.first == id }?.second ?: id }, set)
         } else FormField(f.label, value, set, "default")
       else -> FormField(f.label, value, set, f.placeholder)
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AgentsConfigFields(baseCfg: JSONObject, draft: Map<String, String>, onDraft: (Map<String, String>) -> Unit) {
+  val agents = baseCfg.optJSONObject("agents") ?: return
+  val names = agents.keys().asSequence().toList().sorted()
+  if (names.isEmpty()) return
+  Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Text("Agents", style = Type.labelLarge, color = Palette.text2)
+    for (name in names) {
+      val cfg = agents.optJSONObject(name) ?: continue
+      val models = cfg.optJSONArray("models")?.strList().orEmpty()
+      val efforts = cfg.optJSONArray("efforts")?.strList().orEmpty()
+      val pre = "agents.$name."
+      val label = draft[pre + "label"].orEmpty().ifEmpty { name }
+      val set = { k: String, v: String -> onDraft(draft + (pre + k to v)) }
+      var transportOpen by remember(name) { mutableStateOf(false) }
+      Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Colors.surfaceContainerHigh)
+          .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(label.removePrefix("acp:"), Modifier.weight(1f), style = Type.titleSmall,
+            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis
+          )
+          Text(name, style = Type.labelSmall, color = Palette.text3, maxLines = 1)
+        }
+        FormField("Label", draft[pre + "label"].orEmpty(), { set("label", it) })
+        if (models.isNotEmpty()) {
+          Text("Model", style = Type.labelMedium, color = Palette.text3)
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val current = draft[pre + "model"].orEmpty().ifEmpty { models.first() }
+            for (m in models) HarnessChip(m, m == current) { set("model", m) }
+          }
+        }
+        if (efforts.isNotEmpty()) {
+          Text("Effort", style = Type.labelMedium, color = Palette.text3)
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val current = draft[pre + "default_effort"].orEmpty().ifEmpty { efforts.first() }
+            for (e in efforts) HarnessChip(effortLabel(e), e == current) { set("default_effort", e) }
+          }
+        }
+        FormField("Account helper", draft[pre + "account_command"].orEmpty(), { set("account_command", it) },
+          placeholder = "account_command"
+        )
+        if (draft[pre + "account_command"].orEmpty().isNotEmpty())
+          Text("Account cascade: Auto (best quota) or a named account from account_command",
+            style = Type.labelSmall, color = Palette.text3
+          )
+        SheetToggleHeader("Transport", transportOpen) { transportOpen = !transportOpen }
+        if (transportOpen) {
+          FormField("Protocol", draft[pre + "protocol"].orEmpty(), { set("protocol", it) })
+          FormField("Command", draft[pre + "command"].orEmpty(), { set("command", it) }, mono = true)
+        }
+      }
     }
   }
 }
@@ -413,7 +525,10 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             ) {
               when (key) {
                 "server" -> Fields(SERVER_FIELDS, draft, { draft = it })
-                "harnesses" -> Fields(HARNESS_FIELDS, draft, { draft = it }, harnessChoices)
+                "harnesses" -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Fields(HARNESS_FIELDS, draft, { draft = it }, harnessChoices, vm)
+                  AgentsConfigFields(baseCfg, draft) { draft = it }
+                }
                 "plugins" -> PluginsField(draft) { draft = it }
                 else -> Fields(VOICE_FIELDS, draft, { draft = it })
               }

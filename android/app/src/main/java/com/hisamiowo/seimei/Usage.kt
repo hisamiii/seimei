@@ -148,6 +148,9 @@ fun UsageTab(vm: Seimei) {
   var openPeriod by remember(active) { mutableStateOf<String?>(null) }
   var openPoolIdx by remember(active) { mutableStateOf(-1) }
   var openCacheRow by remember(active) { mutableStateOf(-1) }
+  var pickModel by remember(active) { mutableStateOf("") }
+  var pickEffort by remember(active) { mutableStateOf("") }
+  var pickAccount by remember(active) { mutableStateOf("auto") }
   val byUsage =
     u?.optJSONObject("by_harness")
       ?: if (u?.optJSONObject("windows") != null) JSONObject().put(u.str("harness"), u) else JSONObject()
@@ -162,7 +165,12 @@ fun UsageTab(vm: Seimei) {
   Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 48.dp),
     verticalArrangement = Arrangement.spacedBy(24.dp)
   ) {
-    if (harnesses.size > 1) ConnectedButtonGroup(harnesses, active, vm::pickHarness)
+    if (harnesses.size > 1)
+      HarnessPicker(
+        vm, active, { vm.pickHarness(it) }, model = pickModel, onModel = { pickModel = it },
+        effort = pickEffort, onEffort = { pickEffort = it }, account = pickAccount, onAccount = { pickAccount = it },
+        options = harnesses, ariaLabel = "Usage harness"
+      )
     QuotaSection(hUsage, u != null, vm.costRefreshing, openPoolIdx,
       onTogglePool = { idx -> openPoolIdx = if (openPoolIdx == idx) -1 else idx },
       onRefresh = { vm.refreshCost(force = true) }

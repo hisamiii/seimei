@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
@@ -67,35 +68,270 @@ internal fun harnessLabel(vm: Seimei, r: JSONObject): String {
   return vm.harnesses[id]?.label?.ifEmpty { id.cap() } ?: id.cap()
 }
 
+private data class AgentHealth(val ask: Int, val failed: Int, val run: Int, val idle: Int, val done: Int)
+
+private data class AgentGroup(
+  val key: String, val title: String, val sub: String, val rows: List<Agent>,
+  val rank: Int, val order: Double
+)
+
+private fun agentHealth(rows: List<Agent>): AgentHealth {
+  var ask = 0
+  var failed = 0
+  var run = 0
+  var idle = 0
+  var done = 0
+  for (a in rows) {
+    when {
+      a.state == "ask" || a.card.isNotEmpty() -> ask++
+      a.bad -> failed++
+      a.state == "work" -> run++
+      a.state == "idle" -> idle++
+      else -> done++
+    }
+  }
+  return AgentHealth(ask, failed, run, idle, done)
+}
+
 @Composable
-private fun ProjectHeader(name: String, active: Int, total: Int, open: Boolean, onClick: () -> Unit) {
+private fun RowScope.HealthSeg(n: Int, color: Color) {
+  if (n <= 0) return
+  Box(Modifier.weight(n.toFloat()).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(color))
+}
+
+@Composable
+private fun HealthStrip(rows: List<Agent>, modifier: Modifier = Modifier) {
+  val h = agentHealth(rows)
+  Row(
+    modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+      .background(Colors.surfaceContainerHigh),
+    horizontalArrangement = Arrangement.spacedBy(2.dp)
+  ) {
+    HealthSeg(h.ask, Tk.warn)
+    HealthSeg(h.failed, Colors.error)
+    HealthSeg(h.run, Colors.primary)
+    HealthSeg(h.idle, Colors.outlineVariant)
+    HealthSeg(h.done, Tk.ok)
+  }
+}
+
+@Composable
+private fun HealthPills(rows: List<Agent>) {
+  val h = agentHealth(rows)
+  val items =
+    listOfNotNull(
+      if (h.ask > 0) Triple("${h.ask} ask", Tk.warnContainer, Tk.onWarnContainer) else null,
+      if (h.failed > 0) Triple("${h.failed} fail", Tk.errorContainer, Tk.onErrorContainer) else null,
+      if (h.run > 0) Triple("${h.run} run", Colors.primaryContainer, Colors.onPrimaryContainer) else null,
+      if (h.idle > 0) Triple("${h.idle} idle", Colors.surfaceContainerHigh, Palette.text3) else null,
+      if (h.done > 0) Triple("${h.done} ok", Tk.okContainer, Tk.onOkContainer) else null
+    )
+  Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    for ((label, bg, fg) in items)
+      Text(label, Modifier.clip(RoundedCornerShape(999.dp)).background(bg).padding(horizontal = 7.dp, vertical = 1.dp),
+        style = Type.labelSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.SemiBold, color = fg,
+        maxLines = 1
+      )
+  }
+}
+
+@Composable
+private fun AgentGroupHeader(title: String, sub: String, rows: List<Agent>, open: Boolean, onToggle: () -> Unit,
+  onSelect: () -> Unit
+) {
   val still = reducedMotion()
   val turn by
-    animateFloatAsState(if (open) 180f else 0f, if (still) snap<Float>() else ExpressiveMotion.fastSpatial(),
-      label = "phTurn"
+    animateFloatAsState(if (open) 90f else 0f, if (still) snap<Float>() else ExpressiveMotion.fastSpatial(),
+      label = "agTurn"
     )
-  val meta = if (active > 0) "$active active" else "$total ${if (total == 1) "agent" else "agents"}"
-  GroupTitle(
-    name,
-    color = Palette.text2,
-    trailing = meta,
-    modifier =
-      Modifier.clickable(onClick = onClick).semantics {
-        role = Role.Button
-        stateDescription = if (open) "Expanded" else "Collapsed"
-      },
-    trailingContent = {
-      Spacer(Modifier.width(4.dp))
-      Icon(Icons.chev, null, Modifier.size(20.dp).rotate(turn), tint = Palette.text3)
+  Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+      Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).clickable(onClick = onToggle).padding(4.dp),
+      verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Icon(Icons.chev, null, Modifier.size(18.dp).rotate(turn), tint = Palette.text3)
+      Column(Modifier.weight(1f)) {
+        Text(title, style = Type.titleSmall, fontWeight = FontWeight.SemiBold, color = Palette.text2, maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+        if (sub.isNotEmpty())
+          Text(sub, style = Type.labelSmall, color = Palette.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      }
+      HealthPills(rows)
     }
-  )
+    IconButton(onSelect, Modifier.size(40.dp)) {
+      Icon(Icons.select, "Select group $title", Modifier.size(18.dp), tint = Palette.text3)
+    }
+  }
+}
+
+private fun agentTree(rows: List<Agent>): Pair<List<Agent>, Map<String, List<Agent>>> {
+  val byId = rows.associateBy { it.id }
+  val parentOf = HashMap<String, String>()
+  for (r in rows) {
+    var p = r.parentId.takeIf { it.isNotEmpty() }?.let(byId::get) ?: continue
+    if (p.id == r.id) continue
+    if (p.parentId.isNotEmpty()) byId[p.parentId]?.let { p = it }
+    parentOf[r.id] = p.id
+  }
+  val children = LinkedHashMap<String, MutableList<Agent>>()
+  for (r in rows) parentOf[r.id]?.let { pid -> children.getOrPut(pid) { mutableListOf() }.add(r) }
+  return rows.filter { it.id !in parentOf } to children
+}
+
+@Composable
+private fun ToolbarButton(label: String, on: Boolean = false, onClick: () -> Unit) {
+  FilledTonalButton(
+    onClick, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(999.dp),
+    colors =
+      if (on) ButtonDefaults.filledTonalButtonColors(containerColor = Colors.primary, contentColor = Colors.onPrimary)
+      else ButtonDefaults.filledTonalButtonColors(),
+    contentPadding = PaddingValues(horizontal = 14.dp)
+  ) {
+    Text(label, style = Type.labelLarge, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
+  }
+}
+
+@Composable
+private fun AgentFloatingToolbar(vm: Seimei, selected: List<Agent>, onPeekAll: () -> Unit, onClear: () -> Unit) {
+  val view = LocalView.current
+  val workers = selected.filter { it.kind == "worker" }
+  val allQuiet = workers.isNotEmpty() && workers.all { it.quiet }
+  val stoppable = selected.filter { (it.kind == "worker" && it.end != "done" && it.state != "done") || it.kind == "session" }
+  val idle = selected.filter { it.state == "idle" }
+  val lead = selected.firstOrNull { it.role == "lead" }
+  var menu by remember { mutableStateOf(false) }
+  Box(Modifier.fillMaxSize().padding(bottom = 16.dp), contentAlignment = Alignment.BottomCenter) {
+    Row(
+      Modifier.clip(RoundedCornerShape(999.dp)).background(Colors.surfaceContainerHighest).padding(6.dp),
+      verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+      ToolbarButton(if (allQuiet) "Quiet on" else "Quiet", on = allQuiet) {
+        if (workers.isEmpty()) {
+          vm.snack = "Select a worker to quiet"
+        } else {
+          val next = !allQuiet
+          Haptics.toggle(view, next)
+          workers.forEach { vm.workerQuiet(it.id, next) }
+        }
+      }
+      ToolbarButton("Peek all") {
+        Haptics.segment(view)
+        onPeekAll()
+      }
+      Button(
+        onClick = {
+          Haptics.reject(view)
+          val list = if (idle.isNotEmpty()) idle else stoppable
+          if (list.isEmpty()) vm.snack = "Nothing to stop" else list.forEach { vm.workerStop(it.id, it.kind) }
+        },
+        Modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(999.dp, 4.dp, 4.dp, 999.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Colors.errorContainer, contentColor = Colors.onErrorContainer),
+        contentPadding = PaddingValues(horizontal = 12.dp)
+      ) {
+        Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(Colors.onErrorContainer))
+        Spacer(Modifier.width(6.dp))
+        Text("Stop idle", maxLines = 1)
+      }
+      Box {
+        FilledTonalIconButton(
+          { menu = true }, Modifier.size(48.dp).clip(RoundedCornerShape(4.dp, 999.dp, 999.dp, 4.dp))
+        ) {
+          Icon(Icons.expand, "More stop actions", Modifier.size(18.dp))
+        }
+        DropdownMenu(menu, { menu = false }) {
+          DropdownMenuItem(
+            { Text("Stop all ${stoppable.size}") },
+            {
+              menu = false
+              val list = idle + stoppable
+              list.distinctBy { "${it.kind}:${it.id}" }.forEach { vm.workerStop(it.id, it.kind) }
+            }
+          )
+          if (lead != null)
+            DropdownMenuItem({ Text("Open lead") }, {
+              menu = false
+              vm.openWorker(lead.id)
+            })
+        }
+      }
+      IconButton(onClear, Modifier.size(48.dp)) { Icon(Icons.close, "Clear selection", Modifier.size(18.dp)) }
+    }
+  }
+}
+
+@Composable
+private fun AgentPeekPanel(vm: Seimei, a: Agent, view: android.view.View) {
+  val text = a.summary.ifEmpty { a.question }.ifEmpty { a.line }
+  Column(
+    Modifier.padding(top = 8.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
+      .background(Colors.surfaceContainerHigh).padding(10.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp)
+  ) {
+    if (text.isNotEmpty())
+      Text(mdInline(text), style = Type.bodySmall, color = Palette.text2, maxLines = 4,
+        overflow = TextOverflow.Ellipsis
+      )
+    if (a.cwd.isNotEmpty())
+      Text(home(a.cwd), style = Type.labelSmall.copy(fontFamily = FontFamily.Monospace), color = Palette.text3,
+        maxLines = 1, overflow = TextOverflow.Ellipsis
+      )
+    Text("Seen ${short(a.since)} ago${if (a.quiet) ", quiet" else ""}", style = Type.labelSmall,
+      color = Palette.text3
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      if (a.kind == "session" || (a.kind == "worker" && a.state != "done"))
+        TextButton({
+          Haptics.reject(view)
+          vm.workerStop(a.id, a.kind)
+        }) { Text("Stop", maxLines = 1) }
+      if (a.kind == "worker")
+        TextButton({ vm.workerQuiet(a.id, !a.quiet) }) { Text(if (a.quiet) "Wake" else "Quiet", maxLines = 1) }
+      if (a.bad && a.kind == "worker")
+        TextButton({ vm.workerRetry(a.id) }) { Text("Retry", maxLines = 1) }
+      TextButton({ vm.open(a) }) { Text("Open", maxLines = 1) }
+    }
+  }
+}
+
+@Composable
+private fun AgentListRow(vm: Seimei, a: Agent, shape: Shape, child: Boolean, lead: Boolean,
+  selecting: Boolean, selected: Boolean, peekOpen: Boolean, onToggleSelect: () -> Unit, onPeek: () -> Unit,
+  peekContent: @Composable ColumnScope.() -> Unit, onClick: () -> Unit
+) {
+  val retry = if (a.kind == "worker" && a.end == "failed") ({ vm.workerRetry(a.id) }) else null
+  val row: @Composable () -> Unit = {
+    AgentRow(a, shape = shape, gap = false, showProject = false, onRetry = retry,
+      selecting = selecting, selected = selected, peekOpen = peekOpen, onPeek = onPeek,
+      onToggleSelect = onToggleSelect, lead = lead, peekContent = peekContent, onClick = onClick
+    )
+  }
+  if (!child) {
+    row()
+    return
+  }
+  val rail = Colors.outlineVariant
+  Box(
+    Modifier.fillMaxWidth().padding(start = 24.dp).drawBehind {
+      val x = 10.dp.toPx()
+      drawLine(rail, Offset(x, 12.dp.toPx()), Offset(x, size.height - 12.dp.toPx()),
+        strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round
+      )
+    }
+  ) { row() }
 }
 
 @Composable
 fun AgentsTab(vm: Seimei) {
   if (vm.archOpen) return ArchiveList(vm)
+  var view by remember { mutableStateOf("project") }
   var showAll by remember { mutableStateOf(false) }
-  var collapsed by remember { mutableStateOf(setOf<String>()) }
+  val overrides = remember { mutableStateMapOf<String, Boolean>() }
+  var selecting by remember { mutableStateOf(false) }
+  val selected = remember { mutableStateListOf<String>() }
+  val peeks = remember { mutableStateListOf<String>() }
+  val viewRef = LocalView.current
   val all =
     remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) {
       val liveWorkers = vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker)
@@ -120,57 +356,169 @@ fun AgentsTab(vm: Seimei) {
         done.sortedByDescending { it.since }
     }
   val shownDone = if (showAll) doneAgents else doneAgents.take(15)
-  val projectGroups =
-    remember(activeAgents, shownDone) {
-      (activeAgents + shownDone)
-        .groupBy(::agentProject)
-        .map { (project, rows) ->
-          val sorted = rows.sortedWith(compareBy<Agent>(::agentRank).thenByDescending { it.since })
-          Triple(project, sorted, sorted.count { it.state == "work" || it.state == "ask" })
+  val rows = remember(activeAgents, shownDone) { activeAgents + shownDone }
+  val groups =
+    remember(rows, view) {
+      if (view == "status") emptyList()
+      else {
+        val keyOf: (Agent) -> String = { a ->
+          if (view == "swarm") a.cohort.ifEmpty { a.workspaceName }.ifEmpty { a.workspaceId }.ifEmpty { agentProject(a) }
+          else agentProject(a)
         }
-        .sortedWith(
-          compareBy<Triple<String, List<Agent>, Int>> { it.first == "General" }
-            .thenBy { if (it.third > 0) 0 else 1 }
-            .thenByDescending { it.third }
-            .thenByDescending { it.second.maxOf { r -> r.since } }
+        rows.groupBy(keyOf).map { (key, groupRows) ->
+          val sorted =
+            groupRows.sortedWith(
+              compareBy<Agent>(::agentRank).thenBy { if (agentRank(it) == 0) it.since else -it.since }
+            )
+          val h = agentHealth(sorted)
+          val rank = when {
+            h.ask > 0 -> 0
+            h.failed > 0 -> 1
+            h.run > 0 -> 2
+            h.idle > 0 -> 3
+            else -> 4
+          }
+          val order =
+            if (rank == 0) sorted.filter { it.state == "ask" || it.card.isNotEmpty() }.minOfOrNull { it.since } ?: 0.0
+            else sorted.maxOf { it.since }
+          AgentGroup(key, if (view == "swarm" && !key.startsWith("#")) "#$key" else key,
+            if (view == "swarm") "${sorted.size} agents" else "", sorted, rank, order
+          )
+        }.sortedWith(
+          compareBy<AgentGroup> { if (view == "project" && it.key == "General") 1 else 0 }
+            .thenBy { it.rank }
+            .thenBy { if (it.rank == 0) it.order else -it.order }
         )
+      }
+    }
+  val selectedList = rows.filter { "${it.kind}:${it.id}" in selected }
+  val rowFor: @Composable (Agent, Shape, Boolean, Boolean, Boolean) -> Unit =
+    { a, shape, child, lead, peekOpen ->
+      val key = "${a.kind}:${a.id}"
+      AgentListRow(
+        vm, a, shape, child, lead, selecting || selected.isNotEmpty(), key in selected, peekOpen,
+        onToggleSelect = {
+          if (key in selected) selected.remove(key) else selected.add(key)
+          if (selected.isEmpty()) selecting = false
+          Haptics.segment(viewRef)
+        },
+        onPeek = { if (key in peeks) peeks.remove(key) else peeks.add(key) },
+        peekContent = { AgentPeekPanel(vm, a, viewRef) }
+      ) {
+        if (selecting || selected.isNotEmpty()) {
+          if (key in selected) selected.remove(key) else selected.add(key)
+          if (selected.isEmpty()) selecting = false
+          Haptics.segment(viewRef)
+        } else vm.open(a)
+      }
     }
   val list = rememberLazyListState()
   LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
-  LazyColumn(Modifier.fillMaxSize(), state = list,
-    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)
-  ) {
-    for ((project, rows, active) in projectGroups) {
-      val open = project !in collapsed
-      item("h-proj-$project") {
-        ProjectHeader(project, active, rows.size, open) {
-          collapsed = if (open) collapsed + project else collapsed - project
+  Box(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), state = list,
+      contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp)
+    ) {
+      item("agents-view") {
+        Row(
+          Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp),
+          verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Box(Modifier.weight(1f)) {
+            ConnectedButtonGroup(
+              listOf("project" to "Project", "swarm" to "Swarm", "status" to "Status"),
+              view, { view = it }, height = 40.dp
+            )
+          }
+          FilledTonalIconButton(
+            {
+              selecting = !selecting
+              if (!selecting) selected.clear()
+              Haptics.segment(viewRef)
+            },
+            Modifier.size(48.dp), shape = RoundedCornerShape(16.dp)
+          ) {
+            Icon(if (selecting) Icons.check else Icons.select,
+              if (selecting) "Done selecting" else "Select agents", Modifier.size(20.dp)
+            )
+          }
         }
       }
-      if (open)
-        grouped(
-          "p-$project",
-          rows.map { a ->
-            GroupRow("${a.kind}-${a.id}") { shape ->
-              val retry = if (a.kind == "worker" && a.end == "failed") ({ vm.workerRetry(a.id) }) else null
-              if (a.state == "idle" || a.state == "done")
-                SwipeToArchive(a, vm, shape) {
-                  AgentRow(a, shape = shape, gap = false, showProject = false, onRetry = retry) { vm.open(a) }
+      if (view == "status") {
+        item("status-head") {
+          Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+          ) {
+            HealthPills(rows)
+            HealthStrip(rows)
+          }
+        }
+        if (rows.isNotEmpty())
+          grouped(
+            "status",
+            rows.map { a ->
+              GroupRow("${a.kind}-${a.id}") { shape ->
+                rowFor(a, shape, false, a.role == "lead", "${a.kind}:${a.id}" in peeks)
+              }
+            }
+          )
+      } else {
+        for (g in groups) {
+          val open = overrides[g.key] ?: (g.rank <= 1)
+          item("h-${g.key}") {
+            Column {
+              AgentGroupHeader(g.title, g.sub, g.rows, open, { overrides[g.key] = !open }) {
+                selecting = true
+                for (a in g.rows) {
+                  val k = "${a.kind}:${a.id}"
+                  if (k !in selected) selected.add(k)
                 }
-              else AgentRow(a, shape = shape, showProject = false, onRetry = retry) { vm.open(a) }
+                Haptics.segment(viewRef)
+              }
+              Spacer(Modifier.height(4.dp))
+              HealthStrip(g.rows)
             }
           }
-        )
-    }
-    if (doneAgents.size > shownDone.size)
-      item("all") {
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-          TextButton({ showAll = true }) {
-            Text("Show all ${doneAgents.size} finished", style = Type.labelLarge.copy(fontFeatureSettings = "tnum"))
+          if (open) {
+            val tree = agentTree(g.rows)
+            val ordered =
+              tree.first.flatMap { root ->
+                listOf(root to false) + (tree.second[root.id] ?: emptyList()).map { it to true }
+              }
+            grouped(
+              "g-${g.key}",
+              ordered.map { (a, child) ->
+                GroupRow("${a.kind}-${a.id}") { shape ->
+                  val lead = a.role == "lead" || tree.second[a.id].orEmpty().isNotEmpty()
+                  rowFor(a, shape, child, lead, "${a.kind}:${a.id}" in peeks)
+                }
+              }
+            )
           }
         }
       }
-    if (archived.isNotEmpty()) item("archived") { ArchivedRow(archived.size) { vm.archOpen = true } }
+      if (doneAgents.size > shownDone.size)
+        item("all") {
+          Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            TextButton({ showAll = true }) {
+              Text("Show all ${doneAgents.size} finished", style = Type.labelLarge.copy(fontFeatureSettings = "tnum"))
+            }
+          }
+        }
+      if (archived.isNotEmpty()) item("archived") { ArchivedRow(archived.size) { vm.archOpen = true } }
+    }
+    if (selectedList.isNotEmpty())
+      AgentFloatingToolbar(vm, selectedList,
+        onPeekAll = {
+          for (a in selectedList) {
+            val k = "${a.kind}:${a.id}"
+            if (k !in peeks) peeks.add(k)
+          }
+        },
+        onClear = {
+          selected.clear()
+          selecting = false
+        }
+      )
   }
 }
 
@@ -294,7 +642,10 @@ fun AgentTile(a: Agent) {
 
 @Composable
 fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.dp), gap: Boolean = true,
-  showProject: Boolean = true, onRetry: (() -> Unit)? = null, onClick: () -> Unit
+  showProject: Boolean = true, onRetry: (() -> Unit)? = null,
+  selecting: Boolean = false, selected: Boolean = false, peekOpen: Boolean = false,
+  onPeek: (() -> Unit)? = null, onToggleSelect: (() -> Unit)? = null, lead: Boolean = false,
+  peekContent: (@Composable ColumnScope.() -> Unit)? = null, onClick: () -> Unit
 ) {
   val t = Tk
   val ask = a.state == "ask" || a.card.isNotEmpty()
@@ -315,50 +666,82 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
       a.bad -> t.onErrorContainer.copy(alpha = .8f)
       else -> Palette.text3
     }
-  val bg =
+  val baseBg =
     when {
       ask -> t.warnContainer
       a.bad -> t.errorContainer
       a.state == "done" -> Colors.surfaceContainer.copy(alpha = .55f).compositeOver(Colors.surfaceContainerLow)
       else -> Colors.surfaceContainer
     }
+  val bg = if (selected) Colors.primaryContainer.copy(alpha = .35f).compositeOver(baseBg) else baseBg
+  val rowClick = if (selecting && onToggleSelect != null) onToggleSelect else onClick
   ListRow(
     shape,
     modifier = Modifier.padding(bottom = if (gap) 2.dp else 0.dp),
     bg = bg,
-    onClick = onClick,
+    onClick = rowClick,
     minHeight = if (meta.isNotEmpty()) 88.dp else 72.dp,
     padding =
       PaddingValues(start = 10.dp, end = 16.dp, top = if (ask) 12.dp else 10.dp, bottom = if (ask) 12.dp else 10.dp),
-    leading = { AgentTile(a) },
-    trailing =
-      if (onRetry != null)
-        ({
-          FilledTonalButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp),
-            colors = ButtonDefaults.filledTonalButtonColors(containerColor = t.error, contentColor = t.onError)
+    leading = {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (selecting)
+          Box(
+            Modifier.size(24.dp).clip(RoundedCornerShape(6.dp))
+              .background(if (selected) Colors.primary else Colors.surfaceContainerHigh),
+            contentAlignment = Alignment.Center
           ) {
-            Text("Retry", style = Type.labelLarge, fontWeight = FontWeight.SemiBold)
+            if (selected) Icon(Icons.check, null, Modifier.size(15.dp), tint = Colors.onPrimary)
+            else Icon(Icons.select, null, Modifier.size(15.dp), tint = Palette.text3)
+          }
+        AgentTile(a)
+      }
+    },
+    trailing =
+      if (onRetry != null || onPeek != null)
+        ({
+          if (onPeek != null)
+            TextButton(onPeek, Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
+              Text(if (peekOpen) "Close" else "Peek", style = Type.labelLarge, maxLines = 1)
+            }
+          if (onRetry != null) {
+            if (onPeek != null) Spacer(Modifier.width(4.dp))
+            FilledTonalButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp),
+              contentPadding = PaddingValues(horizontal = 12.dp),
+              colors = ButtonDefaults.filledTonalButtonColors(containerColor = t.error, contentColor = t.onError)
+            ) {
+              Text("Retry", style = Type.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
           }
         })
       else null
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      Text(
-        a.name,
-        Modifier.weight(1f),
-        style = Type.bodyLarge,
-        fontWeight = if (ask || a.bad) FontWeight.SemiBold else FontWeight.Medium,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        color =
-          when {
-            ask -> t.onWarnContainer
-            a.bad -> t.onErrorContainer
-            a.state == "done" || a.archived -> Palette.text2
-            else -> Color.Unspecified
+      Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+          a.name,
+          Modifier.weight(1f, fill = false),
+          style = Type.bodyLarge,
+          fontWeight = if (ask || a.bad) FontWeight.SemiBold else FontWeight.Medium,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          color =
+            when {
+              ask -> t.onWarnContainer
+              a.bad -> t.onErrorContainer
+              a.state == "done" || a.archived -> Palette.text2
+              else -> Color.Unspecified
+            }
+        )
+        if (lead) {
+          Spacer(Modifier.width(6.dp))
+          Box(Modifier.clip(RoundedCornerShape(999.dp)).background(Colors.primaryContainer)
+            .padding(horizontal = 6.dp, vertical = 1.dp)
+          ) {
+            Text("Lead", style = Type.labelSmall, fontWeight = FontWeight.SemiBold, color = Colors.onPrimaryContainer)
           }
-      )
+        }
+      }
       Spacer(Modifier.width(8.dp))
       RelativeTimeText(
         a.since,
@@ -414,6 +797,7 @@ fun AgentRow(a: Agent, query: String = "", shape: Shape = RoundedCornerShape(16.
         maxLines = 1,
         overflow = TextOverflow.Ellipsis
       )
+    if (peekOpen && peekContent != null) peekContent()
   }
 }
 
@@ -864,7 +1248,8 @@ val MODE_NOTE =
   )
 
 data class HarnessCaps(val models: List<String>?, val effort: Boolean,
-  val efforts: List<String> = if (effort) EFFORTS else emptyList(), val label: String = ""
+  val efforts: List<String> = if (effort) EFFORTS else emptyList(), val label: String = "",
+  val defaultModel: String = "", val defaultEffort: String = "", val account: Boolean = false
 )
 
 data class ParsedHarnesses(val map: Map<String, HarnessCaps>, val default: String, val thread: String = default)
@@ -880,7 +1265,14 @@ private fun parseHarnessObj(id: String, v: JSONObject): HarnessCaps {
       r.has("supports_effort") -> r.bool("supports_effort", true)
       else -> true
     }
-  return HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList(), r.str("label").ifEmpty { id })
+  val caps = v.optJSONObject("capabilities")
+  val account =
+    caps?.optBoolean("account") == true || caps?.optBoolean("accounts") == true ||
+      v.has("account_command") || (v.optJSONArray("accounts")?.length() ?: 0) > 0
+  return HarnessCaps(
+    models, effort, efforts ?: if (effort) EFFORTS else emptyList(), r.str("label").ifEmpty { id },
+    r.str("default_model").ifEmpty { r.str("model") }, r.str("default_effort"), account
+  )
 }
 
 fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
@@ -1060,6 +1452,7 @@ fun Details(vm: Seimei, pg: Page) {
   val r = pg.row
   val scope = rememberCoroutineScope()
   val clip = androidx.compose.ui.platform.LocalClipboard.current
+  val view = LocalView.current
   var changing by remember { mutableStateOf(false) }
   var showDetails by remember { mutableStateOf(false) }
   var muting by remember { mutableStateOf(false) }
@@ -1275,7 +1668,10 @@ fun Details(vm: Seimei, pg: Page) {
             GroupRow("wakeups") { s ->
               SheetItem("Wakeups", if (r.optBoolean("quiet")) "Muted" else "Notify on asks and finish", s,
                 trailing = {
-                  Switch(checked = !r.optBoolean("quiet"), onCheckedChange = { toggleQuiet() }, enabled = !muting)
+                  Switch(checked = !r.optBoolean("quiet"), onCheckedChange = {
+                    Haptics.toggle(view, it)
+                    toggleQuiet()
+                  }, enabled = !muting)
                 }
               )
             }
@@ -1302,6 +1698,7 @@ fun Details(vm: Seimei, pg: Page) {
                             android.content.ClipData.newPlainText("folder", cwd)
                           )
                         )
+                        Haptics.clock(view)
                       }
                       vm.snack = "Copied"
                     }) { Text("Copy") }

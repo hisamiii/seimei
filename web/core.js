@@ -90,6 +90,8 @@ export const ICON = {
   talk: 'M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4',
   newthread: 'M12 4H6v16h13v-7M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z',
   hangup: 'M4 14c2.5-2.5 5.2-3.5 8-3.5s5.5 1 8 3.5v3l-4-.8v-2a10 10 0 0 0-8 0v2l-4 .8z',
+  select: 'M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01',
+  eye: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
 };
 
 export const ls = {
@@ -123,6 +125,29 @@ export const harnessList = () => (S.harnesses?.items?.length
   ? S.harnesses.items : Object.values(S.harnesses?.list || {}));
 export const harnessOf = (id) => harnessList().find((x) => x.id === id)
   || S.harnesses?.list?.[id] || harnessList()[0] || null;
+export const harnessClean = (raw) => String(raw || '').trim().replace(/^acp:/, '');
+export const harnessCap = (h, key) => {
+  const caps = h?.capabilities || {};
+  if (key === 'account') return !!(caps.account || caps.accounts || (Array.isArray(h?.accounts) && h.accounts.length));
+  if (key === 'effort') return !!(caps.effort || (h?.efforts?.length));
+  return !!caps[key];
+};
+export const harnessMonogram = (h) => {
+  const label = harnessClean(h?.label || h?.id || '').replace(/[^A-Za-z0-9 ._-]+/g, ' ').trim();
+  const words = label.split(/[\s._-]+/).filter(Boolean);
+  if (words.length > 1) return words.slice(0, 2).map((w) => w[0]).join('').toUpperCase();
+  return (label || '?').slice(0, 2).toUpperCase();
+};
+const acctCache = new Map();
+export async function harnessAccounts(id) {
+  const key = harnessClean(id);
+  if (!key) return [];
+  if (!acctCache.has(key)) {
+    acctCache.set(key, api(`api/harnesses/${enc(key)}/accounts`)
+      .then((d) => Array.isArray(d.accounts) ? d.accounts : []).catch(() => []));
+  }
+  return acctCache.get(key);
+}
 
 export async function req(path, opts = {}) {
   const init = { ...opts };
