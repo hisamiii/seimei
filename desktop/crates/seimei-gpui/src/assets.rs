@@ -24,125 +24,84 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Mark,
-    Menu,
-    Compose,
-    Voice,
-    Search,
-    Thread,
-    Archive,
-    Files,
-    Settings,
-    ChevronRight,
-    ChevronDown,
-    ChevronUp,
-    Back,
-    Close,
-    Check,
-    Send,
-    Attach,
-    Mic,
-    MicOff,
-    Reply,
-    Lock,
-    Spark,
-    Question,
-    Review,
-    Laptop,
-    List,
-    Download,
-    Copy,
-    Expand,
-    Clock,
-    Timer,
-    Bell,
-    Webhook,
-    Terminal,
-    Reboot,
-    Eye,
-    EyeOff,
-    Code,
-    OpenDot,
-    Info,
-    Key,
-    StopSquare,
-    Interrupted,
-    Alert,
-    Theme,
-    Server,
-    Phone,
-    Audit,
-    Logout,
-    FileDoc,
-    FileArchive,
-    FileAudio,
-    FileVideo,
-    FileImage,
-}
-
-impl Icon {
-    pub fn path(self) -> &'static str {
-        match self {
-            Icon::Mark => "icons/mark.svg",
-            Icon::Menu => "icons/menu.svg",
-            Icon::Compose => "icons/compose.svg",
-            Icon::Voice => "icons/voice.svg",
-            Icon::Search => "icons/search.svg",
-            Icon::Thread => "icons/thread.svg",
-            Icon::Archive => "icons/archive.svg",
-            Icon::Files => "icons/files.svg",
-            Icon::Settings => "icons/settings.svg",
-            Icon::ChevronRight => "icons/chev-right.svg",
-            Icon::ChevronDown => "icons/chev-down.svg",
-            Icon::ChevronUp => "icons/chev-up.svg",
-            Icon::Back => "icons/back.svg",
-            Icon::Close => "icons/close.svg",
-            Icon::Check => "icons/check.svg",
-            Icon::Send => "icons/send.svg",
-            Icon::Attach => "icons/attach.svg",
-            Icon::Mic => "icons/mic.svg",
-            Icon::MicOff => "icons/mic-off.svg",
-            Icon::Reply => "icons/reply.svg",
-            Icon::Lock => "icons/lock.svg",
-            Icon::Spark => "icons/spark.svg",
-            Icon::Question => "icons/question.svg",
-            Icon::Review => "icons/review.svg",
-            Icon::Laptop => "icons/laptop.svg",
-            Icon::List => "icons/list.svg",
-            Icon::Download => "icons/download.svg",
-            Icon::Copy => "icons/copy.svg",
-            Icon::Expand => "icons/expand.svg",
-            Icon::Clock => "icons/clock.svg",
-            Icon::Timer => "icons/timer.svg",
-            Icon::Bell => "icons/bell.svg",
-            Icon::Webhook => "icons/webhook.svg",
-            Icon::Terminal => "icons/terminal.svg",
-            Icon::Reboot => "icons/reboot.svg",
-            Icon::Eye => "icons/eye.svg",
-            Icon::EyeOff => "icons/eye-off.svg",
-            Icon::Code => "icons/code.svg",
-            Icon::OpenDot => "icons/open-dot.svg",
-            Icon::Info => "icons/info.svg",
-            Icon::Key => "icons/key.svg",
-            Icon::StopSquare => "icons/stop-square.svg",
-            Icon::Interrupted => "icons/interrupted.svg",
-            Icon::Alert => "icons/alert.svg",
-            Icon::Theme => "icons/theme.svg",
-            Icon::Server => "icons/server.svg",
-            Icon::Phone => "icons/phone.svg",
-            Icon::Audit => "icons/audit.svg",
-            Icon::Logout => "icons/logout.svg",
-            Icon::FileDoc => "icons/file-doc.svg",
-            Icon::FileArchive => "icons/file-archive.svg",
-            Icon::FileAudio => "icons/file-audio.svg",
-            Icon::FileVideo => "icons/file-video.svg",
-            Icon::FileImage => "icons/file-image.svg",
+macro_rules! define_icons {
+    ($($variant:ident => $path:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Icon {
+            $($variant,)*
         }
-    }
+
+        impl Icon {
+            pub fn path(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => $path,)*
+                }
+            }
+        }
+
+        const ALL_ICON_PATHS: &[&str] = &[$($path,)*];
+    };
 }
 
+define_icons! {
+    Mark => "icons/mark.svg",
+    Menu => "icons/menu.svg",
+    Compose => "icons/compose.svg",
+    Voice => "icons/voice.svg",
+    Search => "icons/search.svg",
+    Thread => "icons/thread.svg",
+    Archive => "icons/archive.svg",
+    Files => "icons/files.svg",
+    Settings => "icons/settings.svg",
+    ChevronRight => "icons/chev-right.svg",
+    ChevronDown => "icons/chev-down.svg",
+    ChevronUp => "icons/chev-up.svg",
+    Back => "icons/back.svg",
+    Close => "icons/close.svg",
+    Check => "icons/check.svg",
+    Send => "icons/send.svg",
+    Attach => "icons/attach.svg",
+    Mic => "icons/mic.svg",
+    MicOff => "icons/mic-off.svg",
+    Reply => "icons/reply.svg",
+    Lock => "icons/lock.svg",
+    Groups => "icons/groups.svg",
+    Question => "icons/question.svg",
+    Review => "icons/review.svg",
+    Laptop => "icons/laptop.svg",
+    List => "icons/list.svg",
+    Download => "icons/download.svg",
+    Copy => "icons/copy.svg",
+    Expand => "icons/expand.svg",
+    Clock => "icons/clock.svg",
+    Timer => "icons/timer.svg",
+    Bell => "icons/bell.svg",
+    Webhook => "icons/webhook.svg",
+    Terminal => "icons/terminal.svg",
+    Reboot => "icons/reboot.svg",
+    Eye => "icons/eye.svg",
+    EyeOff => "icons/eye-off.svg",
+    Code => "icons/code.svg",
+    OpenDot => "icons/open-dot.svg",
+    Info => "icons/info.svg",
+    Key => "icons/key.svg",
+    StopSquare => "icons/stop-square.svg",
+    Interrupted => "icons/interrupted.svg",
+    Alert => "icons/alert.svg",
+    Theme => "icons/theme.svg",
+    Server => "icons/server.svg",
+    Phone => "icons/phone.svg",
+    Audit => "icons/audit.svg",
+    Logout => "icons/logout.svg",
+    FileDoc => "icons/file-doc.svg",
+    FileArchive => "icons/file-archive.svg",
+    FileAudio => "icons/file-audio.svg",
+    FileVideo => "icons/file-video.svg",
+    FileImage => "icons/file-image.svg",
+}
+
+/// Renders an embedded icon as a single-color mask in `color`.
+/// GPUI paints `svg()` only when its own `text_color` is set; a parent div's color is not inherited.
 pub fn icon(kind: Icon, size: f32, color: Hsla) -> Svg {
     svg().path(kind.path()).size(px(size)).text_color(color).flex_none()
 }
@@ -161,63 +120,6 @@ macro_rules! stroke_svg {
         )
     };
 }
-
-const ALL_ICON_PATHS: &[&str] = &[
-    "icons/mark.svg",
-    "icons/menu.svg",
-    "icons/compose.svg",
-    "icons/voice.svg",
-    "icons/search.svg",
-    "icons/thread.svg",
-    "icons/archive.svg",
-    "icons/files.svg",
-    "icons/settings.svg",
-    "icons/chev-right.svg",
-    "icons/chev-down.svg",
-    "icons/chev-up.svg",
-    "icons/back.svg",
-    "icons/close.svg",
-    "icons/check.svg",
-    "icons/send.svg",
-    "icons/attach.svg",
-    "icons/mic.svg",
-    "icons/mic-off.svg",
-    "icons/reply.svg",
-    "icons/lock.svg",
-    "icons/spark.svg",
-    "icons/question.svg",
-    "icons/review.svg",
-    "icons/laptop.svg",
-    "icons/list.svg",
-    "icons/download.svg",
-    "icons/copy.svg",
-    "icons/expand.svg",
-    "icons/clock.svg",
-    "icons/timer.svg",
-    "icons/bell.svg",
-    "icons/webhook.svg",
-    "icons/terminal.svg",
-    "icons/reboot.svg",
-    "icons/eye.svg",
-    "icons/eye-off.svg",
-    "icons/code.svg",
-    "icons/open-dot.svg",
-    "icons/info.svg",
-    "icons/key.svg",
-    "icons/stop-square.svg",
-    "icons/interrupted.svg",
-    "icons/alert.svg",
-    "icons/theme.svg",
-    "icons/server.svg",
-    "icons/phone.svg",
-    "icons/audit.svg",
-    "icons/logout.svg",
-    "icons/file-doc.svg",
-    "icons/file-archive.svg",
-    "icons/file-audio.svg",
-    "icons/file-video.svg",
-    "icons/file-image.svg",
-];
 
 pub struct EmbeddedAssets;
 
@@ -274,9 +176,10 @@ impl AssetSource for EmbeddedAssets {
                 r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#,
                 "2"
             )),
-            "icons/spark.svg" => {
-                Some(stroke_svg!(r#"<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>"#, "2"))
-            }
+            "icons/groups.svg" => Some(stroke_svg!(
+                r#"<path d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20v-1.5C2.5 15.5 5 14 9 14s6.5 1.5 6.5 4.5V20M16 11a3 3 0 1 0 0-6M17.5 14c2.5.4 4 1.9 4 4.5V20"/>"#,
+                "2"
+            )),
             // Exact web/agents.js Q_ICON path.
             "icons/question.svg" => Some(stroke_svg!(
                 r#"<path d="M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1"/>"#,
@@ -507,5 +410,18 @@ mod tests {
         }
         let reboot = String::from_utf8(assets.load(Icon::Reboot.path()).unwrap().unwrap().into_owned()).unwrap();
         assert!(reboot.contains("M12 3v8M7 6.5a7 7 0 1 0 10 0"));
+    }
+
+    #[test]
+    fn icon_helpers_set_explicit_text_color_for_gpui_svg_paint() {
+        let color = crate::theme::SeimeiTheme::default().on_tonal;
+        let mut filled = icon(Icon::Copy, 18.0, color);
+        assert_eq!(filled.style().text.color, Some(color), "icon must set its own text_color so GPUI paints it");
+        let mut bare = svg().path(Icon::Copy.path()).size(px(18.0));
+        assert_eq!(
+            bare.style().text.color,
+            None,
+            "an unstyled svg element has no text color and GPUI skips painting it"
+        );
     }
 }

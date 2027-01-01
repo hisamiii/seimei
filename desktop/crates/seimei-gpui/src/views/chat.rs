@@ -12,12 +12,12 @@ use gpui::{
     MouseButton, MouseDownEvent, SharedString, Window, div, px,
 };
 use seimei_client::format::{clock_local, format_bytes, now_ms, now_secs, phase_ms, shape_of};
-use seimei_client::models::{EventRecord, LiveStream, is_quick_stream};
+use seimei_client::models::{EventRecord, LiveStream};
 use serde_json::Value;
 
-use crate::app::{SeimeiApp, local_image_api_path};
+use crate::app::{SeimeiApp, local_image_api_path, local_image_thumb_api_path};
 use crate::assets::{Icon, icon};
-use crate::components::markdown::render_markdown;
+use crate::components::markdown::{render_markdown, render_selectable_styled, render_selectable_text};
 use crate::components::widgets::{
     apply_stateful_group_radii, count_badge, filled_pill, icon_btn, text_btn, tonal_pill,
 };
@@ -55,12 +55,16 @@ struct VirtHeightCache {
 
 impl VirtHeightCache {
     fn sync(&mut self, events_rev: u64, width_bucket: u32, count: usize) {
-        if self.events_rev != events_rev || self.width_bucket != width_bucket || self.heights.len() != count {
-            self.events_rev = events_rev;
-            self.width_bucket = width_bucket;
+        if self.width_bucket != width_bucket {
             self.heights.clear();
-            self.heights.resize(count, VIRT_DEFAULT_ITEM_H);
         }
+        if self.heights.len() < count {
+            self.heights.resize(count, VIRT_DEFAULT_ITEM_H);
+        } else if self.heights.len() > count {
+            self.heights.truncate(count);
+        }
+        self.events_rev = events_rev;
+        self.width_bucket = width_bucket;
     }
 
     /// Computes `(start_slot, end_slot, top_pad, bot_pad)` for the visible scroll range plus overscan.
@@ -90,7 +94,12 @@ impl VirtHeightCache {
                 y = bot + VIRT_ITEM_GAP;
             }
             if first >= last {
-                if pinned_tail { (n.saturating_sub(VIRT_MIN_ITEMS), n) } else { (0, VIRT_MIN_ITEMS.min(n)) }
+                // Keep the tail rendered when scroll_y moves past the item list (e.g. live streaming or expanded tail).
+                if pinned_tail || (y > 0.0 && scroll_y >= y * 0.5) {
+                    (n.saturating_sub(VIRT_MIN_ITEMS), n)
+                } else {
+                    (0, VIRT_MIN_ITEMS.min(n))
+                }
             } else {
                 (first, last)
             }
@@ -126,6 +135,19 @@ thread_local! {
     static TRAJ_ITEM_BOUNDS: RefCell<HashMap<u64, (f32, f32)>> = RefCell::new(HashMap::new());
     static CHAT_VIRT: RefCell<VirtHeightCache> = RefCell::new(VirtHeightCache::default());
     static TRAJ_VIRT: RefCell<VirtHeightCache> = RefCell::new(VirtHeightCache::default());
+}
+
+/// Clears cached timeline reductions and layout height maps when hiding the window.
+pub(crate) fn clear_caches() {
+    if let Some(slot) = TIMELINE_CACHE.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
+    }
+    CHAT_ITEM_BOUNDS.with(|m| m.borrow_mut().clear());
+    TRAJ_ITEM_BOUNDS.with(|m| m.borrow_mut().clear());
+    CHAT_VIRT.with(|m| *m.borrow_mut() = VirtHeightCache::default());
+    TRAJ_VIRT.with(|m| *m.borrow_mut() = VirtHeightCache::default());
 }
 
 /// Returns the last prepainted `(top, bottom)` Y span in scroll-content coordinates for `event_id`.
@@ -369,10 +391,6 @@ pub fn render_chat_or_trajectory_with_window(
                 if stream.text.is_empty() || stream.is_trajectory() != is_traj {
                     continue;
                 }
-                if is_quick_stream(key) {
-                    live_bottom.push((key, stream));
-                    continue;
-                }
                 match live_insert_index(&reduced, is_traj, stream.re) {
                     Some(item_idx) => match visible_indices.iter().position(|&vi| vi >= item_idx) {
                         Some(pos) if pos < win_start => live_top.push((key, stream)),
@@ -504,10 +522,7 @@ pub fn render_chat_or_trajectory_with_window(
 
         // Working indicator: 40px morph_loader, hidden while offline, streaming in lane, or approvals open
         let open_approvals = app.open_approval_count();
-        let show_working = app.state.online
-            && (app.state.session.busy || app.state.session.quick_busy > 0)
-            && !has_live_in_lane
-            && open_approvals == 0;
+        let show_working = app.state.online && app.state.session.busy && !has_live_in_lane && open_approvals == 0;
         if show_working {
             thread = thread.child(
                 div()
@@ -1186,7 +1201,7 @@ fn render_user_bubble(
     // Side-thread origin line above user bubble (`ev.thread`).
     if let Some(tid) = ev.thread.as_deref().filter(|s| !s.is_empty()) {
         let tid_open = tid.to_string();
-        let tname = ev.thread_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Side thread").to_string();
+        let tname = ev.thread_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Project").to_string();
         outer = outer.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("u-thr-{}", ev.id))))
@@ -1254,17 +1269,14 @@ fn render_user_bubble(
             app.toggle_timestamp_expanded(eid, cx);
         }));
 
-    // Tag: handoff upgrade (`Steered`/`Queued`) or `ev.parallel` / `ev.queued` / `ev.steered` / `ev.mode`.
+    // Tag: handoff upgrade (`Steered`/`Queued`) or `ev.queued` / `ev.steered` / `ev.mode`.
     let tag = handoff_tag.or({
         if ev.steered {
             Some("Steered")
-        } else if ev.parallel {
-            Some("Alongside")
         } else if ev.queued {
             Some("Queued")
         } else {
             match ev.mode.as_deref() {
-                Some("parallel") => Some("Alongside"),
                 Some("queued") => Some("Queued"),
                 Some("steered") => Some("Steered"),
                 _ => None,
@@ -1338,7 +1350,7 @@ fn render_user_bubble(
                 && let Some(p) = a["path"].as_str()
                 && !p.is_empty()
             {
-                pic_items.push((local_image_api_path(p), None));
+                pic_items.push((local_image_api_path(p), Some(local_image_thumb_api_path(p))));
             } else {
                 doc_attachments.push(a);
             }
@@ -1478,6 +1490,8 @@ fn render_user_bubble(
     }
 
     if !text.is_empty() {
+        let sel_col = t.on_primary_container.with_alpha(0.24);
+        let sel_el = render_selectable_text(text.to_string(), format!("u-msg-txt-{}", ev.id), sel_col);
         if voiced {
             let text_row = div()
                 .max_w_full()
@@ -1486,10 +1500,10 @@ fn render_user_bubble(
                 .items_start()
                 .gap(px(6.0))
                 .child(div().pt(px(3.0)).flex_shrink_0().child(icon(Icon::Voice, 15.0, t.on_primary_container)))
-                .child(div().min_w_0().flex_shrink(1.0).child(text.to_string()));
+                .child(div().min_w_0().flex_shrink(1.0).child(sel_el));
             bubble = bubble.child(text_row);
         } else {
-            bubble = bubble.child(text.to_string());
+            bubble = bubble.child(sel_el);
         }
     } else if voiced {
         bubble = bubble.child(icon(Icon::Voice, 16.0, t.on_primary_container));
@@ -1545,25 +1559,6 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
         bubble = bubble.opacity(0.6);
     }
 
-    if let Some(mode) = pm.mode.as_deref() {
-        let lbl = match mode {
-            "parallel" => "Alongside",
-            "queue" | "queued" => "Queued",
-            _ => "Steered",
-        };
-        bubble = bubble.child(
-            div()
-                .self_end()
-                .px(px(8.0))
-                .py(px(1.0))
-                .rounded_full()
-                .bg(t.on_primary_container.with_alpha(0.14))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child(lbl),
-        );
-    }
-
     if !pm.files.is_empty() {
         let mut frow = div().flex().flex_wrap().gap(px(4.0));
         for f in &pm.files {
@@ -1581,7 +1576,11 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
     }
 
     if !pm.text.is_empty() {
-        bubble = bubble.child(pm.text.clone());
+        bubble = bubble.child(render_selectable_text(
+            pm.text.clone(),
+            format!("pm-txt-{}", pm.cid),
+            t.on_primary_container.with_alpha(0.24),
+        ));
     }
 
     if is_failed {
@@ -1664,7 +1663,6 @@ fn render_assistant_message(
 ) -> Div {
     let t = &app.theme;
     let text = ev.text.as_deref().unwrap_or("");
-    let is_quick = ev.quick || ev.mode.as_deref() == Some("parallel") || ev.str_field("stream") == Some("quick");
     let show_time = app.is_timestamp_expanded(root_id);
     let preview: String = text.chars().take(120).collect();
     let quote_side = preview.clone();
@@ -1709,28 +1707,6 @@ fn render_assistant_message(
         .on_click(cx.listener(move |app, _, _, cx| {
             app.toggle_timestamp_expanded(root_id, cx);
         }));
-
-    if is_quick {
-        box_el = box_el
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(M3Shape::LG))
-            .bg(t.container)
-            .border_l(px(3.0))
-            .border_color(t.primary)
-            .child(
-                div()
-                    .self_start()
-                    .px(px(8.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(t.primary_container)
-                    .text_color(t.on_primary_container)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Alongside"),
-            );
-    }
 
     if let Some((re_id, re_preview, re_lane)) = re_quote {
         box_el = box_el.child(
@@ -1884,9 +1860,13 @@ fn render_turn_trace(
                     body = body.child(render_call_row(app, &format!("tr-{event_id}-{idx}"), row, t, cx));
                 }
                 TraceEntry::Thought(txt) => {
-                    body = body.child(
-                        div().px(px(8.0)).py(px(4.0)).text_size(px(12.5)).text_color(t.text_3).child(txt.clone()),
-                    );
+                    body = body.child(div().px(px(8.0)).py(px(4.0)).text_size(px(12.5)).text_color(t.text_3).child(
+                        render_selectable_text(
+                            txt.clone(),
+                            format!("tr-thought-{event_id}-{idx}"),
+                            t.primary.with_alpha(0.30),
+                        ),
+                    ));
                 }
                 TraceEntry::Interim { text, .. } => {
                     body = body.child(
@@ -1897,7 +1877,11 @@ fn render_turn_trace(
                             .bg(t.container)
                             .text_size(px(12.5))
                             .text_color(t.text_2)
-                            .child(text.clone()),
+                            .child(render_selectable_text(
+                                text.clone(),
+                                format!("tr-interim-{event_id}-{idx}"),
+                                t.primary.with_alpha(0.30),
+                            )),
                     );
                 }
             }
@@ -1918,7 +1902,7 @@ fn activity_icon(kind: &str) -> Icon {
         "Edit" => Icon::Compose,
         "Search" => Icon::Search,
         "Web" => Icon::Webhook,
-        "Think" => Icon::Spark,
+        "Think" => Icon::Info,
         _ => Icon::Code,
     }
 }
@@ -1988,14 +1972,19 @@ fn render_call_row(app: &SeimeiApp, key: &str, row: &ToolCallRow, t: &SeimeiThem
             .flex_col()
             .gap(px(6.0));
         if let Some(cmd) = &row.command {
-            det = det.child(div().text_color(t.text).child(format!("$ {cmd}")));
+            det = det.child(div().text_color(t.text).child(render_selectable_text(
+                format!("$ {cmd}"),
+                format!("call-cmd-{key}"),
+                t.primary.with_alpha(0.30),
+            )));
         }
         if let Some(out) = &row.output {
-            det = det.child(
-                div()
-                    .text_color(if row.failed { t.error } else { t.text_2 })
-                    .child(out.chars().take(2000).collect::<String>()),
-            );
+            det =
+                det.child(div().text_color(if row.failed { t.error } else { t.text_2 }).child(render_selectable_text(
+                    out.chars().take(2000).collect::<String>(),
+                    format!("call-out-{key}"),
+                    t.primary.with_alpha(0.30),
+                )));
         }
         wrap = wrap.child(det);
     }
@@ -2043,10 +2032,10 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
 
     let mut chip = div()
         .id(ElementId::Name(SharedString::from(format!("act-{gid}"))))
-        .min_h(px(40.0))
+        .min_h(px(36.0))
         .px(px(12.0))
         .py(px(6.0))
-        .rounded(px(M3Shape::MD))
+        .rounded(px(M3Shape::FULL))
         .bg(chip_bg)
         .text_color(chip_fg)
         .text_size(px(14.0))
@@ -2118,7 +2107,11 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
                             .text_size(px(12.5))
                             .line_height(px(18.0))
                             .text_color(t.text_3)
-                            .child(txt.clone()),
+                            .child(render_selectable_text(
+                                txt.clone(),
+                                format!("ag-thought-{gid}-{idx}"),
+                                t.primary.with_alpha(0.30),
+                            )),
                     );
                 }
             }
@@ -2207,7 +2200,7 @@ fn format_expiry(expires: f64, now: f64) -> (String, &'static str) {
     (format!("{}h {}m left", rem / 3600, (rem % 3600) / 60), tone)
 }
 
-fn render_diff_body(detail: &str, expanded: bool, t: &SeimeiTheme) -> (Div, bool) {
+fn render_diff_body(detail: &str, expanded: bool, key: &str, t: &SeimeiTheme) -> (Div, bool) {
     let mut lines = detail.lines();
     let path = shorten_home(lines.next().unwrap_or(""));
     let mut rest: Vec<&str> = lines.collect();
@@ -2228,33 +2221,55 @@ fn render_diff_body(detail: &str, expanded: bool, t: &SeimeiTheme) -> (Div, bool
         .line_height(px(19.0))
         .flex()
         .flex_col()
-        .gap(px(1.0));
+        .gap(px(4.0));
 
     if !path.is_empty() {
-        box_el = box_el.child(div().mb(px(4.0)).text_color(t.text_3).child(path));
+        box_el = box_el.child(div().text_color(t.text_3).child(render_selectable_text(
+            path,
+            format!("{key}-path"),
+            t.primary.with_alpha(0.30),
+        )));
     }
-    for line in shown {
-        if line.starts_with('-') {
-            box_el = box_el.child(
-                div()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(t.error_container.with_alpha(0.35))
-                    .text_color(t.error)
-                    .child((*line).to_string()),
-            );
-        } else if line.starts_with('+') {
-            box_el = box_el.child(
-                div()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(t.ok_container.with_alpha(0.35))
-                    .text_color(t.ok)
-                    .child((*line).to_string()),
-            );
-        } else {
-            box_el = box_el.child(div().px(px(4.0)).text_color(t.text).child((*line).to_string()));
+    if !shown.is_empty() {
+        let mut raw = String::new();
+        let mut highlights = Vec::new();
+        for (idx, line) in shown.iter().enumerate() {
+            if idx > 0 {
+                raw.push('\n');
+            }
+            let start = raw.len();
+            raw.push_str(line);
+            let end = raw.len();
+            if start < end {
+                if line.starts_with('-') {
+                    highlights.push((
+                        start..end,
+                        gpui::HighlightStyle {
+                            color: Some(t.error),
+                            background_color: Some(t.error_container.with_alpha(0.35)),
+                            ..Default::default()
+                        },
+                    ));
+                } else if line.starts_with('+') {
+                    highlights.push((
+                        start..end,
+                        gpui::HighlightStyle {
+                            color: Some(t.ok),
+                            background_color: Some(t.ok_container.with_alpha(0.35)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
+        let shared = SharedString::from(raw);
+        let styled = gpui::StyledText::new(shared.clone()).with_highlights(highlights);
+        box_el = box_el.child(div().text_color(t.text).child(render_selectable_styled(
+            shared,
+            styled,
+            format!("{key}-body"),
+            t.primary.with_alpha(0.30),
+        )));
     }
     (box_el, is_long)
 }
@@ -2310,17 +2325,8 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         None => (t.primary_container, t.on_primary_container),
     };
 
-    let mut card = div()
-        .w_full()
-        .p(px(16.0))
-        .rounded(px(M3Shape::XL))
-        .bg(t.container)
-        .border(px(1.5))
-        .border_color(if settled { gpui::transparent_black() } else { t.primary })
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
+    let mut card =
+        div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(t.container).flex().flex_col().gap(px(10.0)).child(
             div()
                 .flex()
                 .items_center()
@@ -2523,7 +2529,7 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         let aid_deny = aid.clone();
         let aid_give = aid.clone();
         let give_disabled = val_empty || inflight;
-        let mut foot = div().flex().items_center().gap(px(8.0)).mt(px(4.0));
+        let mut foot = div().flex().items_center().gap(px(2.0)).mt(px(4.0));
         if expires > 0.0 {
             let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
             let exp_col = match exp_tone {
@@ -2636,24 +2642,7 @@ pub(crate) fn render_approval_card_with_prefix(
 
     // Open question cards use warm `warn_container` surface; settled questions collapse to neutral container without header.
     let card_bg = if !settled && is_question { t.warn_container } else { t.container };
-    let border_col = if settled {
-        gpui::transparent_black()
-    } else if is_question {
-        t.warn
-    } else {
-        t.primary
-    };
-
-    let mut card = div()
-        .w_full()
-        .p(px(16.0))
-        .rounded(px(M3Shape::XL))
-        .bg(card_bg)
-        .border(px(1.5))
-        .border_color(border_col)
-        .flex()
-        .flex_col()
-        .gap(px(10.0));
+    let mut card = div().w_full().p(px(16.0)).rounded(px(M3Shape::XL)).bg(card_bg).flex().flex_col().gap(px(10.0));
 
     if !(settled && is_question) {
         let head_fg = if !settled && is_question { t.on_warn_container } else { t.text };
@@ -2699,7 +2688,7 @@ pub(crate) fn render_approval_card_with_prefix(
         let eid_exp = ev.id;
         let is_long: bool;
         if is_perm && is_edit {
-            let (diff_el, long) = render_diff_body(detail, expanded, t);
+            let (diff_el, long) = render_diff_body(detail, expanded, &format!("{prefix}-diff-{}", ev.id), t);
             is_long = long;
             card = card.child(diff_el);
         } else if is_perm && is_plan {
@@ -2736,7 +2725,11 @@ pub(crate) fn render_approval_card_with_prefix(
                     .text_size(px(13.5))
                     .line_height(px(20.0))
                     .text_color(t.text)
-                    .child(display_cmd),
+                    .child(render_selectable_text(
+                        display_cmd,
+                        format!("{prefix}-appr-det-{}", ev.id),
+                        t.primary.with_alpha(0.30),
+                    )),
             );
         }
         if is_long {
@@ -3012,7 +3005,7 @@ pub(crate) fn render_approval_card_with_prefix(
             let aid_allow = aid.clone();
             let actor_owned = actor.to_string();
 
-            let mut foot = div().flex().items_center().gap(px(8.0)).mt(px(4.0));
+            let mut foot = div().flex().items_center().gap(px(2.0)).mt(px(4.0));
             if expires > 0.0 {
                 let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
                 let exp_col = match exp_tone {
@@ -3360,7 +3353,7 @@ fn render_worker_card(
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
+                    .gap(px(2.0))
                     .child(
                         tonal_pill(ElementId::Name(SharedString::from(format!("wc-open-{}", ev.id))), "Open", t)
                             .flex_1()
@@ -4068,63 +4061,16 @@ pub(crate) fn render_hop_card(app: &SeimeiApp, ev: &EventRecord, cx: &mut Contex
     card
 }
 
-/// One streaming assistant bubble (`onDelta` in web/chat.js): quick replies get the Alongside box.
+/// One streaming assistant bubble (`onDelta` in web/chat.js).
 fn render_live_stream(
     app: &SeimeiApp,
     key: &str,
     stream: &LiveStream,
-    is_traj: bool,
+    _is_traj: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let t = &app.theme;
-    if !is_quick_stream(key) {
-        return render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx);
-    }
-    let mut qbox = div()
-        .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(M3Shape::LG))
-        .bg(t.container)
-        .border_l(px(3.0))
-        .border_color(t.primary)
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .self_start()
-                .px(px(8.0))
-                .py(px(1.0))
-                .rounded_full()
-                .bg(t.primary_container)
-                .text_color(t.on_primary_container)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child("Alongside"),
-        );
-    if let Some(re_id) = stream.re {
-        let preview = app
-            .state
-            .events
-            .iter()
-            .find(|e| e.id == re_id)
-            .and_then(|e| e.text.as_deref())
-            .unwrap_or("Message")
-            .chars()
-            .take(80)
-            .collect::<String>();
-        qbox = qbox.child(render_quote_anchor(
-            format!("live-re-{key}"),
-            &preview,
-            re_id,
-            if is_traj { "t" } else { "c" },
-            t.text_2,
-            t.container_high,
-            cx,
-        ));
-    }
-    qbox.child(render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx))
+    render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx)
 }
 
 fn render_trajectory_fold(
@@ -5140,7 +5086,7 @@ pub(crate) mod timeline {
             if self.failed > 0 {
                 parts.push(format!("{} failed", self.failed));
             }
-            parts.join(" \u{00B7} ")
+            parts.join(", ")
         }
 
         fn merge(&mut self, other: TurnTraceData) {
@@ -5911,7 +5857,7 @@ pub(crate) mod timeline {
             let will_replace = will_replace_watch || will_replace_plain;
 
             // A late reply to an earlier user message hoists above the next unanswered one.
-            let hoist = if !is_traj && ev.kind == "assistant" && !ev.quick && !ev.bool_field("re_pin") {
+            let hoist = if !is_traj && ev.kind == "assistant" && !ev.bool_field("re_pin") {
                 ev.re.filter(|&r| r > 0).and_then(|r| hoist_target(&user_marks, max_answered_re, r).map(|mi| (r, mi)))
             } else {
                 None
@@ -6003,9 +5949,7 @@ pub(crate) mod timeline {
                 continue;
             }
 
-            if !ev.parallel
-                && !ev.quick
-                && !ev.bool_field("command")
+            if !ev.bool_field("command")
                 && hoist.is_none()
                 && let Some(idx) = cur_activity.take()
                 && let Some(Slot::Item(TimelineItem::Activity(act))) = slots.get_mut(idx)
@@ -6028,14 +5972,10 @@ pub(crate) mod timeline {
                     {
                         said.insert(ev.id, t.to_string());
                     }
-                    if !ev.parallel {
-                        finish_legacy(&mut legacy, &mut slots, &mut cur_activity);
-                        legacy = Some(LegacyTurn { user_id: Some(ev.id), from_id: None, slots: Vec::new() });
-                        last_user_id = Some(ev.id);
-                        between_user = false;
-                    } else {
-                        between_user = true;
-                    }
+                    finish_legacy(&mut legacy, &mut slots, &mut cur_activity);
+                    legacy = Some(LegacyTurn { user_id: Some(ev.id), from_id: None, slots: Vec::new() });
+                    last_user_id = Some(ev.id);
+                    between_user = false;
                     let voiced = ev.voice == Some(true);
                     if voiced {
                         spoken_users.insert(ev.id);
@@ -6071,8 +6011,7 @@ pub(crate) mod timeline {
                             chat_replied_to.insert(tid);
                         }
                     }
-                    if !ev.quick
-                        && let Some(re_id) = ev.re
+                    if let Some(re_id) = ev.re
                         && let Some(h_idx) = handoff_notes.remove(&re_id)
                     {
                         slots[h_idx] = Slot::Removed;
@@ -6168,12 +6107,7 @@ pub(crate) mod timeline {
                         continue;
                     }
 
-                    // Quote anchor on assistant replies (quick replies or non-adjacent / pinned `re`).
-                    let prev_id = slots.iter().rev().find_map(|s| match s {
-                        Slot::Item(TimelineItem::User { event, .. })
-                        | Slot::Item(TimelineItem::Assistant { event, .. }) => Some(event.id),
-                        _ => None,
-                    });
+                    // Quote anchor on assistant replies (non-adjacent or pinned `re`).
                     let re_quote = if let Some((re_id, mark_idx)) = hoist {
                         // Hoisted late reply: anchor only when it does not directly follow the answered message.
                         max_answered_re = max_answered_re.max(re_id);
@@ -6190,11 +6124,6 @@ pub(crate) mod timeline {
                         } else {
                             None
                         }
-                    } else if ev.quick {
-                        ev.re.filter(|&r| Some(r) != prev_id).and_then(|r| {
-                            let txt = said.get(&r).cloned().or_else(|| ev.str_field("re_text").map(String::from))?;
-                            Some((r, txt, "c".to_string()))
-                        })
                     } else {
                         let re_pin = ev.bool_field("re_pin");
                         ev.re.filter(|&r| re_pin || Some(r) != last_user_id || between_user).and_then(|r| {
@@ -6282,9 +6211,7 @@ pub(crate) mod timeline {
                     }
                     if let Some(tid) = ev.turn_id {
                         turn_slots.entry(tid).or_default().push(idx);
-                    } else if !ev.quick
-                        && let Some(leg) = legacy.as_mut()
-                    {
+                    } else if let Some(leg) = legacy.as_mut() {
                         let matches_leg = ev.re.is_none()
                             || ev.re == leg.user_id
                             || (ev.from_u64().is_some() && ev.from_u64() == leg.from_id);
@@ -6509,7 +6436,7 @@ pub(crate) mod timeline {
         if count > 1 {
             parts.push(format!("\u{00D7}{count}"));
         }
-        parts.join(" \u{00B7} ")
+        parts.join(", ")
     }
 
     fn trigger_text(ev: &EventRecord, last_said: Option<&str>) -> Option<String> {
@@ -6885,7 +6812,7 @@ pub(crate) mod timeline {
             assert_eq!(assistants[0].0.id, 14);
             let trace = assistants[0].1.as_ref().expect("trace attached");
             assert_eq!(trace.steps, 2);
-            assert_eq!(trace.pill_label(), "2 steps \u{00B7} 5s");
+            assert_eq!(trace.pill_label(), "2 steps, 5s");
             assert_eq!(trace.entries.len(), 2);
         }
 
@@ -7084,6 +7011,20 @@ pub(crate) mod timeline {
             assert_eq!(strip_peer_header("[from peer bob]"), "");
             assert_eq!(strip_peer_header("plain text"), "plain text");
             assert_eq!(strip_peer_header("[from peer alice"), "[from peer alice");
+        }
+
+        #[test]
+        fn virt_window_keeps_tail_when_scrolled_past_items_into_live_stream() {
+            let mut cache = super::super::VirtHeightCache::default();
+            let n = 70usize;
+            cache.sync(1, 70, n);
+            let heights: Vec<f32> = cache.heights.clone();
+            let total_h: f32 = heights.iter().sum::<f32>() + (n as f32) * super::super::VIRT_ITEM_GAP;
+            // Scrolling past the end of items_col (e.g. into a tall live_stream) while unpinned must stay on the tail.
+            let (start, end, _tp, bp) = cache.window_for(total_h + 1200.0, 600.0, false);
+            assert_eq!(end, n);
+            assert!(start > 0, "tail window should start near the bottom, got start={start}");
+            assert_eq!(bp, 0.0);
         }
 
         #[test]

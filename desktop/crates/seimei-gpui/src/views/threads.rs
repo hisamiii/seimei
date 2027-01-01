@@ -468,7 +468,7 @@ pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
             body = body.child(grp);
         }
     } else if list.is_empty() && archived_count == 0 {
-        body = body.child(empty_state("No side threads", "Start a side thread from the compose button.", t));
+        body = body.child(empty_state("No projects", "Start a project from the compose button.", t));
     } else {
         let mut work = Vec::new();
         let mut idle = Vec::new();

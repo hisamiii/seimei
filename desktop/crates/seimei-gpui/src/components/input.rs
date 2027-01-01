@@ -249,9 +249,7 @@ impl TextInput {
         self.marked_range = None;
         self.last_shaped = None;
         self.scroll_y = px(0.0);
-        self.ensure_caret_visible = true;
-        self.vertical_nav_x = None;
-        self.logical_nav_col = None;
+        self.reset_nav();
         self.selecting = false;
         self.history.clear();
         cx.notify();
@@ -486,6 +484,64 @@ impl TextInput {
         self.ensure_caret_visible = true;
     }
 
+    fn apply_delete(&mut self, forward: bool, word: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selected_byte_range();
+        if !range.is_empty() {
+            self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, false);
+            self.value.replace_range(range.clone(), "");
+            self.cursor = range.start;
+            self.selection_anchor = None;
+            self.marked_range = None;
+            self.last_shaped = None;
+            self.history.finish_edit(EditKind::Delete, self.cursor, false);
+        } else if (!forward && self.cursor > 0) || (forward && self.cursor < self.value.len()) {
+            let cur = floor_char_boundary(&self.value, self.cursor);
+            let (start, end, next_cursor) = if forward {
+                let next = if word { self.next_word_boundary(cur) } else { self.next_char_boundary(cur) };
+                (cur, next, cur)
+            } else {
+                let prev = if word { self.prev_word_boundary(cur) } else { self.prev_char_boundary(cur) };
+                (prev, cur, prev)
+            };
+            let coalesce = !word;
+            self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
+            self.value.replace_range(start..end, "");
+            self.cursor = next_cursor;
+            self.marked_range = None;
+            self.last_shaped = None;
+            self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
+        }
+        self.reset_nav();
+        self.emit_change(window, cx);
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn move_horizontal(&mut self, forward: bool, shift: bool, word: bool, cx: &mut Context<Self>) {
+        let next = match (forward, word) {
+            (false, true) => self.prev_word_boundary(self.cursor),
+            (false, false) => self.prev_char_boundary(self.cursor),
+            (true, true) => self.next_word_boundary(self.cursor),
+            (true, false) => self.next_char_boundary(self.cursor),
+        };
+        self.reset_nav();
+        if shift {
+            self.selection_anchor.get_or_insert(self.cursor);
+        } else {
+            let r = self.selected_byte_range();
+            self.selection_anchor = None;
+            if !r.is_empty() {
+                self.cursor = if forward { r.end } else { r.start };
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        self.cursor = next;
+        cx.notify();
+        cx.stop_propagation();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
@@ -494,9 +550,7 @@ impl TextInput {
         if cmd && key == "a" {
             self.selection_anchor = Some(0);
             self.cursor = self.value.len();
-            self.vertical_nav_x = None;
-            self.logical_nav_col = None;
-            self.ensure_caret_visible = true;
+            self.reset_nav();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -511,26 +565,32 @@ impl TextInput {
             cx.stop_propagation();
             return;
         }
-        if cmd && (key == "c" || key == "x") {
+        if cmd && !mods.alt && (key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x")) {
             let range = self.selected_byte_range();
-            if !range.is_empty() && !self.masked {
-                crate::app::chat_actions::write_clipboard_text(self.value[range.clone()].to_string(), cx);
-                if key == "x" {
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
-                    self.value.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.selection_anchor = None;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.vertical_nav_x = None;
-                    self.logical_nav_col = None;
-                    self.ensure_caret_visible = true;
-                    self.history.finish_edit(EditKind::Other, self.cursor, false);
-                    self.emit_change(window, cx);
-                    cx.notify();
+            if !range.is_empty() {
+                if !self.masked {
+                    crate::app::chat_actions::write_clipboard_text(self.value[range.clone()].to_string(), cx);
+                    if key.eq_ignore_ascii_case("x") {
+                        self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
+                        self.value.replace_range(range.clone(), "");
+                        self.cursor = range.start;
+                        self.selection_anchor = None;
+                        self.marked_range = None;
+                        self.last_shaped = None;
+                        self.reset_nav();
+                        self.history.finish_edit(EditKind::Other, self.cursor, false);
+                        self.emit_change(window, cx);
+                        cx.notify();
+                    }
                 }
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
+            if key.eq_ignore_ascii_case("x") {
+                cx.stop_propagation();
+                return;
+            }
+            // Empty selection on Ctrl/Cmd+C: let it bubble to root so selected message text can copy.
             return;
         }
         if cmd && key == "v" {
@@ -544,106 +604,10 @@ impl TextInput {
         }
 
         match key {
-            "backspace" => {
-                let range = self.selected_byte_range();
-                if !range.is_empty() {
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, false);
-                    self.value.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.selection_anchor = None;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.history.finish_edit(EditKind::Delete, self.cursor, false);
-                } else if self.cursor > 0 {
-                    let cur = floor_char_boundary(&self.value, self.cursor);
-                    let prev = if cmd { self.prev_word_boundary(cur) } else { self.prev_char_boundary(cur) };
-                    let coalesce = !cmd;
-                    self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
-                    self.value.replace_range(prev..cur, "");
-                    self.cursor = prev;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
-                }
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
-                self.emit_change(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "delete" => {
-                let range = self.selected_byte_range();
-                if !range.is_empty() {
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, false);
-                    self.value.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.selection_anchor = None;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.history.finish_edit(EditKind::Delete, self.cursor, false);
-                } else if self.cursor < self.value.len() {
-                    let cur = floor_char_boundary(&self.value, self.cursor);
-                    let next = if cmd { self.next_word_boundary(cur) } else { self.next_char_boundary(cur) };
-                    let coalesce = !cmd;
-                    self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
-                    self.value.replace_range(cur..next, "");
-                    self.cursor = cur;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
-                }
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
-                self.emit_change(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "left" => {
-                let next =
-                    if cmd { self.prev_word_boundary(self.cursor) } else { self.prev_char_boundary(self.cursor) };
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
-                if mods.shift {
-                    self.selection_anchor.get_or_insert(self.cursor);
-                } else {
-                    let r = self.selected_byte_range();
-                    self.selection_anchor = None;
-                    if !r.is_empty() {
-                        self.cursor = r.start;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-                self.cursor = next;
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "right" => {
-                let next =
-                    if cmd { self.next_word_boundary(self.cursor) } else { self.next_char_boundary(self.cursor) };
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
-                if mods.shift {
-                    self.selection_anchor.get_or_insert(self.cursor);
-                } else {
-                    let r = self.selected_byte_range();
-                    self.selection_anchor = None;
-                    if !r.is_empty() {
-                        self.cursor = r.end;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-                self.cursor = next;
-                cx.notify();
-                cx.stop_propagation();
-            }
+            "backspace" => self.apply_delete(false, cmd, window, cx),
+            "delete" => self.apply_delete(true, cmd, window, cx),
+            "left" => self.move_horizontal(false, mods.shift, cmd, cx),
+            "right" => self.move_horizontal(true, mods.shift, cmd, cx),
             "up" if self.multiline => {
                 self.move_vertical(true, mods.shift);
                 cx.notify();
@@ -677,9 +641,7 @@ impl TextInput {
                 } else {
                     self.cursor = 0;
                 }
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
+                self.reset_nav();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -706,9 +668,7 @@ impl TextInput {
                 } else {
                     self.cursor = self.value.len();
                 }
-                self.vertical_nav_x = None;
-                self.logical_nav_col = None;
-                self.ensure_caret_visible = true;
+                self.reset_nav();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -748,9 +708,7 @@ impl TextInput {
             return;
         };
 
-        self.vertical_nav_x = None;
-        self.logical_nav_col = None;
-        self.ensure_caret_visible = true;
+        self.reset_nav();
 
         if event.click_count >= 3 {
             if let Some(range) = self.line_range_at_layout_point(rel) {
@@ -977,9 +935,10 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(range.start + new_text.len());
         self.cursor = floor_char_boundary(&self.value, raw_cursor);
         self.selection_anchor = None;
-        self.vertical_nav_x = None;
-        self.logical_nav_col = None;
-        self.ensure_caret_visible = true;
+        self.reset_nav();
+        if self.marked_range.is_none() {
+            self.history.finish_edit(EditKind::Other, self.cursor, false);
+        }
         self.emit_change(window, cx);
         cx.notify();
     }

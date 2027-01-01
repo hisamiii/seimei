@@ -57,55 +57,8 @@ fn session_stoppable(meta: &Value) -> bool {
     reach.is_empty() || kind == "dsh"
 }
 
-fn lookup_harness<'a>(map: &'a serde_json::Map<String, Value>, raw: &str) -> Option<&'a Value> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let short = trimmed.strip_prefix("acp:").unwrap_or(trimmed);
-    let acp_prefixed = format!("acp:{short}");
-    for k in [trimmed, short, acp_prefixed.as_str()] {
-        if let Some(v) = map.get(k) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-fn resolve_harness_entry<'a>(
-    harnesses: Option<&'a Value>,
-    row: &Value,
-    is_thread: bool,
-    session_harness: Option<&str>,
-) -> Option<&'a Value> {
-    let h = harnesses?;
-    let map = h.get("list").and_then(Value::as_object).or_else(|| h.as_object())?;
-    if map.is_empty() {
-        return None;
-    }
-    let explicit = row["harness"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| row["model"].as_str().filter(|m| m.starts_with("acp:")))
-        .unwrap_or("");
-    if let Some(e) = lookup_harness(map, explicit) {
-        return Some(e);
-    }
-    if let Some(model) = row["model"].as_str().filter(|s| !s.is_empty()) {
-        for v in map.values() {
-            if v["models"].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(model))) {
-                return Some(v);
-            }
-        }
-    }
-    let fallback = (if is_thread { h.get("thread").and_then(Value::as_str) } else { None })
-        .or_else(|| h.get("default").and_then(Value::as_str))
-        .or(session_harness)
-        .unwrap_or("");
-    lookup_harness(map, fallback).or_else(|| map.get("default")).or_else(|| map.values().next())
-}
-
-/// Resolves model and effort lists matching `harnessModels`/`harnessEfforts` in `web/util.js`.
+/// Resolves model and effort lists from the normalized v1.0 harness registry (canonical IDs, no `acp:` prefixes).
+/// Prefers `harnesses.items` with capabilities and falls back to `harnesses.list`.
 fn harness_options(
     harnesses: Option<&Value>,
     row: &Value,
@@ -114,45 +67,71 @@ fn harness_options(
 ) -> (Vec<String>, Vec<String>) {
     let default_models = || vec!["opus".into(), "sonnet".into(), "haiku".into()];
     let default_efforts = || vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()];
-
     let cur_model = row["model"].as_str().filter(|s| !s.is_empty());
-    let entry = resolve_harness_entry(harnesses, row, is_thread, session_harness);
+    let entries = harnesses.map(seimei_client::models::harness_entries).unwrap_or_default();
+    let canonical = |raw: &str| seimei_client::models::canonical_harness_id(raw);
+
+    let explicit = row["harness"].as_str().map(canonical).filter(|s| !s.is_empty());
+    let mut entry = explicit.as_ref().and_then(|id| entries.iter().find(|e| e["id"].as_str() == Some(id.as_str())));
+    if entry.is_none()
+        && let Some(id) = session_harness.map(canonical).filter(|s| !s.is_empty())
+    {
+        entry = entries.iter().find(|e| e["id"].as_str() == Some(id.as_str()));
+    }
+    if entry.is_none()
+        && let Some(model) = cur_model
+    {
+        entry = entries
+            .iter()
+            .find(|e| e["models"].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(model))));
+    }
+    if entry.is_none() {
+        let fallback = (if is_thread { harnesses.and_then(|h| h.get("thread")).and_then(Value::as_str) } else { None })
+            .or_else(|| harnesses.and_then(|h| h.get("default")).and_then(Value::as_str))
+            .map(canonical)
+            .filter(|s| !s.is_empty());
+        entry = fallback
+            .as_ref()
+            .and_then(|id| entries.iter().find(|e| e["id"].as_str() == Some(id.as_str())))
+            .or_else(|| entries.first());
+    }
 
     let models = if let Some(arr) = row["models"].as_array().filter(|a| !a.is_empty()) {
         arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
-    } else if let Some(e) = entry
-        && let Some(arr) = e["models"].as_array()
-    {
-        if arr.is_empty() {
+    } else if let Some(e) = entry {
+        let base: Vec<String> = e["models"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if base.is_empty() {
             Vec::new()
         } else {
-            let mut base: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            let mut out = base;
             if let Some(m) = cur_model
-                && !m.starts_with("acp:")
-                && !base.iter().any(|x| x == m)
+                && !out.iter().any(|x| x == m)
             {
-                base.insert(0, m.to_string());
+                out.insert(0, m.to_string());
             }
-            base
+            out
         }
     } else {
-        let mut base = default_models();
+        let mut out = default_models();
         if let Some(m) = cur_model
-            && !m.starts_with("acp:")
-            && !base.iter().any(|x| x == m)
+            && !out.iter().any(|x| x == m)
         {
-            base.insert(0, m.to_string());
+            out.insert(0, m.to_string());
         }
-        base
+        out
     };
 
-    let efforts = if row["effort_supported"].as_bool() == Some(false) || row["supports_effort"].as_bool() == Some(false)
-    {
+    let row_effort_off =
+        row["effort_supported"].as_bool() == Some(false) || row["supports_effort"].as_bool() == Some(false);
+    let efforts = if row_effort_off {
         Vec::new()
     } else if let Some(arr) = row["efforts"].as_array() {
         arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()
     } else if let Some(e) = entry {
-        let supported = e["effort"].as_bool().unwrap_or(false) || e["supports_effort"].as_bool().unwrap_or(false);
+        let supported = e["capabilities"]["effort"].as_bool().unwrap_or(true);
         if !supported {
             Vec::new()
         } else if let Some(arr) = e["efforts"].as_array().filter(|a| !a.is_empty()) {
@@ -241,7 +220,7 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
         let default_name = match &detail.kind {
             DetailKind::Worker(_) => "Shikigami",
             DetailKind::Session(_) => "Session",
-            DetailKind::Thread(_) | DetailKind::DraftThread { .. } => "Side thread",
+            DetailKind::Thread(_) | DetailKind::DraftThread { .. } => "Project",
         };
         let name = detail.meta["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(default_name).to_string();
         let role_sub = match &detail.kind {
@@ -250,7 +229,7 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                 let k = detail.meta["kind"].as_str().unwrap_or("");
                 if k.is_empty() { "Session".into() } else { format!("Session {k}") }
             }
-            DetailKind::Thread(_) | DetailKind::DraftThread { .. } => "Side thread".to_string(),
+            DetailKind::Thread(_) | DetailKind::DraftThread { .. } => "Project".to_string(),
         };
 
         // Header (`dhead`: name + role subtitle).
@@ -605,7 +584,7 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                     .child(
                         action_stack_btn(
                             "det-make-shiki",
-                            Icon::Spark,
+                            Icon::Groups,
                             "Make this a shikigami".into(),
                             ActionBtnTone::Neutral,
                             false,
@@ -640,7 +619,7 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.state.confirm = Some(ConfirmDialog {
                             headline: format!("Delete {del_name}?"),
-                            body: "Removes this side thread and its log permanently.".into(),
+                            body: "Removes this project and its log permanently.".into(),
                             confirm_label: "Delete".into(),
                             danger: true,
                             action: ConfirmAction::DeleteThread(tid_del.clone()),
@@ -759,7 +738,7 @@ pub fn render_tune_sheet(app: &SeimeiApp, kind: &DetailKind, cx: &mut Context<Se
 
     if let Some(detail) = &app.state.detail {
         let name = detail.meta["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(if is_thread {
-            "side thread"
+            "project"
         } else {
             "shikigami"
         });
@@ -854,13 +833,10 @@ pub fn render_tune_sheet(app: &SeimeiApp, kind: &DetailKind, cx: &mut Context<Se
             let dot = div()
                 .size(px(18.0))
                 .flex_none()
-                .rounded_full()
-                .border_2()
-                .border_color(if selected { t.primary } else { t.outline })
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(selected, |el| el.child(div().size(px(8.0)).rounded_full().bg(t.primary)));
+                .when(selected, |el| el.child(icon(Icon::Check, 16.0, t.primary)));
             let row = apply_stateful_group_radii(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("tune-mode-{i}"))))
@@ -1080,7 +1056,7 @@ pub fn render_rename_thread_sheet(app: &SeimeiApp, thread_id: &str, cx: &mut Con
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child("Rename side thread"))
+        .child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child("Rename project"))
         .child(field_label("Name", t))
         .child(form_field(app.thread_rename_input.clone(), 44.0, t));
 
@@ -1211,16 +1187,18 @@ mod tests {
     }
 
     #[test]
-    fn harness_options_resolves_acp_supports_effort_and_prepends_custom_model() {
+    fn harness_options_uses_v1_canonical_items_and_capabilities() {
         let h = json!({
             "default": "claude",
-            "list": {
-                "claude": { "models": ["opus", "sonnet"], "supports_effort": true },
-                "acp:codex": { "models": ["gpt-5"], "effort": false }
-            }
+            "items": [
+                {"id": "claude", "label": "Claude", "models": ["opus", "sonnet"], "efforts": ["low", "medium", "high", "xhigh", "max"],
+                 "capabilities": {"effort": true, "steer": true, "compact": true, "usage": true, "account": false, "resume": true}},
+                {"id": "acp:codex", "label": "Codex", "models": ["gpt-5"], "efforts": [],
+                 "capabilities": {"effort": false, "steer": true, "compact": false, "usage": true, "account": false, "resume": true}}
+            ]
         });
-        let row_acp = json!({ "harness": "codex", "model": "gpt-5" });
-        let (m, e) = harness_options(Some(&h), &row_acp, false, None);
+        let row_codex = json!({ "harness": "codex", "model": "gpt-5" });
+        let (m, e) = harness_options(Some(&h), &row_codex, false, None);
         assert_eq!(m, vec!["gpt-5"]);
         assert!(e.is_empty());
 
@@ -1228,6 +1206,12 @@ mod tests {
         let (m2, e2) = harness_options(Some(&h), &row_custom, true, None);
         assert_eq!(m2, vec!["haiku", "opus", "sonnet"]);
         assert_eq!(e2.len(), 5);
+
+        let list_fallback =
+            json!({"default": "claude", "list": [{"id": "claude", "models": ["opus"], "efforts": ["low"]}]});
+        let (m3, e3) = harness_options(Some(&list_fallback), &json!({"harness": "acp:claude"}), false, None);
+        assert_eq!(m3, vec!["opus"]);
+        assert_eq!(e3, vec!["low"]);
     }
 
     #[test]

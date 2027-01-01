@@ -1,5 +1,7 @@
 //! Material 3 Expressive springs, easing curves, and OS reduced-motion detection calibrated to web/style.css.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,6 +11,34 @@ use gpui::{Animation, Motion, SpringDescription, millis, spring};
 static REDUCED_MOTION_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static REDUCED_MOTION_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static OS_REDUCED_MOTION: OnceLock<bool> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REDUCED_MOTION: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Scoped thread-local override for reduced-motion detection in tests.
+/// Isolates motion-dependent tests from host OS settings (such as Windows Server CI) and parallel test threads.
+#[cfg(test)]
+pub(crate) struct TestReducedMotionGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl TestReducedMotionGuard {
+    pub(crate) fn new(reduced: bool) -> Self {
+        let prev = TEST_REDUCED_MOTION.with(|slot| slot.replace(Some(reduced)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestReducedMotionGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        TEST_REDUCED_MOTION.with(|slot| slot.set(prev));
+    }
+}
 
 /// Exact 17-point M3E `--spring` table from web/style.css.
 const SPRING_STANDARD_17: [f32; 17] =
@@ -190,6 +220,10 @@ fn parse_ini_key<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// Initializes process-wide reduced-motion state from `--freeze-motion` and OS preferences.
 pub fn init_reduced_motion(freeze_motion: bool) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_REDUCED_MOTION.with(Cell::get) {
+        return forced;
+    }
     let reduced = freeze_motion || detect_prefers_reduced_motion();
     REDUCED_MOTION_OVERRIDE.store(reduced, Ordering::Relaxed);
     REDUCED_MOTION_INITIALIZED.store(true, Ordering::Relaxed);
@@ -198,6 +232,10 @@ pub fn init_reduced_motion(freeze_motion: bool) -> bool {
 
 /// Returns true when animations should be suppressed (either `--freeze-motion` or OS reduced-motion).
 pub fn is_reduced_motion() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_REDUCED_MOTION.with(Cell::get) {
+        return forced;
+    }
     if REDUCED_MOTION_INITIALIZED.load(Ordering::Relaxed) {
         REDUCED_MOTION_OVERRIDE.load(Ordering::Relaxed)
     } else {
@@ -332,6 +370,24 @@ mod tests {
     #[test]
     fn effective_reduced_motion_respects_freeze_flag() {
         assert!(effective_reduced_motion(true));
+    }
+
+    #[test]
+    fn test_reduced_motion_guard_isolates_thread_and_restores_on_drop() {
+        let before = TEST_REDUCED_MOTION.with(Cell::get);
+        {
+            let _off = TestReducedMotionGuard::new(false);
+            assert!(!is_reduced_motion());
+            assert!(!init_reduced_motion(true));
+            assert!(!effective_reduced_motion(false));
+            {
+                let _on = TestReducedMotionGuard::new(true);
+                assert!(is_reduced_motion());
+                assert!(init_reduced_motion(false));
+            }
+            assert!(!is_reduced_motion());
+        }
+        assert_eq!(TEST_REDUCED_MOTION.with(Cell::get), before);
     }
 
     #[test]

@@ -11,9 +11,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::api::SeimeiClient;
 use crate::format::now_ms;
-use crate::models::{
-    DispatcherState, EventRecord, StreamEvent, StreamStatus, ThemeSeedRecord, WorkerInfo, quick_stream_re,
-};
+use crate::models::{DispatcherState, EventRecord, StreamEvent, StreamStatus, ThemeSeedRecord, WorkerInfo};
 
 /// Server pings every 15s; 40s of silence marks the connection away and reconnects.
 const SILENT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -84,10 +82,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         "state" => serde_json::from_value::<DispatcherState>(v).ok().map(StreamEvent::State),
         "delta" => {
             let stream = v["stream"].as_str().unwrap_or("main").to_string();
-            let re = v["re"]
-                .as_u64()
-                .or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()))
-                .or_else(|| quick_stream_re(&stream));
+            let re = v["re"].as_u64().or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()));
             Some(StreamEvent::Delta {
                 text: v["text"].as_str().unwrap_or_default().to_string(),
                 lane: v["lane"].as_str().map(String::from),
@@ -110,6 +105,15 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         "sessions" => Some(StreamEvent::Sessions(decode_list(&v))),
         "threads" => Some(StreamEvent::Threads(v)),
         "tasks" => Some(StreamEvent::Tasks(v)),
+        "panels" => {
+            let panels = v["panels"]
+                .as_array()
+                .map(|a| {
+                    a.iter().filter_map(|p| serde_json::from_value::<crate::models::Panel>(p.clone()).ok()).collect()
+                })
+                .unwrap_or_default();
+            Some(StreamEvent::Panels(panels))
+        }
         "usage" => Some(StreamEvent::Usage(v)),
         "theme" => serde_json::from_value::<ThemeSeedRecord>(v).ok().map(StreamEvent::Theme),
         "notify" => Some(StreamEvent::Notify {
@@ -129,8 +133,14 @@ pub async fn run_stream_full(
     wake: Arc<Notify>,
     last_error: Option<Arc<Mutex<Option<String>>>>,
 ) {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::HeaderName::from_static("x-seimei-client"),
+        reqwest::header::HeaderValue::from_static("desktop"),
+    );
     let http = reqwest::Client::builder()
         .user_agent(crate::device::AGENT)
+        .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("sse reqwest client builds");
@@ -152,7 +162,7 @@ pub async fn run_stream_full(
             return;
         }
         let after = last_id.load(Ordering::Acquire);
-        let url = client.url(&format!("api/stream?after={after}"));
+        let url = client.url(&format!("api/stream?after={after}&ping=45&cap=250"));
         let hdr = match client.auth().auth_header().await {
             Ok(h) => h,
             Err(crate::device::Error::Unpaired) => {
@@ -284,7 +294,6 @@ mod tests {
 
     use super::*;
     use crate::auth::AuthMode;
-    use crate::models::is_quick_stream;
 
     #[test]
     fn parses_sse_variants() {
@@ -301,29 +310,6 @@ mod tests {
         assert!(matches!(state, StreamEvent::State(s) if s.connected && s.busy));
         let wdelta = parse_sse_payload(r#"{"type":"w_delta","worker":"abc","text":"tok"}"#).unwrap();
         assert!(matches!(wdelta, StreamEvent::WorkerDelta { worker, text } if worker == "abc" && text == "tok"));
-    }
-
-    #[test]
-    fn parses_quick_stream_delta_with_re_and_lane() {
-        let q = parse_sse_payload(r#"{"type":"delta","text":"fast","stream":"q:42","lane":"c"}"#).unwrap();
-        match q {
-            StreamEvent::Delta { text, lane, stream, re } => {
-                assert_eq!(text, "fast");
-                assert_eq!(lane.as_deref(), Some("c"));
-                assert_eq!(stream, "q:42");
-                assert!(is_quick_stream(&stream));
-                assert_eq!(re, Some(42));
-            }
-            other => panic!("expected Delta, got {other:?}"),
-        }
-
-        let explicit_re =
-            parse_sse_payload(r#"{"type":"delta","text":"traj","stream":"q:99","lane":"t","re":77}"#).unwrap();
-        assert!(matches!(
-            explicit_re,
-            StreamEvent::Delta { lane, stream, re, .. }
-                if lane.as_deref() == Some("t") && stream == "q:99" && re == Some(77)
-        ));
     }
 
     #[test]
@@ -416,9 +402,9 @@ mod tests {
         drop(rx);
         task.abort();
         let (req1, req2) = srv.await.unwrap();
-        assert!(req1.starts_with("GET /api/stream?after=42 HTTP/1.1"), "req1: {req1}");
+        assert!(req1.starts_with("GET /api/stream?after=42&ping=45&cap=250 HTTP/1.1"), "req1: {req1}");
         assert!(req1.to_ascii_lowercase().contains("last-event-id: 42\r\n"), "req1: {req1}");
-        assert!(req2.starts_with("GET /api/stream?after=42 HTTP/1.1"), "req2: {req2}");
+        assert!(req2.starts_with("GET /api/stream?after=42&ping=45&cap=250 HTTP/1.1"), "req2: {req2}");
     }
 
     #[test]

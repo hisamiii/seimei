@@ -24,7 +24,7 @@ use seimei_client::auth::AuthMode;
 use seimei_client::cache::{self, UiPrefs};
 use seimei_client::device::{self, Session};
 use seimei_client::format::now_ms;
-use seimei_client::models::{EventRecord, LiveStream, StreamEvent, StreamStatus, is_quick_stream};
+use seimei_client::models::{EventRecord, LiveStream, StreamEvent, StreamStatus};
 use serde_json::Value;
 
 use crate::components::input::TextInput;
@@ -117,7 +117,7 @@ pub fn prewarm_paired_session(data_dir: &std::path::Path) {
             let (me, tasks, watches, usage, asr, voice) = tokio::join!(
                 client_meta.me(),
                 client_meta.tasks(),
-                client_meta.watches(),
+                client_meta.watches_or_panels(),
                 client_meta.usage(),
                 client_meta.asr_status(),
                 client_meta.voice_status(),
@@ -159,6 +159,20 @@ impl Render for ActiveScreenView {
             return div().flex_1().min_h_0();
         };
         app.update(cx, |app, app_cx| views::render_active_screen(app, window, app_cx))
+    }
+}
+
+/// Retained full-screen detail overlay view isolated from sidebar animations and active-screen repaints.
+struct DetailOverlayView {
+    app: WeakEntity<SeimeiApp>,
+}
+
+impl Render for DetailOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().absolute().inset_0();
+        };
+        app.update(cx, |app, app_cx| views::render_detail_overlay(app, window, app_cx))
     }
 }
 
@@ -219,7 +233,9 @@ pub struct SeimeiApp {
     pub page_scroll: ScrollHandle,
     rail_view: Entity<RailView>,
     screen_view: Entity<ActiveScreenView>,
+    detail_overlay_view: Entity<DetailOverlayView>,
     scroll_pump_view: Entity<ScrollPumpView>,
+    pub image_cache: Entity<crate::memory::LruImageCache>,
 
     pub login_server_input: Entity<TextInput>,
     pub login_password_input: Entity<TextInput>,
@@ -311,7 +327,12 @@ impl SeimeiApp {
         let weak_shiki_task = weak.clone();
         let weak_tasks_arch = weak.clone();
 
-        let initial_server = cfg.server.clone().or_else(|| prefs.last_server.clone());
+        let saved_session = cache::load_saved_session(&data_dir);
+        let initial_server = cfg
+            .server
+            .clone()
+            .or_else(|| saved_session.as_ref().map(|s| s.server.clone()))
+            .or_else(|| prefs.last_server.clone());
         let login_server_input = cx.new(|cx| {
             let mut i = TextInput::new("https://seimei.example", cx).on_submit(move |_, window, cx| {
                 let _ = weak_srv.update(cx, |app, cx| match app.state.auth_mode {
@@ -461,7 +482,14 @@ impl SeimeiApp {
         });
 
         let mut state = UiState {
-            tasks_view_all: cfg.tasks_view_all || prefs.tasks_view == "all",
+            tasks_view: if cfg.tasks_view_all || prefs.tasks_view == "all" {
+                "all".into()
+            } else if prefs.tasks_view == "watches" {
+                "watches".into()
+            } else {
+                "now".into()
+            },
+            search_mode: "messages".into(),
             drawer_open: cfg.open_drawer,
             open_projects: prefs.open_projects.iter().cloned().collect(),
             usage_harness: prefs.usage_harness.clone().unwrap_or_default(),
@@ -507,6 +535,7 @@ impl SeimeiApp {
         let initial_w: f32 = window.viewport_size().width.into();
         let rail_view = cx.new(|_| RailView { app: weak.clone() });
         let screen_view = cx.new(|_| ActiveScreenView { app: weak.clone() });
+        let detail_overlay_view = cx.new(|_| DetailOverlayView { app: weak.clone() });
         let scroll_pump_view = cx.new(|cx| {
             crate::smooth_scroll::register_pump(cx.entity_id());
             ScrollPumpView { app: weak.clone() }
@@ -538,7 +567,9 @@ impl SeimeiApp {
             page_scroll: ScrollHandle::new(),
             rail_view,
             screen_view,
+            detail_overlay_view,
             scroll_pump_view,
+            image_cache: crate::memory::LruImageCache::new(cx),
             login_server_input,
             login_password_input,
             login_code_input,
@@ -583,7 +614,7 @@ impl SeimeiApp {
             app.state.auth_error = Some(note);
         }
 
-        // Boot connection: CLI --server takes precedence, else saved device pairing.
+        // Boot connection: CLI --server takes precedence, then saved device pairing, then saved password session.
         if let Some(server) = cfg.server {
             if let Some(pw) = cfg.password {
                 app.state.auth_busy = true;
@@ -593,10 +624,12 @@ impl SeimeiApp {
                 });
                 app.spawn_bg(rx, cx, move |app, res, cx| match res {
                     Ok(client) => {
+                        app.auth_gen = app.auth_gen.wrapping_add(1);
                         app.state.authenticated = true;
                         app.state.auth_busy = false;
                         app.client = Some(client.clone());
                         app.remember_last_server(&server_save);
+                        app.persist_session(&client);
                         app.load_initial_after_auth(client, cx);
                     }
                     Err(e) => {
@@ -607,7 +640,13 @@ impl SeimeiApp {
                 });
             } else {
                 app.remember_last_server(&server);
-                let client = SeimeiClient::new(server, AuthMode::none());
+                let auth = saved_session
+                    .as_ref()
+                    .filter(|s| s.server == server)
+                    .and_then(|s| s.cookie.clone())
+                    .map(AuthMode::cookie)
+                    .unwrap_or_else(AuthMode::none);
+                let client = SeimeiClient::new(server, auth);
                 app.attach_client(client, None, window, cx);
             }
         } else if let Some(pre) = take_startup_prefetch() {
@@ -625,6 +664,11 @@ impl SeimeiApp {
             let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
             let client = SeimeiClient::new(base, AuthMode::device(session.clone()));
             app.attach_client(client, Some(session), window, cx);
+        } else if let Some(saved) = saved_session {
+            app.remember_last_server(&saved.server);
+            let auth = saved.cookie.map(AuthMode::cookie).unwrap_or_else(AuthMode::none);
+            let client = SeimeiClient::new(saved.server, auth);
+            app.attach_client(client, None, window, cx);
         } else {
             app.state.connecting = false;
         }
@@ -640,6 +684,12 @@ impl SeimeiApp {
         }
         self.prefs.last_server = Some(trimmed.to_string());
         self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
+    }
+
+    /// Saves the active server URL and optional session cookie (never a password) in `data_dir`.
+    pub(crate) fn persist_session(&self, client: &SeimeiClient) {
+        let session = cache::SavedSession { server: client.base().to_string(), cookie: client.auth().cookie_value() };
+        let _ = cache::save_session(&self.data_dir, &session);
     }
 
     /// Wakes a sleeping SSE reconnect loop immediately (for `"Try now"` buttons or manual retry).
@@ -871,10 +921,19 @@ impl SeimeiApp {
             self.host.stop_tasks();
         }
 
+        if self.login_server_input.read(cx).value().trim().is_empty()
+            && let Some(server) =
+                self.client.as_ref().map(|c| c.base().to_string()).or_else(|| self.prefs.last_server.clone())
+        {
+            self.login_server_input.update(cx, |i, cx| i.set_value(server, cx));
+        }
+
         self.client = None;
         self.device_session = None;
+        cache::clear_saved_session(&self.data_dir);
         cache::clear_cached_chat(&self.data_dir);
         cache::clear_cached_pages(&self.data_dir);
+        views::login::request_password_refocus();
         self.media = MediaMap::default();
         self.media_inflight.clear();
         self.last_id_atomic.store(0, Ordering::SeqCst);
@@ -892,7 +951,6 @@ impl SeimeiApp {
         self.state.events_rev = self.state.events_rev.wrapping_add(1);
         self.state.last_id = 0;
         self.state.live_main.clear();
-        self.state.live_quick.clear();
         self.state.live_streams.clear();
         self.state.pending_messages.clear();
         self.state.approval_outcomes.clear();
@@ -1051,6 +1109,7 @@ impl SeimeiApp {
 
     fn bootstrap_session_attempt(&mut self, client: SeimeiClient, attempt: u32, cx: &mut Context<Self>) {
         self.state.connecting = true;
+        let auth_gen_at_start = self.auth_gen;
         let cached_last = self.state.last_id;
         let client_done = client.clone();
         // Critical path: fetch history first so the chat renders in one round-trip without waiting on secondary tabs.
@@ -1070,6 +1129,9 @@ impl SeimeiApp {
         });
 
         self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.auth_gen != auth_gen_at_start {
+                return;
+            }
             app.finish_bootstrap_history(res, client_done, attempt, None, cx);
         });
     }
@@ -1167,7 +1229,7 @@ impl SeimeiApp {
                 self.state.stream_error = None;
                 if self.state.chat_pinned {
                     self.scroll_chat_to_bottom_soon(cx);
-                    self.traj_scroll.scroll_to_bottom();
+                    crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
                 }
                 if self.stream_abort.is_none() {
                     self.start_sse_pump(cx);
@@ -1183,11 +1245,15 @@ impl SeimeiApp {
                 cx.notify();
 
                 // Secondary metadata runs concurrently in one parallel batch so it never blocks first chat render.
+                let auth_gen_at_start = self.auth_gen;
                 if let Some(mut rx) = prefetched_meta {
                     match rx.try_recv() {
                         Ok(Ok(meta)) => self.apply_bootstrap_metadata(meta, cx),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                             self.spawn_bg(rx, cx, move |app, res, cx| {
+                                if app.auth_gen != auth_gen_at_start {
+                                    return;
+                                }
                                 if let Ok(meta) = res {
                                     app.apply_bootstrap_metadata(meta, cx);
                                     cx.notify();
@@ -1201,7 +1267,7 @@ impl SeimeiApp {
                         let (me, tasks, watches, usage, asr, voice) = tokio::join!(
                             client_meta.me(),
                             client_meta.tasks(),
-                            client_meta.watches(),
+                            client_meta.watches_or_panels(),
                             client_meta.usage(),
                             client_meta.asr_status(),
                             client_meta.voice_status(),
@@ -1209,6 +1275,9 @@ impl SeimeiApp {
                         Ok((me.ok(), tasks.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
                     });
                     self.spawn_bg(meta_rx, cx, move |app, res, cx| {
+                        if app.auth_gen != auth_gen_at_start {
+                            return;
+                        }
                         if let Ok(meta) = res {
                             app.apply_bootstrap_metadata(meta, cx);
                             cx.notify();
@@ -1254,6 +1323,7 @@ impl SeimeiApp {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
+        let auth_gen_at_start = self.auth_gen;
         let (mut rx, abort, _wake) = self.runtime.start_stream_with_wake(client, self.last_id_atomic.clone());
         self.stream_abort = Some(abort);
         self._stream_pump = Some(cx.spawn(async move |weak, cx| {
@@ -1263,12 +1333,19 @@ impl SeimeiApp {
                     batch.push(more);
                 }
                 let alive = weak.update(cx, |app, cx| {
+                    if app.auth_gen != auth_gen_at_start {
+                        return false;
+                    }
                     for ev in batch {
+                        if app.auth_gen != auth_gen_at_start {
+                            return false;
+                        }
                         app.handle_stream_event(ev, cx);
                     }
                     cx.notify();
+                    true
                 });
-                if alive.is_err() {
+                if !alive.unwrap_or(false) {
                     break;
                 }
             }
@@ -1324,38 +1401,16 @@ impl SeimeiApp {
                 self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
             }
             StreamEvent::State(s) => {
-                let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+                let was_busy = self.state.session.busy;
                 if !s.busy {
                     self.state.live_main.clear();
                     self.state.live_streams.retain(|(k, _)| k != "main");
-                }
-                if s.quick_busy == 0 {
-                    self.state.live_quick.clear();
-                    self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
                 }
                 self.state.session = s;
                 self.on_chat_state_updated(was_busy, cx);
             }
             StreamEvent::Delta { text, lane, stream, re } => {
-                let is_traj_delta = lane.as_deref() == Some("t");
-                let key = if stream.is_empty() { "main".to_string() } else { stream };
-                if is_quick_stream(&key) {
-                    self.state.live_quick.push_str(&text);
-                } else {
-                    self.state.live_main.push_str(&text);
-                }
-                if let Some((_, entry)) = self.state.live_streams.iter_mut().find(|(k, _)| k == &key) {
-                    entry.text.push_str(&text);
-                    if lane.is_some() {
-                        entry.lane = lane;
-                    }
-                    if re.is_some() {
-                        entry.re = re;
-                    }
-                } else {
-                    self.state.live_streams.push((key, LiveStream { text, lane, re }));
-                }
-                self.on_chat_delta_received(is_traj_delta);
+                self.push_active_live_delta(text, lane, stream, re);
             }
             StreamEvent::Workers { list, .. } => {
                 if let Some(detail) = &mut self.state.detail
@@ -1402,6 +1457,12 @@ impl SeimeiApp {
             StreamEvent::Tasks(v) => {
                 self.apply_tasks_snapshot(v, cx);
             }
+            StreamEvent::Panels(panels) => {
+                if panels.iter().any(|p| p.id == "watches") {
+                    self.state.watches = seimei_client::models::watches_from_panels(&panels);
+                }
+                cx.notify();
+            }
             StreamEvent::Usage(v) => {
                 self.state.usage = Some(v);
             }
@@ -1444,10 +1505,13 @@ impl SeimeiApp {
                     self.state.stream_error = None;
                     if was_connecting && self.state.chat_pinned {
                         self.scroll_chat_to_bottom_soon(cx);
-                        self.traj_scroll.scroll_to_bottom();
+                        crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
                     }
                     if was_offline {
                         self.on_stream_reconnected(cx);
+                    } else {
+                        // Opening /api/stream resets server-side view and focus, so re-send current presence.
+                        self.update_presence(None);
                     }
                 }
                 StreamStatus::Away { since_ms } => {
@@ -1466,7 +1530,6 @@ impl SeimeiApp {
                 self.state.events.clear();
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
                 self.state.live_main.clear();
-                self.state.live_quick.clear();
                 self.state.live_streams.clear();
                 self.state.unread = 0;
                 self.state.chat_has_more = true;
@@ -1499,25 +1562,50 @@ impl SeimeiApp {
             });
         }
         self.refresh_open_detail_incremental(cx);
+        if let Some(c) = self.client.clone() {
+            let rx = self.runtime.dispatch(async move { c.state_snapshot().await.map_err(|e| e.to_string()) });
+            self.spawn_bg(rx, cx, |app, res, cx| {
+                if let Ok(v) = res {
+                    if v["harnesses"].is_object() {
+                        app.state.harnesses = Some(v["harnesses"].clone());
+                    }
+                    if let Some(arr) = v["panels"].as_array() {
+                        let panels: Vec<seimei_client::models::Panel> =
+                            arr.iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+                        if panels.iter().any(|p| p.id == "watches") {
+                            app.state.watches = seimei_client::models::watches_from_panels(&panels);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        }
     }
 
-    fn clear_matching_live_stream(&mut self, rec: &EventRecord) {
-        let is_quick = rec.quick || rec.parallel || rec.mode.as_deref() == Some("parallel");
-        if is_quick {
-            let re = rec.quote_id.or_else(|| rec.u64_field("re"));
-            if let Some(re_id) = re {
-                let target_key = format!("q:{re_id}");
-                self.state.live_streams.retain(|(k, ls)| k != &target_key && ls.re != Some(re_id));
-            } else {
-                self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
+    fn push_active_live_delta(&mut self, text: String, lane: Option<String>, stream: String, re: Option<u64>) {
+        let is_traj_delta = lane.as_deref() == Some("t");
+        let key = if stream.is_empty() { "main".to_string() } else { stream };
+        if key != "main" {
+            return;
+        }
+        self.state.live_main.push_str(&text);
+        if let Some((_, entry)) = self.state.live_streams.iter_mut().find(|(k, _)| k == &key) {
+            entry.text.push_str(&text);
+            if lane.is_some() {
+                entry.lane = lane;
             }
-            if !self.state.live_streams.iter().any(|(k, _)| is_quick_stream(k)) {
-                self.state.live_quick.clear();
+            if re.is_some() {
+                entry.re = re;
             }
         } else {
-            self.state.live_streams.retain(|(k, _)| k != "main");
-            self.state.live_main.clear();
+            self.state.live_streams.push((key, LiveStream { text, lane, re }));
         }
+        self.on_chat_delta_received(is_traj_delta);
+    }
+
+    fn clear_matching_live_stream(&mut self, _rec: &EventRecord) {
+        self.state.live_streams.retain(|(k, _)| k != "main");
+        self.state.live_main.clear();
     }
 
     // ---------- navigation, presence & media ----------
@@ -1658,8 +1746,12 @@ impl SeimeiApp {
                     if changed {
                         if app.state.tab == Tab::Chat && app.state.detail.is_none() && app.state.chat_pinned {
                             match app.state.lane {
-                                ChatLane::Chat => app.chat_scroll.scroll_to_bottom(),
-                                ChatLane::Trajectory => app.traj_scroll.scroll_to_bottom(),
+                                ChatLane::Chat => {
+                                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
+                                }
+                                ChatLane::Trajectory => {
+                                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll);
+                                }
                                 ChatLane::Tasks => {}
                             }
                         }
@@ -1705,16 +1797,21 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         match action {
             ConfirmAction::Logout => {
+                // Remove the saved cookie before the network call so quitting mid-logout still clears it.
+                cache::clear_saved_session(&self.data_dir);
                 let paired = self.device_session.is_some();
                 if paired {
                     self.handle_auth_loss(None, true, cx);
                 } else {
+                    let auth_gen_at_start = self.auth_gen;
                     let rx = self.runtime.dispatch(async move {
                         let _ = c.logout().await;
                         Ok(())
                     });
-                    self.spawn_bg(rx, cx, |app, _, cx| {
-                        app.handle_auth_loss(None, false, cx);
+                    self.spawn_bg(rx, cx, move |app, _, cx| {
+                        if app.auth_gen == auth_gen_at_start {
+                            app.handle_auth_loss(None, false, cx);
+                        }
                     });
                 }
             }
@@ -1809,7 +1906,21 @@ impl SeimeiApp {
         cx.notify();
     }
 
+    fn handle_root_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Copy non-input selections even inside overlays that stop key propagation in bubble phase.
+        if crate::components::markdown::is_copy_shortcut(ev)
+            && !self.is_editable_focused(window, cx)
+            && crate::components::markdown::copy_active_selection(cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::components::markdown::is_copy_shortcut(ev) && crate::components::markdown::copy_active_selection(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.handle_chat_slash_key(ev, window, cx) {
             return;
         }
@@ -1823,6 +1934,11 @@ impl SeimeiApp {
                 || self.state.agent_row_menu.take().is_some()
                 || self.state.detail.as_mut().and_then(|d| d.detail_context_menu.take()).is_some()
             {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if crate::components::markdown::clear_active_selection() {
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1902,10 +2018,22 @@ impl SeimeiApp {
         self.state.scrolled =
             header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
     }
+    pub(crate) fn clear_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.stream_abort.take() {
+            h.abort();
+        }
+        if let Some(client) = self.client.clone() {
+            self.runtime.report_presence(client, "hidden", false);
+        }
+        self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
+        self.media_inflight.clear();
+        crate::memory::clear_window_caches(window, cx);
+    }
 }
 
 impl Render for SeimeiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::memory::drain_dropped_render_images(window, cx);
         if crate::smooth_scroll::has_active() {
             crate::smooth_scroll::wake_pump(cx);
         }
@@ -1954,6 +2082,8 @@ impl Render for SeimeiApp {
         );
         self.overlay_focus.sync(overlay_layer, &self.root_focus, window, cx);
 
+        crate::components::markdown::set_root_focus(self.root_focus.clone());
+
         let mut root = div()
             .id("seimei-root")
             .relative()
@@ -1963,10 +2093,13 @@ impl Render for SeimeiApp {
             .font(sans_font())
             .text_size(px(14.0))
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::handle_root_capture_key_down))
             .on_key_down(cx.listener(Self::handle_root_key_down));
 
         if !self.state.authenticated {
-            return root.child(views::login::render_login_with_window(self, window, cx));
+            return gpui::image_cache(self.image_cache.clone())
+                .size_full()
+                .child(root.child(views::login::render_login_with_window(self, window, cx)));
         }
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
@@ -1981,18 +2114,21 @@ impl Render for SeimeiApp {
             .flex()
             .flex_col()
             .bg(theme.surface)
-            .child(header::render_header_responsive(self, viewport, cx))
-            .when(self.state.tab == Tab::Chat, |el| el.child(header::render_lane_tabs_responsive(self, viewport, cx)))
-            .child(self.screen_view.clone())
-            .when(voice_call_active && !chat_shows_callbar && self.state.detail.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .mx(px(if wide_margins { 24.0 } else { 0.0 }))
-                        .child(views::chat::render_voice_callbar(self, cx)),
+            // Omit occluded header and active screen while the full-screen detail overlay covers the pane.
+            .when(self.state.detail.is_none(), |el| {
+                el.child(header::render_header_responsive(self, viewport, cx)).child(self.screen_view.clone()).when(
+                    voice_call_active && !chat_shows_callbar,
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .mx(px(if wide_margins { 24.0 } else { 0.0 }))
+                                .child(views::chat::render_voice_callbar(self, cx)),
+                        )
+                    },
                 )
             })
-            .when(self.state.detail.is_some(), |el| el.child(views::render_detail_overlay(self, window, cx)))
+            .when(self.state.detail.is_some(), |el| el.child(self.detail_overlay_view.clone()))
             .when(voice_call_active && self.state.detail.is_some(), |el| {
                 el.child(
                     div()
@@ -2131,7 +2267,7 @@ impl Render for SeimeiApp {
             ));
         }
 
-        root.child(crate::smooth_scroll::capture_layer())
+        gpui::image_cache(self.image_cache.clone()).size_full().child(root.child(crate::smooth_scroll::capture_layer()))
     }
 }
 
@@ -2153,6 +2289,12 @@ pub fn local_image_api_path(path: &str) -> String {
     format!("api/local?raw=1&path={enc}")
 }
 
+/// Local image URL with `?w=thumb`, matching `/api/files/{f}?w=thumb` for chat images.
+pub fn local_image_thumb_api_path(path: &str) -> String {
+    let enc: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+    format!("api/local?raw=1&w=thumb&path={enc}")
+}
+
 fn media_cache_filename(key: &str) -> String {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
@@ -2170,7 +2312,7 @@ fn collect_inline_local_images(inlines: &[seimei_client::markdown::Inline], out:
     use seimei_client::markdown::Inline;
     for item in inlines {
         match item {
-            Inline::LocalImage { path, .. } if !path.is_empty() => out.push(local_image_api_path(path)),
+            Inline::LocalImage { path, .. } if !path.is_empty() => out.push(local_image_thumb_api_path(path)),
             Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => collect_inline_local_images(v, out),
             _ => {}
         }
@@ -2244,6 +2386,8 @@ mod tests {
 
     use super::*;
     use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog, DetailKind, DetailPageState};
+
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn random_keyboard_inputs_and_scrolling_across_screens_never_panic() {
@@ -2448,6 +2592,8 @@ mod tests {
 
     #[test]
     fn live_motion_stop_turn_and_copy_paste_never_panic() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-crashtest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -2706,5 +2852,1033 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn smooth_scroll_does_not_double_step_or_rubber_band_in_virtualized_chat() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
+        crate::smooth_scroll::clear_caches();
+        crate::views::chat::clear_caches();
+        let clock = crate::smooth_scroll::TestClockGuard::new();
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-scroll-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            for i in 1..=70u64 {
+                let body = if i % 2 == 0 {
+                    format!(
+                        "## Section {i}\n\n{}\n\n```rust\n{}\n```",
+                        "Detailed assistant output line. ".repeat(20),
+                        "let x = 42;\n".repeat(10),
+                    )
+                } else {
+                    format!("User message {i}")
+                };
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": if i % 2 == 0 { "assistant" } else { "user" },
+                    "text": body
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            app.state.events_rev = 1;
+            app.chat_scroll.scroll_to_bottom();
+            app
+        });
+
+        win.draw();
+        win.draw();
+        let initial_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        assert!(initial_off_y < -500.0, "expected chat to start scrolled to bottom, got {initial_off_y}");
+
+        // First wheel notch advances one smooth ~1/60s step on the wheel frame without double-stepping.
+        win.simulate_event(ScrollWheelEvent {
+            position: point(px(600.0), px(400.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        let off_after_ev1: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let step1 = off_after_ev1 - initial_off_y;
+        assert!(
+            step1 > 20.0 && step1 < 55.0,
+            "first wheel frame should advance one smooth step without double-stepping: step1={step1}"
+        );
+        // Immediate second wheel notch must not take an extra 1/60s jump before real frame time elapses.
+        win.simulate_event(ScrollWheelEvent {
+            position: point(px(600.0), px(400.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        let off_after_ev2: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let step2 = off_after_ev2 - off_after_ev1;
+        assert!(
+            (0.0..120.0).contains(&step2),
+            "rapid second wheel event should advance one smooth step without teleporting: step2={step2}"
+        );
+
+        // Incoming streaming delta during an upward glide must unpin instead of yanking back to bottom.
+        win.update(|app, _, _| {
+            app.on_chat_delta_received(false);
+            assert!(!app.state.chat_pinned, "streaming delta must not re-pin during upward scroll");
+        });
+
+        // Draw frames until the upward glide settles and verify distance from bottom increased cleanly.
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        assert!(!crate::smooth_scroll::has_active(), "expected upward glide to settle within 40 frames");
+        let (max_after, off_after) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!(
+            max_after + off_after > 200.0,
+            "expected chat to remain scrolled well above bottom after upward glide, max={max_after} off={off_after}"
+        );
+
+        // Programmatic animate_to_bottom must wake the pump and reach the bottom from idle.
+        win.draw();
+        win.update(|app, _, _| {
+            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
+        });
+        assert!(crate::smooth_scroll::has_active());
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (max_end, off_end) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!(
+            (max_end + off_end).abs() <= 2.0,
+            "expected animate_to_bottom to settle at bottom, max={max_end} off={off_end}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drag_select_and_ctrl_c_copy_works_in_chat_and_detail_views() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-copytest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 1,
+                    "t": 1700000001.0,
+                    "type": "user",
+                    "text": "User selectable message alpha beta"
+                }))
+                .unwrap(),
+            );
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 2,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "Assistant paragraph hello world\n\n```rust\nlet answer = 42;\n```"
+                }))
+                .unwrap(),
+            );
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 3,
+                    "t": 1700000003.0,
+                    "type": "approval",
+                    "aid": "a-copy-1",
+                    "action": "command",
+                    "title": "Run check",
+                    "detail": "cargo test --workspace"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 1;
+            app
+        });
+
+        let drag_and_copy = |win: &mut gpui::TestAppWindow<SeimeiApp>,
+                             key: &str,
+                             focus_composer: bool,
+                             shortcut: &str|
+         -> String {
+            win.draw();
+            let bounds = crate::components::markdown::test_text_bounds(key)
+                .unwrap_or_else(|| panic!("expected selectable text bounds for key '{key}'"));
+            assert!(bounds.size.width > px(10.0) && bounds.size.height > px(10.0));
+            let start = point(bounds.origin.x + px(4.0), bounds.origin.y + px(8.0));
+            let end = point(bounds.origin.x + bounds.size.width.min(px(160.0)), bounds.origin.y + px(8.0));
+
+            win.update(|app, window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                if focus_composer {
+                    let fh = app.composer_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                } else {
+                    window.focus(&app.root_focus, cx);
+                }
+            });
+            win.draw();
+
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: start,
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: start,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: end,
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: end,
+                modifiers: Default::default(),
+                click_count: 1,
+            });
+            win.draw();
+
+            let (owner, selected) = crate::components::markdown::test_active_selection()
+                .unwrap_or_else(|| panic!("expected non-empty selection for key '{key}'"));
+            assert_eq!(owner, key);
+            assert!(!selected.is_empty(), "selection text must be non-empty for '{key}'");
+
+            // Mouse-down in selectable text must move focus out of the composer to root_focus.
+            let root_focused = win.update(|app, window, _| app.root_focus.is_focused(window));
+            assert!(root_focused, "drag selection should blur composer to root_focus for '{key}'");
+
+            if focus_composer {
+                win.update(|app, window, cx| {
+                    let fh = app.composer_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                });
+                win.draw();
+            }
+
+            win.simulate_keystroke(shortcut);
+            let clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
+            assert_eq!(
+                clip, selected,
+                "{shortcut} failed for key '{key}' (focus_composer={focus_composer}): selected={selected:?}, clip={clip:?}"
+            );
+            clip
+        };
+
+        // Assistant paragraph (unfocused + focused composer + ctrl-shift-c).
+        let a_unfocused = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-c");
+        assert!(a_unfocused.contains("Assistant"), "unexpected assistant slice: {a_unfocused:?}");
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(2)), "drag selection must not toggle message timestamp");
+        let a_focused = drag_and_copy(&mut win, "ev-2-b0", true, "ctrl-c");
+        assert_eq!(a_focused, a_unfocused);
+        let a_shift = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-shift-c");
+        assert_eq!(a_shift, a_unfocused);
+
+        // Code block (unfocused + focused composer).
+        let c_unfocused = drag_and_copy(&mut win, "code-txt-ev-2-b1", false, "ctrl-c");
+        assert!(
+            c_unfocused.contains("answer") || c_unfocused.contains("let"),
+            "unexpected code slice: {c_unfocused:?}"
+        );
+        let c_focused = drag_and_copy(&mut win, "code-txt-ev-2-b1", true, "ctrl-c");
+        assert_eq!(c_focused, c_unfocused);
+
+        // User bubble text (unfocused + focused composer).
+        let u_unfocused = drag_and_copy(&mut win, "u-msg-txt-1", false, "ctrl-c");
+        assert!(u_unfocused.contains("User"), "unexpected user slice: {u_unfocused:?}");
+        assert!(
+            !win.read(|app, _| app.is_timestamp_expanded(1)),
+            "drag selection must not toggle user bubble timestamp"
+        );
+        let u_focused = drag_and_copy(&mut win, "u-msg-txt-1", true, "ctrl-c");
+        assert_eq!(u_focused, u_unfocused);
+
+        // Approval card detail body (scroll to bottom first so it clears the composer dock).
+        win.update(|app, _, _| app.chat_scroll.scroll_to_bottom());
+        win.draw();
+        let appr_copy = drag_and_copy(&mut win, "chat-appr-det-3", false, "ctrl-c");
+        assert!(appr_copy.contains("cargo"), "unexpected approval slice: {appr_copy:?}");
+
+        // Escape clears the active selection.
+        win.simulate_keystroke("escape");
+        win.draw();
+        assert!(crate::components::markdown::test_active_selection().is_none());
+
+        // Composer with its own selection still copies its own selection on Ctrl+C.
+        win.update(|app, window, cx| {
+            app.composer_input.update(cx, |inp, cx| {
+                inp.set_value("composer text", cx);
+                inp.select_all(cx);
+            });
+            let fh = app.composer_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        win.draw();
+        win.simulate_keystroke("ctrl-c");
+        let comp_clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
+        assert_eq!(comp_clip, "composer text");
+
+        // Detail view user bubble + assistant message.
+        win.update(|app, window, cx| {
+            let mut d = DetailPageState::new(
+                DetailKind::Worker("w-copy".into()),
+                false,
+                serde_json::json!({ "name": "CopyWorker", "state": "idle" }),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 10,
+                    "t": 1700000010.0,
+                    "type": "user",
+                    "text": "Detail user prompt text"
+                }))
+                .unwrap(),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 11,
+                    "t": 1700000011.0,
+                    "type": "assistant",
+                    "text": "Detail assistant reply text"
+                }))
+                .unwrap(),
+            );
+            app.state.detail = Some(d);
+            window.focus(&app.root_focus, cx);
+            cx.notify();
+        });
+        let du = drag_and_copy(&mut win, "det-ubub-txt-10", false, "ctrl-c");
+        assert!(du.contains("Detail"), "unexpected detail user slice: {du:?}");
+        let da = drag_and_copy(&mut win, "det-11-b0", false, "ctrl-c");
+        assert!(da.contains("Detail"), "unexpected detail assistant slice: {da:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn table_and_chart_tool_buttons_use_m3e_connected_group_layout() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-toolsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 203,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "| Col | Val |\n|---|---|\n| a | 1 |"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 9003;
+            app
+        });
+        win.draw();
+
+        let check_group = |copy_id: &str, expand_id: &str| {
+            let copy = crate::components::charts::test_tool_btn_bounds(copy_id)
+                .unwrap_or_else(|| panic!("expected tool button bounds for '{copy_id}'"));
+            let expand = crate::components::charts::test_tool_btn_bounds(expand_id)
+                .unwrap_or_else(|| panic!("expected tool button bounds for '{expand_id}'"));
+            assert_eq!(f32::from(copy.size.height), 34.0, "height for {copy_id}");
+            assert_eq!(f32::from(expand.size.height), 34.0, "height for {expand_id}");
+            assert!(f32::from(copy.size.width) >= 36.0, "min width for {copy_id}");
+            assert!(f32::from(expand.size.width) >= 36.0, "min width for {expand_id}");
+            assert_eq!(f32::from(copy.origin.y), f32::from(expand.origin.y));
+            let gap = f32::from(expand.origin.x) - f32::from(copy.origin.x + copy.size.width);
+            assert!((gap - 2.0).abs() < 0.01, "expected 2px connected gap, got {gap}");
+        };
+        check_group("tbl-cp-ev-203-b0", "tbl-exp-ev-203-b0");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expanding_thinking_while_working_scrolls_to_bottom_without_bouncing() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
+        crate::smooth_scroll::clear_caches();
+        crate::views::chat::clear_caches();
+        let clock = crate::smooth_scroll::TestClockGuard::new();
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-think-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.session.busy = true;
+            for i in 1..=60u64 {
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": if i % 2 == 0 { "assistant" } else { "user" },
+                    "text": format!("History message {i}: {}", "filler text ".repeat(14)),
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            // Live working activity group with many reasoning thoughts + running tool call.
+            for idx in 0..20u64 {
+                let id = 61 + idx;
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": id,
+                    "t": 1700000100.0 + id as f64,
+                    "type": "reasoning",
+                    "turn_id": 99,
+                    "text": format!("Investigating root cause step {idx} in scroll pipeline."),
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                "id": 81u64,
+                "t": 1700000181.0,
+                "type": "tool",
+                "turn_id": 99,
+                "tool_id": "t1",
+                "name": "Bash",
+                "summary": "run tests",
+                "cmd": "cargo test",
+            })) {
+                app.state.events.push(ev);
+            }
+            app.state.last_id = 81;
+            app.state.events_rev = 1;
+            app.chat_scroll.scroll_to_bottom();
+            app
+        });
+
+        win.draw();
+        win.draw();
+        let (max_before, off_before) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!((max_before + off_before).abs() <= 2.0, "expected chat at bottom before expand");
+
+        // Expand the live thinking/activity block (id = 61).
+        win.update(|app, _, cx| {
+            app.state.expanded_activities.insert(61);
+            cx.notify();
+        });
+        win.draw();
+        let max_after_expand: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
+        assert!(
+            max_after_expand > max_before + 300.0,
+            "expanding thinking should grow scroll height: before={max_before}, after={max_after_expand}"
+        );
+
+        // Scroll all the way down via mouse wheel while streaming deltas and new thoughts arrive.
+        let mut prev_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let mut prev_max_y: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
+        let mut next_ev_id = 82u64;
+        for step in 0..24 {
+            win.simulate_event(ScrollWheelEvent {
+                position: point(px(600.0), px(400.0)),
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            if step == 6 {
+                // Completing the running tool removes its live tail box while the expanded group straddles the viewport.
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                win.update(|app, _, cx| {
+                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                        "id": ev_id,
+                        "t": 1700000250.0,
+                        "type": "tool_result",
+                        "turn_id": 99,
+                        "tool_id": "t1",
+                        "output": "ok",
+                    })) {
+                        app.state.events.push(ev.clone());
+                        app.state.last_id = ev_id;
+                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                        app.on_chat_event_added(&ev, false, cx);
+                        cx.notify();
+                    }
+                });
+            } else if step % 3 == 0 {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                win.update(|app, _, cx| {
+                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                        "id": ev_id,
+                        "t": 1700000200.0 + ev_id as f64,
+                        "type": "reasoning",
+                        "turn_id": 99,
+                        "text": format!("Additional live thought {ev_id}.\n").repeat(6),
+                    })) {
+                        app.state.events.push(ev.clone());
+                        app.state.last_id = ev_id;
+                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                        app.on_chat_event_added(&ev, false, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            if step % 2 == 1 {
+                win.update(|app, _, cx| {
+                    app.push_active_live_delta(
+                        format!("Streaming chunk {step} with more detail.\n"),
+                        None,
+                        "main".into(),
+                        None,
+                    );
+                    cx.notify();
+                });
+            }
+            for _ in 0..3 {
+                clock.advance(Duration::from_millis(16));
+                cx.run_until_parked();
+                win.draw();
+                let (cur_max_y, cur_off_y) = win.update(|app, _, _| {
+                    (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y))
+                });
+                // Offset may move up only when content above shrank and clamped the viewport, never into a bounce.
+                let at_bottom = (cur_max_y + cur_off_y).abs() <= 2.0;
+                let shrink = (prev_max_y - cur_max_y).max(0.0);
+                assert!(
+                    cur_off_y <= prev_off_y + shrink + 2.0 || at_bottom,
+                    "downward scroll bounced back up away from bottom at step={step}: prev={prev_off_y}, cur={cur_off_y}, prev_max={prev_max_y}, max={cur_max_y}"
+                );
+                prev_off_y = cur_off_y;
+                prev_max_y = cur_max_y;
+            }
+        }
+
+        // Let the final downward glide settle and confirm we stay pinned at the very bottom.
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            let cur_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+            assert!(
+                cur_off_y <= prev_off_y + 2.0,
+                "settling downward scroll bounced back up: prev={prev_off_y}, cur={cur_off_y}"
+            );
+            prev_off_y = cur_off_y;
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (max_end, off_end, pinned_end) = win.update(|app, _, _| {
+            (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y), app.state.chat_pinned)
+        });
+        assert!(
+            (max_end + off_end).abs() <= 4.0 && pinned_end,
+            "expected expanded thinking live-scroll to reach and stay at bottom: max={max_end}, off={off_end}, pinned={pinned_end}"
+        );
+
+        // Also verify Worker Detail (#spage) expanded thinking + live delta scroll-to-bottom without bouncing.
+        win.update(|app, _, cx| {
+            let mut d = DetailPageState::new(
+                DetailKind::Worker("w-think".into()),
+                false,
+                serde_json::json!({ "name": "worker-think", "state": "running" }),
+            );
+            d.loading = false;
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 1,
+                    "t": 1700000001.0,
+                    "type": "task",
+                    "text": "Investigate scroll bounce"
+                }))
+                .unwrap(),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 2,
+                    "t": 1700000002.0,
+                    "type": "reasoning",
+                    "text": "Deep worker thinking line.\n".repeat(60)
+                }))
+                .unwrap(),
+            );
+            app.state.detail = Some(d);
+            app.detail_scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        win.draw();
+        win.draw();
+        // Expand the worker detail activity group ("act-2").
+        win.update(|app, _, cx| {
+            let mut h = DefaultHasher::new();
+            "act-2".hash(&mut h);
+            app.state.expanded_activities.insert(h.finish());
+            cx.notify();
+        });
+        win.draw();
+        let mut prev_det_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+        for step in 0..20 {
+            win.simulate_event(ScrollWheelEvent {
+                position: point(px(600.0), px(400.0)),
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            win.update(|app, _, cx| {
+                app.on_worker_delta("w-think", &format!("Worker stream line {step}.\n"), cx);
+                cx.notify();
+            });
+            for _ in 0..3 {
+                clock.advance(Duration::from_millis(16));
+                cx.run_until_parked();
+                win.draw();
+                let cur_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+                assert!(
+                    cur_y <= prev_det_y + 2.0,
+                    "detail downward scroll bounced up at step={step}: prev={prev_det_y}, cur={cur_y}"
+                );
+                prev_det_y = cur_y;
+            }
+        }
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (det_max, det_off) = win
+            .update(|app, _, _| (f32::from(app.detail_scroll.max_offset().y), f32::from(app.detail_scroll.offset().y)));
+        assert!(
+            (det_max + det_off).abs() <= 4.0,
+            "expected detail view to settle at bottom: max={det_max}, off={det_off}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    type RecordedRequest = (String, String, Option<String>);
+
+    struct MockAuthServer {
+        base: String,
+        requests: Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockAuthServer {
+        fn start(expected_cookie: &'static str) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::AtomicBool;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auth server");
+            let addr = listener.local_addr().expect("mock server local addr");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reqs_bg = requests.clone();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = shutdown.clone();
+            let logged_out = Arc::new(AtomicBool::new(false));
+
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !shutdown_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let reqs = reqs_bg.clone();
+                            let sd = shutdown_bg.clone();
+                            let lo = logged_out.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = Vec::new();
+                                let mut tmp = [0u8; 4096];
+                                while let Ok(n) = stream.read(&mut tmp) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let head = String::from_utf8_lossy(&buf[..pos]);
+                                        let content_len = head
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if buf.len() >= pos + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let raw = String::from_utf8_lossy(&buf);
+                                let mut lines = raw.lines();
+                                let first = lines.next().unwrap_or("");
+                                let mut parts = first.split_whitespace();
+                                let method = parts.next().unwrap_or("").to_string();
+                                let path = parts.next().unwrap_or("").to_string();
+                                let cookie = raw.lines().find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_string())
+                                });
+                                reqs.lock().unwrap().push((method.clone(), path.clone(), cookie.clone()));
+
+                                let is_authed =
+                                    !lo.load(Ordering::Relaxed) && cookie.as_deref() == Some(expected_cookie);
+
+                                if method == "POST" && path == "/api/auth/password" {
+                                    lo.store(false, Ordering::Relaxed);
+                                    let body = r#"{"ok":true}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: {expected_cookie}; HttpOnly; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if !is_authed {
+                                    let body = r#"{"error":"unauthorized"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if method == "POST" && path == "/api/auth/logout" {
+                                    lo.store(true, Ordering::Relaxed);
+                                    let body = r#"{"ok":true}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if path.starts_with("/api/stream") {
+                                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\n\n";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                    while !sd.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                                        std::thread::sleep(Duration::from_millis(10));
+                                    }
+                                    return;
+                                }
+
+                                let body = if path.starts_with("/api/history") {
+                                    r#"{"events":[],"last":0,"name":"TestSeimei","state":{"connected":true,"busy":false}}"#
+                                } else if path == "/api/auth/me" {
+                                    r#"{"auth":true,"passkeys":0,"name":"TestSeimei"}"#
+                                } else {
+                                    r#"{}"#
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            MockAuthServer { base: format!("http://{addr}"), requests, shutdown, handle: Some(handle) }
+        }
+
+        fn requests(&self) -> Vec<(String, String, Option<String>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockAuthServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn pump_until(cx: &mut TestApp, cond: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+        cond()
+    }
+
+    #[test]
+    fn boot_auto_login_restores_saved_session_and_sends_cookie_header() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=persisted-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-autologin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=persisted-tok".into()) };
+        cache::save_session(&tmp, &saved).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let expected_base = server.base.clone();
+        let win = cx.open_window(move |window, cx| {
+            let app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            assert_eq!(app.login_server_input.read(cx).value(), expected_base);
+            assert!(app.state.authenticated);
+            assert!(app.state.connecting);
+            assert!(app.client.is_some());
+            app
+        });
+
+        let settled = pump_until(&mut cx, || {
+            win.read(|app, _| app.state.online && !app.state.connecting && app.state.auth_enabled)
+        });
+        assert!(settled, "expected saved session auto-login to complete bootstrap");
+        assert_eq!(win.read(|app, _| app.state.brand.clone()), "TestSeimei");
+        assert!(win.read(|app, _| app.state.auth_error.is_none()));
+
+        let reqs = server.requests();
+        assert!(
+            reqs.iter().any(|(m, p, c)| m == "GET"
+                && p.starts_with("/api/history")
+                && c.as_deref() == Some("seimei=persisted-tok")),
+            "expected GET /api/history with saved Cookie header, got: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|(_, p, _)| p == "/api/auth/password"),
+            "auto-login must not prompt or post password, got: {reqs:?}"
+        );
+        assert_eq!(cache::load_saved_session(&tmp), Some(saved));
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_with_expired_saved_session_clears_file_and_returns_to_login() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=fresh-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stale = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=expired-tok".into()) };
+        cache::save_session(&tmp, &stale).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let mut win = cx.open_window(move |window, cx| {
+            SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            )
+        });
+
+        let fell_back = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
+        assert!(fell_back, "expected 401 on boot to reset back to login screen");
+        win.draw();
+
+        let (srv_val, pw_focused, has_client, connecting, has_err) = win.update(|app, window, cx| {
+            (
+                app.login_server_input.read(cx).value().to_string(),
+                app.login_password_input.read(cx).focus_handle(cx).is_focused(window),
+                app.client.is_some(),
+                app.state.connecting,
+                app.state.auth_error.is_some(),
+            )
+        });
+        assert_eq!(srv_val, server.base);
+        assert!(pw_focused, "expected login password input to be focused after 401");
+        assert!(!has_client);
+        assert!(!connecting);
+        assert!(has_err);
+        assert_eq!(cache::load_saved_session(&tmp), None, "expired session.json must be removed on 401");
+
+        // Verify no retry loop runs after falling back to login.
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+        let history_hits = server.requests().iter().filter(|(_, p, _)| p.starts_with("/api/history")).count();
+        assert_eq!(history_hits, 1, "expired session must not retry /api/history in a loop");
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn password_login_persists_session_and_logout_or_sse_401_clears_it() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=login-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-logout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let mut win = cx.open_window(move |window, cx| {
+            SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            )
+        });
+
+        assert!(!win.read(|app, _| app.state.authenticated));
+        assert!(win.read(|app, _| app.client.is_none()));
+
+        let base = server.base.clone();
+        win.update(|app, window, cx| {
+            app.login_server_input.update(cx, |i, cx| i.set_value(base, cx));
+            app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
+            app.submit_password_login(window, cx);
+        });
+
+        let logged_in = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
+        assert!(logged_in, "expected password login to authenticate and finish bootstrap");
+
+        let expected = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=login-tok".into()) };
+        assert_eq!(cache::load_saved_session(&tmp), Some(expected.clone()));
+        let raw_file = std::fs::read_to_string(cache::session_file_path(&tmp)).unwrap();
+        assert!(!raw_file.contains("super-secret-pw"), "plaintext password must never be written to session.json");
+        assert!(win.read(|app, cx| app.login_password_input.read(cx).value().is_empty()));
+
+        // SSE StreamStatus::Unauthorized clears the saved session and returns to login.
+        win.update(|app, _, cx| {
+            app.handle_stream_event(StreamEvent::Status(StreamStatus::Unauthorized), cx);
+        });
+        assert!(!win.read(|app, _| app.state.authenticated));
+        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
+
+        // Log back in and verify explicit logout calls /api/auth/logout and clears session.json.
+        win.update(|app, window, cx| {
+            app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
+            app.submit_password_login(window, cx);
+        });
+        let relogged = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
+        assert!(relogged);
+        assert_eq!(cache::load_saved_session(&tmp), Some(expected));
+
+        win.update(|app, _, cx| {
+            app.run_confirm_action(ConfirmAction::Logout, cx);
+        });
+        // Saved session is cleared immediately even before the logout HTTP round-trip completes.
+        assert_eq!(cache::load_saved_session(&tmp), None);
+
+        let logged_out = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
+        assert!(logged_out, "expected explicit logout to reset auth state");
+        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert!(win.read(|app, _| app.client.is_none()));
+        assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|(m, p, c)| m == "POST" && p == "/api/auth/logout" && c.as_deref() == Some("seimei=login-tok")),
+            "expected POST /api/auth/logout with session cookie"
+        );
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn local_image_thumb_path_requests_w_thumb_and_projects_tab_title() {
+        assert!(local_image_thumb_api_path("/tmp/a b.png").contains("raw=1&w=thumb&path="));
+        assert!(local_image_thumb_api_path("/tmp/a b.png").contains("a+b.png"));
+        assert_eq!(Tab::Threads.title("seimei"), "Projects");
+        assert_eq!(ui_state_defaults_projects_title_check(), "Projects");
+    }
+
+    fn ui_state_defaults_projects_title_check() -> String {
+        Tab::from_slug("threads").title("seimei")
     }
 }

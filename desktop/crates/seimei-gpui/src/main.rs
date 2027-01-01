@@ -4,12 +4,15 @@ mod app;
 mod assets;
 mod components;
 mod host_daemon;
+mod memory;
 mod motion;
 mod runtime;
 mod shapes;
 mod smooth_scroll;
 mod state;
 mod theme;
+#[cfg(target_os = "linux")]
+mod tray_linux;
 mod views;
 
 use std::cell::RefCell;
@@ -209,11 +212,6 @@ fn open_main_window(cfg: LaunchConfig, host: &Arc<GpuiHost>, slot: &Rc<RefCell<O
     let watcher_out = watcher_cell.clone();
 
     let opened = cx.open_window(opts, move |window, cx| {
-        window.on_window_should_close(cx, move |_window, _cx| {
-            host_close.set_presence("hidden", false);
-            slot_close.borrow_mut().take();
-            true
-        });
         let watcher = cx.new(|cx| {
             let sub = cx.observe_window_activation(window, move |_, window, _| {
                 host_focus.set_window_focused(window.is_window_active());
@@ -221,7 +219,25 @@ fn open_main_window(cfg: LaunchConfig, host: &Arc<GpuiHost>, slot: &Rc<RefCell<O
             WindowFocusWatcher { _sub: sub }
         });
         *watcher_out.borrow_mut() = Some(watcher);
-        cx.new(|cx| SeimeiApp::new(cfg, window, cx))
+        let app = cx.new(|cx| SeimeiApp::new(cfg, window, cx));
+        let weak_app = app.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if let Some(app) = weak_app.upgrade() {
+                app.update(cx, |app, cx| app.clear_before_close(window, cx));
+            } else {
+                memory::clear_window_caches(window, cx);
+            }
+            host_close.set_presence("hidden", false);
+            slot_close.borrow_mut().take();
+            // Purge allocator pages after GPUI finishes dropping the window and root entity.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                memory::trim_heaps();
+            })
+            .detach();
+            true
+        });
+        app
     });
 
     match opened {
@@ -303,6 +319,7 @@ fn install_panic_log_hook(data_dir: std::path::PathBuf) {
 }
 
 fn main() {
+    memory::configure_allocator();
     configure_font_rasterization_env();
     let CliLaunch { cfg, hidden } = parse_args();
     let data_dir = seimei_client::cache::default_data_dir();
@@ -372,6 +389,7 @@ fn main() {
         // Start tray after the initial window opens so GTK/X11 grabs do not delay first paint.
         if !open_initially && !cfg.freeze_motion {
             host_daemon::start_tray(host.clone(), rt.clone(), cx);
+            memory::trim_heaps();
         }
 
         let mut rx = host.subscribe();

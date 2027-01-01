@@ -17,6 +17,7 @@ use crate::models::{EventRecord, UserSessionInfo, null_default};
 /// Platform application identifier for the desktop shell.
 pub const APP_DATA_ID: &str = "com.hisamiowo.seimei.desktop";
 const LEGACY_DATA_DIR_NAME: &str = "seimei-desktop";
+const SESSION_FILE: &str = "session.json";
 
 pub const KEEP_CHAT: usize = 300;
 pub const KEEP_PAGES: usize = 20;
@@ -320,14 +321,6 @@ impl ChatCacheWriter {
             write_cached_chat(&dir, &events);
         }
     }
-
-    /// Flushes any pending chat cache snapshot on a background blocking thread (for window hide).
-    pub fn flush_async(&self, handle: &tokio::runtime::Handle) {
-        let job = self.pending.lock().unwrap().take();
-        if let Some((dir, events)) = job {
-            handle.spawn_blocking(move || write_cached_chat(&dir, &events));
-        }
-    }
 }
 
 // ---------- bounded 20-page detail log cache (`keep`) ----------
@@ -398,6 +391,49 @@ pub async fn write_cached_page_async(dir: PathBuf, key: String, meta: Value, eve
 
 pub fn clear_cached_pages(dir: &Path) {
     let _ = fs::remove_dir_all(pages_dir(dir));
+}
+
+/// Persisted server URL and optional session cookie (never a plaintext password).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+}
+
+pub fn session_file_path(dir: &Path) -> PathBuf {
+    dir.join(SESSION_FILE)
+}
+
+pub fn load_saved_session(dir: &Path) -> Option<SavedSession> {
+    let bytes = fs::read(session_file_path(dir)).ok()?;
+    let mut session: SavedSession = serde_json::from_slice(&bytes).ok()?;
+    let server = session.server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    session.server = server.to_string();
+    session.cookie = session.cookie.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    Some(session)
+}
+
+pub fn save_session(dir: &Path, session: &SavedSession) -> Result<(), String> {
+    let server = session.server.trim();
+    if server.is_empty() {
+        return Err("server address is empty".into());
+    }
+    let clean = SavedSession {
+        server: server.to_string(),
+        cookie: session.cookie.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(String::from),
+    };
+    let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Session cookie is bearer-equivalent secret material (0600 on Unix).
+    crate::device::write(&session_file_path(dir), &bytes, true)
+}
+
+pub fn clear_saved_session(dir: &Path) {
+    let _ = fs::remove_file(session_file_path(dir));
 }
 
 pub fn read_prefs(dir: &Path) -> UiPrefs {
@@ -565,6 +601,53 @@ mod tests {
 
         clear_cached_pages(&dir);
         assert!(read_cached_page(&dir, "worker:latest").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_session_roundtrip_clear_and_private_permissions() {
+        let dir = temp_test_dir("session");
+        assert_eq!(load_saved_session(&dir), None);
+
+        let with_cookie =
+            SavedSession { server: "https://seimei.example".into(), cookie: Some("__Host-seimei=secret-token".into()) };
+        save_session(&dir, &with_cookie).unwrap();
+        assert_eq!(load_saved_session(&dir), Some(with_cookie));
+
+        let path = session_file_path(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session.json must be owner-only (0600), got {mode:o}");
+        }
+
+        // Overwriting with an unauthenticated (--dev) server omits the cookie field and stays private.
+        let dev_session = SavedSession { server: "http://127.0.0.1:8431".into(), cookie: None };
+        save_session(&dir, &dev_session).unwrap();
+        assert_eq!(load_saved_session(&dir), Some(dev_session));
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("cookie"), "expected None cookie to be omitted: {raw}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "overwritten session.json must remain 0600, got {mode:o}");
+        }
+
+        // Empty server is rejected on save and ignored on load.
+        assert!(save_session(&dir, &SavedSession { server: "  ".into(), cookie: None }).is_err());
+        crate::device::write(&path, br#"{"server":"  ","cookie":"seimei=x"}"#, true).unwrap();
+        assert_eq!(load_saved_session(&dir), None);
+
+        clear_saved_session(&dir);
+        assert!(!path.exists());
+        assert_eq!(load_saved_session(&dir), None);
+
+        // AuthMode::cookie_value exposes the stored cookie pair cleanly.
+        assert_eq!(crate::auth::AuthMode::none().cookie_value(), None);
+        assert_eq!(crate::auth::AuthMode::cookie("seimei=abc".into()).cookie_value(), Some("seimei=abc".into()));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

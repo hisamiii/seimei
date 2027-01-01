@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{Context, KeyDownEvent, Window};
-use seimei_client::api::ApiError;
+use seimei_client::api::{ApiError, SeimeiClient};
 use seimei_client::cache;
 use seimei_client::format::{home_path, now_ms, now_secs};
 use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo};
@@ -394,6 +394,13 @@ fn last_numeric_event_id(events: &[EventRecord]) -> u64 {
     events.iter().filter(|e| !is_pending_detail_event(e) && e.id > 0).map(|e| e.id).max().unwrap_or(0)
 }
 
+fn parse_events(v: &Value) -> Vec<EventRecord> {
+    v["events"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
+        .unwrap_or_default()
+}
+
 impl SeimeiApp {
     /// Splits SSE/history live open threads (`list`) from `/api/threads` full history (`threads`) without clobbering either.
     pub fn apply_threads_value(&mut self, v: &Value) {
@@ -467,7 +474,21 @@ impl SeimeiApp {
         dist <= 120.0
     }
 
-    /// Computes whether a session composer is blocked
+    /// Updates `detail.pinned` and clears missed counts immediately on wheel or trackpad scroll.
+    pub(crate) fn sync_detail_scroll_pin(&mut self, cx: &mut Context<Self>) {
+        let near_bottom = self.is_detail_near_bottom();
+        if let Some(d) = &mut self.state.detail
+            && (d.pinned != near_bottom || (near_bottom && d.missed > 0))
+        {
+            d.pinned = near_bottom;
+            if near_bottom {
+                d.missed = 0;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Computes whether a session composer is blocked (`P1-F10`).
     pub(crate) fn detail_blocked(detail: &DetailPageState, sess: Option<&UserSessionInfo>) -> Option<String> {
         detail_blocked(detail, sess)
     }
@@ -559,7 +580,7 @@ impl SeimeiApp {
             }
         }
         if should_scroll {
-            self.detail_scroll.scroll_to_bottom();
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         }
         if !prefetch.is_empty() {
             self.prefetch_media(prefetch, cx);
@@ -588,7 +609,7 @@ impl SeimeiApp {
             should_scroll = detail.pinned;
         }
         if should_scroll {
-            self.detail_scroll.scroll_to_bottom();
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         }
     }
 
@@ -673,10 +694,7 @@ impl SeimeiApp {
                 return;
             }
             let Ok(v) = res else { return };
-            let events: Vec<EventRecord> = v["events"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                .unwrap_or_default();
+            let events = parse_events(&v);
             app.record_approval_outcomes(&events);
             let imgs = collect_event_images(&events);
             let pinned_now = app.is_detail_near_bottom();
@@ -704,7 +722,7 @@ impl SeimeiApp {
                 }
             }
             if should_scroll {
-                app.detail_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
             }
             if !imgs.is_empty() {
                 app.prefetch_media(imgs, cx);
@@ -750,10 +768,7 @@ impl SeimeiApp {
             }
             match res {
                 Ok(v) => {
-                    let older: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
+                    let older = parse_events(&v);
                     app.record_approval_outcomes(&older);
                     let imgs = collect_event_images(&older);
                     if let Some(detail) = &mut app.state.detail
@@ -1011,7 +1026,12 @@ impl SeimeiApp {
         }
     }
 
-    pub fn open_worker_detail(&mut self, id: String, cx: &mut Context<Self>) {
+    fn begin_detail_page(
+        &mut self,
+        kind: DetailKind,
+        mut seed_meta: Value,
+        cx: &mut Context<Self>,
+    ) -> (u64, Option<u64>, Option<SeimeiClient>) {
         self.save_current_detail_draft(cx);
         self.session_poll_task = None;
         self.thread_seen_task = None;
@@ -1020,16 +1040,6 @@ impl SeimeiApp {
         self.state.drawer_open = false;
         self.state.agent_row_menu = None;
 
-        let mut seed_meta = self
-            .state
-            .workers
-            .iter()
-            .chain(self.state.workers_all.iter())
-            .find(|w| w.id == id)
-            .and_then(|w| serde_json::to_value(w).ok())
-            .unwrap_or(Value::Null);
-
-        let kind = DetailKind::Worker(id.clone());
         let cache_key = detail_storage_key(&kind);
         let cached = cache::read_cached_page(&self.data_dir, &cache_key);
         let mut detail = DetailPageState::new(kind.clone(), cached.is_none(), seed_meta.clone());
@@ -1051,11 +1061,60 @@ impl SeimeiApp {
         self.sync_open_detail_placeholder(cx);
         self.update_presence(None);
 
-        let Some(c) = self.client.clone() else {
-            if let Some(detail) = &mut self.state.detail {
-                detail.loading = false;
-                detail.error = Some("Not connected to server.".into());
+        let client = self.client.clone();
+        if client.is_none()
+            && let Some(detail) = &mut self.state.detail
+        {
+            detail.loading = false;
+            detail.error = Some("Not connected to server.".into());
+        }
+        (open_gen, after_cursor, client)
+    }
+
+    fn finish_detail_page(
+        &mut self,
+        v: &Value,
+        meta_key: &str,
+        events: Vec<EventRecord>,
+        after_cursor: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.record_approval_outcomes(&events);
+        let imgs = collect_event_images(&events);
+        let mut last_ev = None;
+        if let Some(detail) = &mut self.state.detail {
+            detail.loading = false;
+            detail.error = None;
+            merge_json_object(&mut detail.meta, v[meta_key].clone());
+            if after_cursor.is_some() {
+                let reset = v["reset"].as_bool().unwrap_or(false);
+                merge_worker_thread_page(&mut detail.events, events, reset);
+            } else {
+                detail.events = events;
             }
+            detail.has_more = first_numeric_event_id(&detail.events) > 1;
+            last_ev = Some(last_numeric_event_id(&detail.events));
+        }
+        self.sync_open_detail_placeholder(cx);
+        self.write_open_detail_cache();
+        self.prefetch_media(imgs, cx);
+        crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
+        cx.notify();
+        last_ev
+    }
+
+    pub fn open_worker_detail(&mut self, id: String, cx: &mut Context<Self>) {
+        let seed_meta = self
+            .state
+            .workers
+            .iter()
+            .chain(self.state.workers_all.iter())
+            .find(|w| w.id == id)
+            .and_then(|w| serde_json::to_value(w).ok())
+            .unwrap_or(Value::Null);
+        let kind = DetailKind::Worker(id.clone());
+        let (open_gen, after_cursor, client) = self.begin_detail_page(kind, seed_meta, cx);
+        let Some(c) = client else {
             cx.notify();
             return;
         };
@@ -1077,29 +1136,8 @@ impl SeimeiApp {
             }
             match res {
                 Ok(v) => {
-                    let events: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
-                    app.record_approval_outcomes(&events);
-                    let imgs = collect_event_images(&events);
-                    if let Some(detail) = &mut app.state.detail {
-                        detail.loading = false;
-                        detail.error = None;
-                        merge_json_object(&mut detail.meta, v["worker"].clone());
-                        if after_cursor.is_some() {
-                            let reset = v["reset"].as_bool().unwrap_or(false);
-                            merge_worker_thread_page(&mut detail.events, events, reset);
-                        } else {
-                            detail.events = events;
-                        }
-                        detail.has_more = first_numeric_event_id(&detail.events) > 1;
-                    }
-                    app.sync_open_detail_placeholder(cx);
-                    app.write_open_detail_cache();
-                    app.prefetch_media(imgs, cx);
-                    app.detail_scroll.scroll_to_bottom();
-                    cx.notify();
+                    let events = parse_events(&v);
+                    app.finish_detail_page(&v, "worker", events, after_cursor, cx);
                 }
                 Err(e) => {
                     if let Some(detail) = &mut app.state.detail {
@@ -1295,10 +1333,7 @@ impl SeimeiApp {
                             }
                             detail.ask = if v["ask"].is_null() { None } else { Some(v["ask"].clone()) };
 
-                            let incoming: Vec<EventRecord> = v["events"]
-                                .as_array()
-                                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                                .unwrap_or_default();
+                            let incoming = parse_events(&v);
                             let inc_count = incoming.len();
                             let imgs = collect_event_images(&incoming);
                             let is_reset =
@@ -1335,7 +1370,7 @@ impl SeimeiApp {
                                 app.prefetch_media(imgs, cx);
                             }
                             if should_scroll {
-                                app.detail_scroll.scroll_to_bottom();
+                                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
                             }
                             cx.notify();
                             ControlFlow::Continue(wait)
@@ -1354,22 +1389,13 @@ impl SeimeiApp {
     }
 
     pub fn open_thread_detail(&mut self, id: String, cx: &mut Context<Self>) {
-        self.save_current_detail_draft(cx);
-        self.session_poll_task = None;
-        self.thread_seen_task = None;
-        self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
-        let open_gen = self.state.detail_open_gen;
-        self.state.drawer_open = false;
-        self.state.agent_row_menu = None;
-
         // Optimistically clear unread count immediately on open.
         for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
             if th.id == id {
                 th.unread = 0;
             }
         }
-
-        let mut seed_meta = self
+        let seed_meta = self
             .state
             .threads
             .iter()
@@ -1377,34 +1403,9 @@ impl SeimeiApp {
             .find(|t| t.id == id)
             .and_then(|t| serde_json::to_value(t).ok())
             .unwrap_or(Value::Null);
-
         let kind = DetailKind::Thread(id.clone());
-        let cache_key = detail_storage_key(&kind);
-        let cached = cache::read_cached_page(&self.data_dir, &cache_key);
-        let mut detail = DetailPageState::new(kind.clone(), cached.is_none(), seed_meta.clone());
-        let mut after_cursor: Option<u64> = None;
-        if let Some(cp) = cached {
-            if cp.meta.is_object() {
-                merge_json_object(&mut seed_meta, cp.meta);
-                detail.meta = seed_meta;
-            }
-            let last_cached = last_numeric_event_id(&cp.events);
-            if last_cached > 0 {
-                after_cursor = Some(last_cached);
-            }
-            detail.has_more = first_numeric_event_id(&cp.events) > 1;
-            detail.events = cp.events;
-        }
-        self.state.detail = Some(detail);
-        self.restore_detail_draft(&kind, cx);
-        self.sync_open_detail_placeholder(cx);
-        self.update_presence(None);
-
-        let Some(c) = self.client.clone() else {
-            if let Some(detail) = &mut self.state.detail {
-                detail.loading = false;
-                detail.error = Some("Not connected to server.".into());
-            }
+        let (open_gen, after_cursor, client) = self.begin_detail_page(kind, seed_meta, cx);
+        let Some(c) = client else {
             cx.notify();
             return;
         };
@@ -1426,34 +1427,12 @@ impl SeimeiApp {
             }
             match res {
                 Ok(v) => {
-                    let events: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
-                    app.record_approval_outcomes(&events);
-                    let imgs = collect_event_images(&events);
-                    let mut last_ev = 0u64;
-                    if let Some(detail) = &mut app.state.detail {
-                        detail.loading = false;
-                        detail.error = None;
-                        merge_json_object(&mut detail.meta, v["thread"].clone());
-                        if after_cursor.is_some() {
-                            let reset = v["reset"].as_bool().unwrap_or(false);
-                            merge_worker_thread_page(&mut detail.events, events, reset);
-                        } else {
-                            detail.events = events;
-                        }
-                        detail.has_more = first_numeric_event_id(&detail.events) > 1;
-                        last_ev = last_numeric_event_id(&detail.events);
-                    }
-                    if last_ev > 0 {
+                    let events = parse_events(&v);
+                    if let Some(last_ev) = app.finish_detail_page(&v, "thread", events, after_cursor, cx)
+                        && last_ev > 0
+                    {
                         app.schedule_thread_seen(id.clone(), last_ev, cx);
                     }
-                    app.sync_open_detail_placeholder(cx);
-                    app.write_open_detail_cache();
-                    app.prefetch_media(imgs, cx);
-                    app.detail_scroll.scroll_to_bottom();
-                    cx.notify();
                 }
                 Err(e) => {
                     if let Some(detail) = &mut app.state.detail {
@@ -1543,7 +1522,7 @@ impl SeimeiApp {
                     d.pinned = true;
                     d.missed = 0;
                 }
-                self.detail_scroll.scroll_to_bottom();
+                crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
                 let fopt = if files.is_empty() { None } else { Some(files) };
                 let text_send = text.clone();
                 let cid_cb = cid.clone();

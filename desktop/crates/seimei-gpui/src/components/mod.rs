@@ -5,6 +5,25 @@ pub mod widgets;
 
 use std::ops::Range;
 
+use seimei_client::markdown::Inline;
+use seimei_client::tex::format_latex;
+
+/// Flattens structured Markdown inline spans to plain text (rendering LaTeX inline math).
+pub(crate) fn plain_inlines(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for item in inlines {
+        match item {
+            Inline::Text(s) | Inline::Code(s) => out.push_str(s),
+            Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => out.push_str(&plain_inlines(v)),
+            Inline::Link { label, .. } => out.push_str(&plain_inlines(label)),
+            Inline::FileLink { label, .. } => out.push_str(label),
+            Inline::LocalImage { alt, .. } => out.push_str(alt),
+            Inline::Math(tex) => out.push_str(&format_latex(tex)),
+        }
+    }
+    out
+}
+
 pub(crate) fn floor_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {

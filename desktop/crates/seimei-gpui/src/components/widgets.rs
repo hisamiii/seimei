@@ -285,9 +285,14 @@ pub fn tooltip_view(
 }
 
 /// Helper returning exact outer/inner corner radii for a connected segmented group (`.tgrp`, `.agroup`, `.flist`, `.alist`).
-pub fn apply_group_radii<E: Styled>(el: E, index: usize, count: usize, outer: f32, inner: f32) -> E {
-    let top = if index == 0 { outer } else { inner };
-    let bottom = if index + 1 >= count { outer } else { inner };
+/// Returns `(top_outer, bottom_outer)` radii for an M3E segmented list row: 16px outer, 4px inner corners.
+pub fn m3e_list_edge_radii(index: usize, count: usize) -> (f32, f32) {
+    (if index == 0 { M3Shape::LG } else { M3Shape::XS }, if index + 1 >= count { M3Shape::LG } else { M3Shape::XS })
+}
+
+pub fn apply_group_radii<E: Styled>(el: E, index: usize, count: usize, _outer: f32, _inner: f32) -> E {
+    // M3E segmented lists: 16px outer corners, 4px inner corners, 2px gaps between rows.
+    let (top, bottom) = m3e_list_edge_radii(index, count);
     el.rounded_tl(px(top)).rounded_tr(px(top)).rounded_bl(px(bottom)).rounded_br(px(bottom))
 }
 
@@ -298,6 +303,7 @@ pub fn apply_stateful_group_radii(
     outer: f32,
     inner: f32,
 ) -> Stateful<Div> {
+    let _ = (outer, inner);
     apply_group_radii(el, index, count, outer, inner)
 }
 
@@ -457,9 +463,9 @@ pub fn connected_segmented_button(
     } else {
         (surface_bg, theme.text_2, FontWeight::MEDIUM)
     };
-    let height = if compact { 36.0 } else { 48.0 };
-    let outer = height * 0.5;
-    let inner = M3Shape::SM;
+    let height = if compact { 40.0 } else { 48.0 };
+    let outer = if compact { M3Shape::LG } else { height * 0.5 };
+    let inner = M3Shape::XS;
     let (tl, tr, bl, br) = if selected || total <= 1 {
         (outer, outer, outer, outer)
     } else if index == 0 {
@@ -1115,5 +1121,13 @@ mod tests {
         assert_eq!(clamp_context_menu_pos(1550.0, 960.0, 196.0, 130.0, 1600.0, 1000.0), (1354.0, 830.0));
         // Near top-left corner: clamps to 8px margin.
         assert_eq!(clamp_context_menu_pos(2.0, 3.0, 196.0, 130.0, 1600.0, 1000.0), (8.0, 8.0));
+    }
+
+    #[test]
+    fn m3e_segmented_list_corners_use_16_outer_and_4_inner() {
+        assert_eq!(m3e_list_edge_radii(0, 3), (M3Shape::LG, M3Shape::XS));
+        assert_eq!(m3e_list_edge_radii(1, 3), (M3Shape::XS, M3Shape::XS));
+        assert_eq!(m3e_list_edge_radii(2, 3), (M3Shape::XS, M3Shape::LG));
+        assert_eq!(m3e_list_edge_radii(0, 1), (M3Shape::LG, M3Shape::LG));
     }
 }

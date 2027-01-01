@@ -4,21 +4,22 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FontStyle,
-    FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, RenderImage,
-    SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FocusHandle,
+    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
+    RenderImage, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
 
-use crate::app::{SeimeiApp, local_image_api_path};
+use crate::app::{SeimeiApp, local_image_api_path, local_image_thumb_api_path};
 use crate::assets::Icon;
-use crate::components::{charts, floor_char_boundary, word_range_at};
+use crate::components::{charts, floor_char_boundary, plain_inlines, word_range_at};
 use crate::runtime::MediaMap;
 use crate::state::ActiveSheet;
 use crate::theme::{AlphaExt, FONT_MONO, M3Shape, SeimeiTheme, mono_font};
@@ -34,7 +35,25 @@ struct ActiveTextSelection {
 }
 
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
+/// Fast lock-free guard so frames with no selection skip the selection mutex per text block.
+static SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL_IMG_PREFETCHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_TEXT_BOUNDS: OnceLock<Mutex<HashMap<String, Bounds<Pixels>>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn test_text_bounds(key: &str) -> Option<Bounds<Pixels>> {
+    TEST_TEXT_BOUNDS.get()?.lock().ok()?.get(key).copied()
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_selection() -> Option<(String, String)> {
+    let g = ACTIVE_SELECTION.get()?.lock().ok()?;
+    let sel = g.as_ref()?;
+    let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
+    let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
+    (a < b).then(|| (sel.owner.clone(), sel.text[a..b].to_string()))
+}
 
 /// Removes a path from the prefetch cache so a failed prefetch can be retried.
 /// called when a media prefetch fails.
@@ -54,6 +73,102 @@ thread_local! {
     static MD_PARSE_CACHE: RefCell<MdParseCache> = RefCell::new(HashMap::new());
     static MATH_IMG_CACHE: RefCell<HashMap<(u64, String), MathImgEntry>> = RefCell::new(HashMap::new());
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
+    static ROOT_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+}
+
+/// Records the root window focus handle so starting a text drag blurs focused inputs without dropping root key routing.
+pub(crate) fn set_root_focus(handle: FocusHandle) {
+    ROOT_FOCUS.with(|slot| *slot.borrow_mut() = Some(handle));
+}
+
+pub(crate) fn is_copy_shortcut(ev: &KeyDownEvent) -> bool {
+    let m = ev.keystroke.modifiers;
+    !m.alt && (m.control || m.platform) && ev.keystroke.key.eq_ignore_ascii_case("c")
+}
+
+/// Copies the active non-input selection to the OS clipboard and returns true if text was copied.
+pub(crate) fn copy_active_selection(cx: &App) -> bool {
+    let copied = ACTIVE_SELECTION.get().and_then(|slot| {
+        let g = slot.lock().ok()?;
+        let sel = g.as_ref()?;
+        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
+        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
+        (a < b).then(|| sel.text[a..b].to_string())
+    });
+    if let Some(txt) = copied {
+        crate::app::chat_actions::write_clipboard_text(txt, cx);
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears any active non-input selection and returns true if one was cleared.
+pub(crate) fn clear_active_selection() -> bool {
+    if !SELECTION_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if let Some(slot) = ACTIVE_SELECTION.get()
+        && let Ok(mut g) = slot.lock()
+        && g.take().is_some()
+    {
+        SELECTION_ACTIVE.store(false, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn render_selectable_text(
+    text: impl Into<SharedString>,
+    key: impl Into<String>,
+    selection_color: Hsla,
+) -> AnyElement {
+    let raw_text: SharedString = text.into();
+    let styled = StyledText::new(raw_text.clone());
+    render_selectable_styled(raw_text, styled, key, selection_color)
+}
+
+pub(crate) fn render_selectable_styled(
+    raw_text: SharedString,
+    text: StyledText,
+    key: impl Into<String>,
+    selection_color: Hsla,
+) -> AnyElement {
+    // Wrap in a flex-col container so Taffy always invokes StyledText layout measurement before paint.
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(SelectableStyledText::plain(key.into(), raw_text, text, gpui::transparent_black(), selection_color))
+        .into_any_element()
+}
+
+/// Clears markdown parse, inline-run, prefetch, and math raster caches and returns evicted math `RenderImage`s.
+pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
+    MD_PARSE_CACHE.with(|c| c.borrow_mut().clear());
+    INLINE_RUNS_CACHE.with(|c| c.borrow_mut().clear());
+    let mut images = Vec::new();
+    MATH_IMG_CACHE.with(|c| {
+        for (_, entry) in c.borrow_mut().drain() {
+            if let Some((img, _, _)) = entry {
+                images.push(img);
+            }
+        }
+    });
+    if let Some(set) = LOCAL_IMG_PREFETCHED.get()
+        && let Ok(mut s) = set.lock()
+    {
+        s.clear();
+    }
+    if let Some(sel) = ACTIVE_SELECTION.get()
+        && let Ok(mut s) = sel.lock()
+    {
+        *s = None;
+    }
+    SELECTION_ACTIVE.store(false, Ordering::Relaxed);
+    images
 }
 
 fn hsla_bits(c: Hsla) -> u32 {
@@ -76,7 +191,7 @@ fn cached_parse_markdown(src: &str, live: bool) -> Arc<[Block]> {
             return hit.clone();
         }
         let blocks: Arc<[Block]> = parse_markdown(src, live).into();
-        if map.len() >= 128 {
+        if map.len() >= 512 {
             map.clear();
         }
         map.insert(key, blocks.clone());
@@ -189,7 +304,9 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         }
         let img = render_latex_svg(tex, true, &hex, 18.0).and_then(|ms| charts::rasterize_svg(&ms.svg, 2.0));
         if map.len() >= 64 {
-            map.clear();
+            let evicted: Vec<Arc<RenderImage>> =
+                map.drain().filter_map(|(_, entry)| entry.map(|(image, _, _)| image)).collect();
+            crate::memory::queue_drop_render_images(evicted);
         }
         map.insert(cache_key, img.clone());
         img
@@ -216,16 +333,13 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         .text_size(px(14.0))
         .line_height(px(22.0))
         .text_color(t.text_2)
-        .child(SelectableStyledText {
-            key: format!("math-txt-{key}"),
-            raw_text: shared_tex.clone(),
-            text: StyledText::new(shared_tex),
-            links: Vec::new(),
-            code_ranges: Vec::new(),
-            code_bg: t.container_high,
-            app_entity: None,
-            selection_color: t.primary.with_alpha(0.30),
-        })
+        .child(SelectableStyledText::plain(
+            format!("math-txt-{key}"),
+            shared_tex.clone(),
+            StyledText::new(shared_tex),
+            t.container_high,
+            t.primary.with_alpha(0.30),
+        ))
 }
 
 fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mut Context<SeimeiApp>) -> Div {
@@ -236,7 +350,9 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
     let copy_btn = charts::card_tool_btn(
         ElementId::Name(SharedString::from(format!("copy-code-{key}"))),
         Icon::Copy,
+        "Copy code",
         Some(&flash_key),
+        charts::ToolBtnSlot::Solo,
         t,
     )
     .on_click(cx.listener(move |_app, _, _, cx| {
@@ -244,16 +360,13 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
         charts::trigger_tool_flash(flash_key_click.clone(), "Copied", true, cx);
     }));
 
-    let selectable_code = SelectableStyledText {
-        key: format!("code-txt-{key}"),
-        raw_text: shared_code.clone(),
-        text: StyledText::new(shared_code),
-        links: Vec::new(),
-        code_ranges: Vec::new(),
-        code_bg: t.container_high,
-        app_entity: None,
-        selection_color: t.primary.with_alpha(0.30),
-    };
+    let selectable_code = SelectableStyledText::plain(
+        format!("code-txt-{key}"),
+        shared_code.clone(),
+        StyledText::new(shared_code),
+        t.container_high,
+        t.primary.with_alpha(0.30),
+    );
 
     let code_scroll =
         div().id(ElementId::Name(SharedString::from(format!("code-scroll-{key}")))).w_full().overflow_x_scroll().child(
@@ -314,21 +427,6 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
     }
 }
 
-fn plain_inlines(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for item in inlines {
-        match item {
-            Inline::Text(s) | Inline::Code(s) => out.push_str(s),
-            Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => out.push_str(&plain_inlines(v)),
-            Inline::Link { label, .. } => out.push_str(&plain_inlines(label)),
-            Inline::FileLink { label, .. } => out.push_str(label),
-            Inline::LocalImage { alt, .. } => out.push_str(alt),
-            Inline::Math(tex) => out.push_str(&format_latex(tex)),
-        }
-    }
-    out
-}
-
 fn render_table(
     headers: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
@@ -361,16 +459,18 @@ fn render_table(
     // `.table-head` sits outside and above `.table`, ordered `[Copy, Expand]`
     let table_head = div()
         .w_full()
-        .min_h(px(28.0))
+        .min_h(px(34.0))
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(4.0))
+        .gap(px(2.0))
         .child(
             charts::card_tool_btn(
                 ElementId::Name(SharedString::from(format!("tbl-cp-{key}"))),
                 Icon::Copy,
+                "Copy table",
                 Some(&flash_key),
+                charts::ToolBtnSlot::First,
                 t,
             )
             .on_click(cx.listener(move |_app, _, _, cx| {
@@ -381,21 +481,24 @@ fn render_table(
             })),
         )
         .child(
-            charts::card_tool_btn(ElementId::Name(SharedString::from(format!("tbl-exp-{key}"))), Icon::Expand, None, t)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    charts::store_rich_table(
-                        &plain_headers_exp,
-                        &plain_rows_exp,
-                        rich_headers.clone(),
-                        rich_rows.clone(),
-                    );
-                    app.state.sheet = Some(ActiveSheet::TableOverlay {
-                        headers: plain_headers_exp.clone(),
-                        rows: plain_rows_exp.clone(),
-                        zoom_pct: 100,
-                    });
-                    cx.notify();
-                })),
+            charts::card_tool_btn(
+                ElementId::Name(SharedString::from(format!("tbl-exp-{key}"))),
+                Icon::Expand,
+                "Expand table",
+                None,
+                charts::ToolBtnSlot::Last,
+                t,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                charts::store_rich_table(&plain_headers_exp, &plain_rows_exp, rich_headers.clone(), rich_rows.clone());
+                app.state.sheet = Some(ActiveSheet::TableOverlay {
+                    headers: plain_headers_exp.clone(),
+                    rows: plain_rows_exp.clone(),
+                    zoom_pct: 100,
+                });
+                cx.notify();
+            })),
         );
 
     let mut grid = div().min_w_full().w(px(total_w)).flex().flex_col();
@@ -511,7 +614,7 @@ fn cached_build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiThem
             return hit.clone();
         }
         let built = Arc::new(build_inline_runs(inlines, base_color, t));
-        if map.len() >= 512 {
+        if map.len() >= 1024 {
             map.clear();
         }
         map.insert(key, built.clone());
@@ -636,6 +739,9 @@ fn push_inline_runs(
 // ---------- SelectableStyledText: drag selection + Ctrl/Cmd+C + clickable inline links ----------
 
 fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
+    if !SELECTION_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
     let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
     let g = slot.lock().ok()?;
     let sel = g.as_ref()?;
@@ -662,6 +768,21 @@ struct SelectableStyledText {
     code_bg: Hsla,
     app_entity: Option<Entity<SeimeiApp>>,
     selection_color: Hsla,
+}
+
+impl SelectableStyledText {
+    fn plain(key: String, raw_text: SharedString, text: StyledText, code_bg: Hsla, selection_color: Hsla) -> Self {
+        Self {
+            key,
+            raw_text,
+            text,
+            links: Vec::new(),
+            code_ranges: Vec::new(),
+            code_bg,
+            app_entity: None,
+            selection_color,
+        }
+    }
 }
 
 impl IntoElement for SelectableStyledText {
@@ -702,6 +823,10 @@ impl Element for SelectableStyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
+        #[cfg(test)]
+        if let Ok(mut map) = TEST_TEXT_BOUNDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            map.insert(self.key.clone(), bounds);
+        }
         self.text.prepaint(None, inspector_id, bounds, state, window, cx);
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
@@ -780,6 +905,7 @@ impl Element for SelectableStyledText {
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
         // Clear our selection when the user clicks outside this element (Capture phase runs before target Bubble).
+        // Copy (Ctrl/Cmd+C) and Escape are handled at the root view because non-focusable elements are not on dispatch_path.
         if sel_range.is_some() {
             let key_clear = self.key.clone();
             let hitbox_clear = hitbox.clone();
@@ -789,38 +915,6 @@ impl Element for SelectableStyledText {
                     && !hitbox_clear.is_hovered(window)
                     && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
                     && g.as_ref().is_some_and(|s| s.owner == key_clear)
-                {
-                    *g = None;
-                    cx.notify(current_view);
-                }
-            });
-
-            // Copy active selection on Ctrl/Cmd+C.
-            let key_copy = self.key.clone();
-            window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                let key = event.keystroke.key.as_str();
-                let mods = &event.keystroke.modifiers;
-                let cmd = mods.control || mods.platform;
-                if cmd && key == "c" {
-                    let copied = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|g| {
-                        let sel = g.as_ref()?;
-                        if sel.owner != key_copy {
-                            return None;
-                        }
-                        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-                        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-                        (a < b).then(|| sel.text[a..b].to_string())
-                    });
-                    if let Some(txt) = copied {
-                        crate::app::chat_actions::write_clipboard_text(txt, cx);
-                        cx.stop_propagation();
-                    }
-                } else if key == "escape"
-                    && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
-                    && g.as_ref().is_some_and(|s| s.owner == key_copy)
                 {
                     *g = None;
                     cx.notify(current_view);
@@ -836,6 +930,9 @@ impl Element for SelectableStyledText {
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !hitbox_down.is_hovered(window) {
                 return;
+            }
+            if let Some(rf) = ROOT_FOCUS.with(|slot| slot.borrow().clone()) {
+                window.focus(&rf, cx);
             }
             let idx = layout_down.index_for_position(event.position).unwrap_or_else(|i| i);
             let idx = floor_char_boundary(&raw_down, idx);
@@ -877,6 +974,7 @@ impl Element for SelectableStyledText {
                         text: raw_down.clone(),
                     });
                 }
+                SELECTION_ACTIVE.store(true, Ordering::Relaxed);
             }
             cx.notify(current_view);
         });
@@ -886,7 +984,7 @@ impl Element for SelectableStyledText {
         let raw_move = self.raw_text.clone();
         let layout_move = text_layout.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
+            if phase != DispatchPhase::Bubble || !SELECTION_ACTIVE.load(Ordering::Relaxed) {
                 return;
             }
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
@@ -919,26 +1017,34 @@ impl Element for SelectableStyledText {
         // Finish selection; if no drag occurred inside a link range, open the link.
         let key_up = self.key.clone();
         let layout_up = text_layout;
+        let hitbox_up = hitbox.clone();
         let links_up = std::mem::take(&mut self.links);
         let app_up = self.app_entity.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
             let mut click_anchor = None;
             let mut changed = false;
+            let mut suppress_parent_click = false;
             if let Ok(mut g) = slot.lock()
                 && let Some(sel) = g.as_mut()
                 && sel.owner == key_up
-                && sel.dragging
             {
-                sel.dragging = false;
-                if !sel.drag_moved && sel.anchor == sel.focus {
-                    click_anchor = Some(sel.anchor);
-                    *g = None;
+                if sel.dragging {
+                    sel.dragging = false;
+                    if !sel.drag_moved && sel.anchor == sel.focus {
+                        click_anchor = Some(sel.anchor);
+                        *g = None;
+                        SELECTION_ACTIVE.store(false, Ordering::Relaxed);
+                    } else {
+                        suppress_parent_click = true;
+                    }
+                    changed = true;
+                } else if event.click_count >= 2 && sel.anchor != sel.focus && hitbox_up.is_hovered(window) {
+                    suppress_parent_click = true;
                 }
-                changed = true;
             }
             if let Some(down_ix) = click_anchor
                 && !links_up.is_empty()
@@ -946,6 +1052,7 @@ impl Element for SelectableStyledText {
             {
                 for (range, action) in &links_up {
                     if range.contains(&down_ix) && range.contains(&up_ix) {
+                        suppress_parent_click = true;
                         match action {
                             LinkAction::Web(url) => {
                                 if let Some(link) = crate::views::parse_seimei_deep_link(url) {
@@ -971,6 +1078,9 @@ impl Element for SelectableStyledText {
                         break;
                     }
                 }
+            }
+            if suppress_parent_click {
+                cx.stop_propagation();
             }
             if changed {
                 cx.notify(current_view);
@@ -1034,9 +1144,10 @@ fn render_local_image(
     media: &MediaMap,
     cx: &mut Context<SeimeiApp>,
 ) -> AnyElement {
-    let api_path = local_image_api_path(path);
-    if let Some(disk_path) = media.get(&api_path) {
-        let open_path = api_path.clone();
+    let full_path = local_image_api_path(path);
+    let thumb_path = local_image_thumb_api_path(path);
+    if let Some(disk_path) = media.get(&thumb_path).or_else(|| media.get(&full_path)) {
+        let open_path = full_path;
         div()
             .id(ElementId::Name(SharedString::from(format!("limg-{img_key}"))))
             .max_w(px(340.0))
@@ -1048,7 +1159,7 @@ fn render_local_image(
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
-                app.open_lightbox(open_path.clone(), None, cx);
+                app.open_lightbox(open_path.clone(), Some(thumb_path.clone()), cx);
             }))
             .child(
                 gpui::img(disk_path)
@@ -1065,16 +1176,16 @@ fn render_local_image(
                 if set.len() >= 512 {
                     set.clear();
                 }
-                set.insert(api_path.clone())
+                set.insert(thumb_path.clone())
             });
         if should_fetch {
-            let prefetch_path = api_path.clone();
+            let prefetch_path = thumb_path;
             cx.spawn(async move |weak, cx| {
                 let _ = weak.update(cx, |app, cx| app.prefetch_media(vec![prefetch_path], cx));
             })
             .detach();
         }
-        let open_path = api_path;
+        let open_path = full_path;
         let label = if alt.is_empty() { path.rsplit('/').next().unwrap_or(path).to_string() } else { alt.to_string() };
         div()
             .id(ElementId::Name(SharedString::from(format!("limg-{img_key}"))))

@@ -14,9 +14,7 @@ use gpui::{
 };
 
 use crate::assets::{Icon, icon};
-use crate::motion::{
-    ease_in_out_cubic, effective_reduced_motion, pulse_opacity, spring_fast_eval, spring_standard_eval,
-};
+use crate::motion::{ease_in_out_cubic, effective_reduced_motion, spring_fast_eval, spring_standard_eval};
 use crate::theme::AlphaExt;
 
 /// Converts integer hundredths to f32, bit-exact with 2-decimal literals.
@@ -193,6 +191,7 @@ pub fn polygon_for(name: &str) -> &'static [(f32, f32)] {
 
 /// Computes the breathing scale for a working badge at normalized cycle position `frac` in `[0, 1)`.
 /// Produces 4 dips (`1.0 -> 0.92 -> 1.0`) per 9s full rotation, matching `@keyframes tile-work` in web/style.css.
+#[cfg(test)]
 pub fn working_badge_scale(frac: f32) -> f32 {
     let dip = (1.0 - (frac * 8.0 * std::f32::consts::PI).cos()) * 0.04;
     1.0 - dip
@@ -375,29 +374,17 @@ pub fn shaped_badge(
 ) -> impl IntoElement {
     let poly = polygon_for(shape_name);
     let frozen = effective_reduced_motion(freeze_motion);
-    let canvas_el: AnyElement = if spinning && !frozen {
-        // 9s slow rotation on a small badge moves <0.7px/frame at 15fps; 4fps while unfocused avoids idle GPU burn.
-        paced_anim_canvas(
-            ElementId::Name(gpui::SharedString::from(format!("spin-{shape_name}-{phase_ms}-{}", size as u32))),
-            66,
-            250,
-            move |bounds, window, _cx| {
-                let elapsed_ms = anim_clock_ms().wrapping_add(u64::from(phase_ms));
-                let frac = (elapsed_ms % 9000) as f32 / 9000.0;
-                paint_polygon(window, bounds, poly, bg, frac * TAU, working_badge_scale(frac));
-            },
-        )
-        .into_any_element()
-    } else {
-        canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds: Bounds<Pixels>, _, window, _cx| {
-                paint_polygon(window, bounds, poly, bg, 0.0, 1.0);
-            },
-        )
-        .size_full()
-        .into_any_element()
-    };
+    let _ = spinning;
+    let _ = phase_ms;
+    let _ = frozen;
+    let canvas_el: AnyElement = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            paint_polygon(window, bounds, poly, bg, 0.0, 1.0);
+        },
+    )
+    .size_full()
+    .into_any_element();
     badge_frame(size, canvas_el, glyph, fg)
 }
 
@@ -591,6 +578,14 @@ thread_local! {
     static CHEVRON_ANIM_STATES: RefCell<HashMap<String, RingAnimState>> = RefCell::new(HashMap::new());
 }
 
+/// Clears cached shape spring and arrival animation states when closing the window.
+pub(crate) fn clear_caches() {
+    ARRIVE_ANIM_STARTS.with(|m| m.borrow_mut().clear());
+    RING_ANIM_STATES.with(|m| m.borrow_mut().clear());
+    QUOTA_BAR_STATES.with(|m| m.borrow_mut().clear());
+    CHEVRON_ANIM_STATES.with(|m| m.borrow_mut().clear());
+}
+
 fn step_spring_state(
     table: &'static std::thread::LocalKey<RefCell<HashMap<String, RingAnimState>>>,
     key: &str,
@@ -743,31 +738,22 @@ pub fn animated_chevron(
     .flex_none()
 }
 
-/// Three staggered pulsing dots (`.field .live .wait i`) for live dictation waiting states.
-pub fn pulsing_dots(color: Hsla, freeze_motion: bool) -> impl IntoElement {
-    let frozen = effective_reduced_motion(freeze_motion);
+/// Three static waiting dots for live dictation states (bounded motion: no infinite pulse).
+pub fn pulsing_dots(color: Hsla, _freeze_motion: bool) -> impl IntoElement {
     let paint_dots = move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
         let ox: f32 = bounds.origin.x.into();
         let oy: f32 = bounds.origin.y.into();
         let h: f32 = bounds.size.height.into();
         let cy = oy + h * 0.5;
-        let now = anim_clock_ms();
         for i in 0..3_u64 {
-            let alpha = if frozen {
-                0.8
-            } else {
-                let frac = (now.wrapping_add(1200 - i * 200) % 1200) as f32 / 1200.0;
-                pulse_opacity(frac)
-            };
-            paint_round_cap(window, ox + 2.5 + (i as f32) * 9.0, cy, 2.5, color.with_alpha(alpha));
+            paint_round_cap(window, ox + 2.5 + (i as f32) * 9.0, cy, 2.5, color.with_alpha(0.8));
         }
     };
-    let inner: AnyElement = if frozen {
-        canvas(|_, _, _| (), move |bounds, _, window, cx| paint_dots(bounds, window, cx)).size_full().into_any_element()
-    } else {
-        paced_anim_canvas("pulsing-dots", 50, 200, paint_dots).into_any_element()
-    };
-    div().w(px(23.0)).h(px(10.0)).flex_none().child(inner)
+    div()
+        .w(px(23.0))
+        .h(px(10.0))
+        .flex_none()
+        .child(canvas(|_, _, _| (), move |bounds, _, window, cx| paint_dots(bounds, window, cx)).size_full())
 }
 
 /// Circular progress ring that smoothly interpolates fill changes over 570ms M3E spring (unless reduced motion).

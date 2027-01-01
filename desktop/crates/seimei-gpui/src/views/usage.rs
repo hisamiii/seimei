@@ -639,7 +639,7 @@ fn render_session_tile(app: &SeimeiApp, s: &Value) -> gpui::AnyElement {
                 40.0,
                 bg,
                 fg,
-                Some((Icon::Spark, 19.0)),
+                Some((Icon::Clock, 19.0)),
                 state == "working",
                 phase_ms(key),
                 app.freeze_motion,

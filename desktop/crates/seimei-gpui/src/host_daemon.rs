@@ -15,15 +15,29 @@ use seimei_client::device::{self, Error, Session};
 use serde_json::json;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
+#[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(not(target_os = "linux"))]
 use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
 
 const FRESH_INTERVAL: Duration = Duration::from_secs(600);
 const PRESENCE_DEBOUNCE: Duration = Duration::from_millis(120);
 const UNPAIRED: &str = "not paired";
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icons/tray.png");
+pub(crate) const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icons/tray.png");
 
 static GLOBAL_HOST: OnceLock<Arc<GpuiHost>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostSettings {
+    pub control: bool,
+    pub commands: bool,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        HostSettings { control: true, commands: false }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresenceState {
@@ -57,6 +71,7 @@ pub struct GpuiHost {
     status: Mutex<String>,
     brand: Mutex<String>,
     note: Mutex<Option<String>>,
+    settings: Mutex<HostSettings>,
     presence_tx: watch::Sender<PresenceState>,
     events_tx: broadcast::Sender<HostEvent>,
     shutdown_flag: AtomicBool,
@@ -96,6 +111,7 @@ impl GpuiHost {
             status: Mutex::new(UNPAIRED.into()),
             brand: Mutex::new(initial_brand),
             note: Mutex::new(None),
+            settings: Mutex::new(HostSettings::default()),
             presence_tx,
             events_tx,
             shutdown_flag: AtomicBool::new(false),
@@ -116,6 +132,31 @@ impl GpuiHost {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn settings(&self) -> HostSettings {
+        *self.settings.lock().unwrap()
+    }
+
+    pub fn set_control(&self, on: bool) {
+        self.settings.lock().unwrap().control = on;
+    }
+
+    pub fn set_commands(&self, on: bool) {
+        self.settings.lock().unwrap().commands = on;
+    }
+
+    pub fn indicator_text(&self) -> String {
+        format!("{}: {}", self.brand(), self.status())
+    }
+
+    /// Sends the server interrupt request for the paired device.
+    pub fn emergency_stop(&self) {
+        if let Some(sess) = self.session.lock().unwrap().clone() {
+            tokio::spawn(async move {
+                let _ = sess.post("api/interrupt", json!({})).await;
+            });
+        }
     }
 
     pub fn status(&self) -> String {
@@ -494,6 +535,7 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
 
 // ---------- system tray icon & menu ----------
 
+#[cfg(not(target_os = "linux"))]
 fn load_tray_icon() -> Result<TrayIconImage, String> {
     static CACHED: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
     let (rgba, w, h) = CACHED.get_or_init(|| {
@@ -511,6 +553,7 @@ fn load_tray_icon() -> Result<TrayIconImage, String> {
     TrayIconImage::from_rgba(rgba.clone(), *w, *h).map_err(|e| e.to_string())
 }
 
+#[cfg(not(target_os = "linux"))]
 struct TrayHandles {
     tray: TrayIcon,
     state: MenuItem,
@@ -520,6 +563,7 @@ struct TrayHandles {
     last_brand: String,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_tray_handles(host: &GpuiHost) -> Result<TrayHandles, String> {
     let at_login = host.autostart();
     let b = host.brand();
@@ -545,6 +589,7 @@ fn build_tray_handles(host: &GpuiHost) -> Result<TrayHandles, String> {
     Ok(TrayHandles { tray, state, open, login, last_text: String::new(), last_brand: b })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn handle_tray_menu_event(
     event: MenuEvent,
     handles: &TrayHandles,
@@ -572,6 +617,7 @@ fn handle_tray_menu_event(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn refresh_tray_indicator(handles: &mut TrayHandles, host: &GpuiHost) {
     let b = host.brand();
     if b != handles.last_brand {
@@ -592,50 +638,7 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
     #[cfg(target_os = "linux")]
     {
         let _ = cx;
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            eprintln!("seimei: tray disabled in headless session");
-            return;
-        }
-        let _ = std::thread::Builder::new().name("seimei-tray".into()).spawn(move || {
-            if gtk::init().is_err() {
-                eprintln!("seimei: tray unavailable (GTK init failed)");
-                return;
-            }
-            let handles = match build_tray_handles(&host) {
-                Ok(h) => std::rc::Rc::new(std::cell::RefCell::new(h)),
-                Err(e) => {
-                    eprintln!("seimei: tray unavailable: {e}");
-                    return;
-                }
-            };
-            refresh_tray_indicator(&mut handles.borrow_mut(), &host);
-
-            let h_menu = handles.clone();
-            let host_menu = host.clone();
-            let rt_menu = rt.clone();
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                if host_menu.is_shutting_down() {
-                    gtk::main_quit();
-                    return glib::ControlFlow::Break;
-                }
-                while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    handle_tray_menu_event(ev, &h_menu.borrow(), &host_menu, &rt_menu);
-                }
-                glib::ControlFlow::Continue
-            });
-
-            let h_ind = handles.clone();
-            let host_ind = host.clone();
-            glib::timeout_add_local(Duration::from_secs(2), move || {
-                if host_ind.is_shutting_down() {
-                    return glib::ControlFlow::Break;
-                }
-                refresh_tray_indicator(&mut h_ind.borrow_mut(), &host_ind);
-                glib::ControlFlow::Continue
-            });
-
-            gtk::main();
-        });
+        crate::tray_linux::start(host, rt);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -753,7 +756,15 @@ mod tests {
 
     #[test]
     fn tray_icon_decodes() {
-        assert!(load_tray_icon().is_ok());
+        #[cfg(target_os = "linux")]
+        {
+            let (w, h, bytes) = crate::tray_linux::load_icon_pixmap();
+            assert!(w > 0 && h > 0 && bytes.len() == (w as usize) * (h as usize) * 4);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(load_tray_icon().is_ok());
+        }
     }
 
     #[test]

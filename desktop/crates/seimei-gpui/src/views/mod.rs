@@ -172,10 +172,16 @@ pub fn sheet_footer(
     div()
         .flex()
         .justify_end()
-        .gap(px(8.0))
+        .gap(px(2.0))
         .pt(px(4.0))
         .child(
-            crate::components::widgets::tonal_pill(cancel_id, "Cancel", t).h(px(40.0)).on_click(cx.listener(on_cancel)),
+            crate::components::widgets::tonal_pill(cancel_id, "Cancel", t)
+                .h(px(40.0))
+                .rounded_tl(px(M3Shape::LG))
+                .rounded_tr(px(M3Shape::XS))
+                .rounded_bl(px(M3Shape::LG))
+                .rounded_br(px(M3Shape::XS))
+                .on_click(cx.listener(on_cancel)),
         )
         .child(action)
 }

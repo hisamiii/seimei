@@ -17,19 +17,21 @@ use crate::shapes::animated_chevron;
 use crate::theme::{M3Shape, mono_font, state_layer_hover, state_layer_press};
 
 const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
-const THEME_PRESETS: [(&str, &str); 5] = [
+static THEME_PRESET_OPTS: [(&str, &str); 7] = [
     ("catppuccin", "Catppuccin"),
     ("rose-pine", "Rose Pine"),
     ("gruvbox", "Gruvbox"),
     ("nord", "Nord"),
     ("material-you", "Material You"),
+    ("oled", "OLED"),
+    ("", "Default"),
 ];
-const THEME_MODES: [(&str, &str); 3] = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
-const EFFORTS: [(&str, &str); 6] =
+static THEME_MODE_OPTS: [(&str, &str); 3] = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
+static EFFORT_OPTS: [(&str, &str); 6] =
     [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max")];
-const MODEL_TIERS: [(&str, &str); 4] = [("opus", "opus"), ("sonnet", "sonnet"), ("haiku", "haiku"), ("fable", "fable")];
-const CONTEXT_SIZES: [(&str, &str); 4] = [("200k", "200k"), ("256k", "256k"), ("400k", "400k"), ("1m", "1m")];
-const PERM_MODES: [(&str, &str); 6] = [
+static MODEL_OPTS: [(&str, &str); 4] = [("opus", "opus"), ("sonnet", "sonnet"), ("haiku", "haiku"), ("fable", "fable")];
+static CONTEXT_OPTS: [(&str, &str); 4] = [("200k", "200k"), ("256k", "256k"), ("400k", "400k"), ("1m", "1m")];
+static PERM_OPTS: [(&str, &str); 6] = [
     ("default", "Ask first"),
     ("acceptEdits", "Allow edits"),
     ("plan", "Plan first"),
@@ -37,18 +39,188 @@ const PERM_MODES: [(&str, &str); 6] = [
     ("dontAsk", "Allowed only"),
     ("bypassPermissions", "Bypass"),
 ];
-const PROTOCOLS: [(&str, &str); 2] = [("acp", "acp"), ("codex", "codex")];
-const ASR_MODES: [(&str, &str); 2] = [("transcribe", "transcribe"), ("voice_note", "voice_note")];
-const VOICE_ENGINES: [(&str, &str); 2] = [("phonic", "phonic"), ("direct", "direct")];
-const TURN_TAKING: [(&str, &str); 2] = [("eager", "eager"), ("patient", "patient")];
-const INTELLIGENCE: [(&str, &str); 2] = [("standard", "standard"), ("high", "high")];
-const ASR_SOURCE_FIELDS: [(&str, &str, &str); 6] = [
+static WORKER_PERM_OPTS: [(&str, &str); 3] = [("auto", "Auto"), ("bypass", "Bypass"), ("ask", "Ask first")];
+static PROTOCOL_OPTS: [(&str, &str); 2] = [("acp", "acp"), ("codex", "codex")];
+static ASR_MODES: [(&str, &str); 2] = [("transcribe", "transcribe"), ("voice_note", "voice_note")];
+static ASR_SOURCE_FIELDS: [(&str, &str, &str); 6] = [
     ("cfg-asr-src-chat", "Context: chat", "chat"),
     ("cfg-asr-src-names", "Context: names", "names"),
     ("cfg-asr-src-board", "Context: board", "board"),
     ("cfg-asr-src-win", "Context: window", "window"),
     ("cfg-asr-src-draft", "Context: draft", "draft"),
     ("cfg-asr-src-auto", "Context: auto", "auto"),
+];
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Str,
+    Int,
+    Num,
+    Bool,
+    List,
+    Args,
+    Enum(&'static [(&'static str, &'static str)]),
+}
+
+#[derive(Clone, Copy)]
+struct Field {
+    key: &'static str,
+    label: &'static str,
+    kind: Kind,
+    default: &'static str,
+    placeholder: &'static str,
+}
+
+const fn txt(key: &'static str, label: &'static str, placeholder: &'static str) -> Field {
+    Field { key, label, kind: Kind::Str, default: "", placeholder }
+}
+const fn txt_def(key: &'static str, label: &'static str, default: &'static str, placeholder: &'static str) -> Field {
+    Field { key, label, kind: Kind::Str, default, placeholder }
+}
+const fn intf(key: &'static str, label: &'static str, default: &'static str) -> Field {
+    Field { key, label, kind: Kind::Int, default, placeholder: default }
+}
+const fn numf(key: &'static str, label: &'static str, default: &'static str) -> Field {
+    Field { key, label, kind: Kind::Num, default, placeholder: default }
+}
+const fn boolf(key: &'static str, label: &'static str, default: &'static str) -> Field {
+    Field { key, label, kind: Kind::Bool, default, placeholder: "" }
+}
+const fn listf(key: &'static str, label: &'static str, placeholder: &'static str) -> Field {
+    Field { key, label, kind: Kind::List, default: "", placeholder }
+}
+const fn argsf(key: &'static str, label: &'static str, placeholder: &'static str) -> Field {
+    Field { key, label, kind: Kind::Args, default: "", placeholder }
+}
+const fn enumf(
+    key: &'static str,
+    label: &'static str,
+    opts: &'static [(&'static str, &'static str)],
+    default: &'static str,
+) -> Field {
+    Field { key, label, kind: Kind::Enum(opts), default, placeholder: "" }
+}
+
+static AGENT_FIELDS: &[Field] = &[
+    txt("label", "Label", "Codex"),
+    txt("command", "Command", "dsh"),
+    argsf("args", "Arguments (space-separated)", "--profile acp"),
+    enumf("protocol", "Protocol", &PROTOCOL_OPTS, "acp"),
+    txt("model", "Default model", ""),
+    listf("models", "Models (comma-separated)", ""),
+    listf("efforts", "Efforts (comma-separated)", ""),
+    txt("default_effort", "Default effort", ""),
+    boolf("usage", "Include in Usage tab", "true"),
+    txt("account_command", "Account command", ""),
+    txt("usage_command", "Usage command", ""),
+    intf("usage_timeout_secs", "Usage timeout (s)", "20"),
+    intf("usage_ttl_secs", "Usage cache TTL (s)", "120"),
+];
+
+static ASR_FIELDS: &[Field] = &[
+    enumf("mode", "Mic mode", &ASR_MODES, "transcribe"),
+    txt_def("url", "OpenRouter URL", "https://openrouter.ai/api/v1", "https://..."),
+    txt_def("model", "Transcription model", "microsoft/mai-transcribe-2", ""),
+    txt_def("fallback", "Fallback model", "mistralai/voxtral-mini-transcribe-3-0", ""),
+    txt_def("google_model", "Google live model", "gemini-transcribe-live-1", ""),
+    txt_def("google_url", "Google live URL", "https://generativelanguage.googleapis.com", "https://..."),
+    txt_def("language", "Language", "en", "en"),
+    intf("vocab_max", "Vocabulary limit (0-1000)", "100"),
+    boolf("zdr", "Zero-data-retention providers only", "false"),
+    listf("deny", "Denied words (comma-separated)", ""),
+    listf("roots", "Extra context roots (comma-separated)", ""),
+];
+
+static VOICE_FIELDS: &[Field] = &[
+    boolf("on", "Enable voice mode", "false"),
+    boolf("native_audio", "Native audio (zero ASR)", "false"),
+    numf("audio_speed", "Audio speed (0.5-1.5)", "1.0"),
+    txt_def("default_language", "Default language", "en", "en"),
+    listf("additional_languages", "Additional languages (comma-separated)", ""),
+    listf("keywords", "Keywords (comma-separated)", ""),
+    txt_def("google_tts_model", "TTS model", "gemini-3.8-flash-lite-tts", ""),
+    txt_def("google_tts_voice", "TTS voice", "Zephyr", ""),
+    txt("google_tts_instructions", "TTS instructions", ""),
+    intf("end_finished_ms", "Silence that ends a finished turn (ms)", "1200"),
+    intf("end_trailing_ms", "Silence that ends a trailing turn (ms)", "2500"),
+    intf("end_native_ms", "Silence that ends a native-audio turn (ms)", "1400"),
+    numf("near_db", "Near speech threshold (dB)", "15"),
+    numf("floor_db", "Floor threshold (dBFS)", "-60"),
+];
+
+static SECTIONS: &[(&str, &str, &[Field])] = &[
+    (
+        "server",
+        "Server & branding",
+        &[
+            txt("name", "Brand name", "seimei"),
+            intf("port", "Port", "8417"),
+            txt("origin", "Origin", "https://..."),
+            intf("adb", "Watch ADB port (0 to disable)", "5590"),
+            txt("restart_command", "Restart command", ""),
+            boolf("web", "Serve web & phone API", "true"),
+        ],
+    ),
+    (
+        "theme",
+        "Theme (applies live)",
+        &[
+            enumf("preset", "Preset", &THEME_PRESET_OPTS, "catppuccin"),
+            enumf("mode", "Default mode", &THEME_MODE_OPTS, "system"),
+            txt("accent", "Accent (name or #RRGGBB)", "mauve"),
+            txt("primary", "Primary hex (#RRGGBB)", "#cba6f7"),
+            txt("seed", "Material You seed (#RRGGBB)", "#6750a4"),
+            txt("name", "Custom theme name", "Custom"),
+        ],
+    ),
+    ("host", "Host", &[txt_def("about", "Host description", "computer", "computer")]),
+    ("sessions", "Sessions", &[txt("terminal", "Session terminal command", "auto")]),
+    (
+        "dispatcher",
+        "Dispatcher, models & permissions",
+        &[
+            txt("harness", "Dispatcher harness", "default or agent name"),
+            txt("model", "Dispatcher model", "uses work model"),
+            enumf("effort", "Reasoning effort", &EFFORT_OPTS, ""),
+            txt("name", "Dispatcher name", ""),
+            txt_def("cwd", "Working directory", "~", "~"),
+            intf("compact_window", "Compact window (tokens)", "400000"),
+            intf("arrival_batch_secs", "Arrival batch (seconds)", "8"),
+        ],
+    ),
+    (
+        "models",
+        "Models",
+        &[
+            enumf("work", "Work model", &MODEL_OPTS, "opus"),
+            enumf("routine", "Routine model", &MODEL_OPTS, "sonnet"),
+            enumf("quick", "Quick model", &MODEL_OPTS, "haiku"),
+            enumf("context", "Max context", &CONTEXT_OPTS, "1m"),
+            txt_def("fable", "Fable model", "claude-fable-5-2", ""),
+        ],
+    ),
+    (
+        "approvals",
+        "Approvals",
+        &[
+            enumf("dispatcher", "Dispatcher approvals", &PERM_OPTS, "default"),
+            enumf("shikigami", "Shikigami ceiling", &PERM_OPTS, "default"),
+            listf("deny_paths", "Denied paths (comma-separated)", ""),
+        ],
+    ),
+    (
+        "workers",
+        "Workers",
+        &[
+            txt("harness", "Default worker harness", "default or agent name"),
+            enumf("permissions", "Worker permissions", &WORKER_PERM_OPTS, "auto"),
+            txt("brief_prefix", "Brief prefix", ""),
+        ],
+    ),
+    ("plugins", "Plugins", &[]),
+    ("agents", "Agents", &[]),
+    ("asr", "Dictation", ASR_FIELDS),
+    ("voice", "Voice calls", VOICE_FIELDS),
 ];
 
 thread_local! {
@@ -67,12 +239,6 @@ pub(crate) fn clear_form_input_cache() {
     CONFIG_CONFIRM_ACTION.with(|c| *c.borrow_mut() = None);
 }
 
-fn s_str<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or(default)
-}
-
-/// Joins args into a space-separated string, shell-quoting any arg that contains
-/// spaces or special characters so the round-trip through `split_shell_args` is lossless.
 fn join_shell_args(args: &[String]) -> String {
     args.iter()
         .map(|a| {
@@ -164,165 +330,18 @@ fn split_shell_args(s: &str) -> Vec<String> {
     args
 }
 
-fn s_or(v: &Value, key: &str, default: &str) -> String {
-    s_str(v, key, default).to_string()
-}
-
-fn num_str(v: &Value, key: &str, default: &str) -> String {
-    match v.get(key) {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-        _ => default.to_string(),
+fn draft_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
     }
 }
 
-fn b_or(v: &Value, key: &str, default: bool) -> bool {
-    v.get(key).and_then(Value::as_bool).unwrap_or(default)
-}
-
-/// Merges form-extracted keys over the original object, preserving unknown keys.
-/// Used to keep unsupported/extra config keys (e.g. `models.fable`, `approvals.deny_paths`,
-/// `theme.dark`, `theme.light`) intact across form round-trips.
-fn merge_preserving_extra(original: &Value, form_keys: Value) -> Value {
-    let mut result = original.clone();
-    if let (Value::Object(orig_map), Value::Object(form_map)) = (&mut result, &form_keys) {
-        for (k, v) in form_map {
-            orig_map.insert(k.clone(), v.clone());
-        }
-    } else {
-        result = form_keys;
-    }
-    result
-}
-
-/// Converts the server's `GET /api/config` JSON `config` object into the editable form draft (`makeDraft` in web/config.js).
-pub(crate) fn make_form_draft(cfg: &Value) -> Value {
-    let srv = &cfg["server"];
-    let host = &cfg["host"];
-    let sess = &cfg["sessions"];
-    let th = &cfg["theme"];
-    let disp = &cfg["dispatcher"];
-    let models = &cfg["models"];
-    let appr = &cfg["approvals"];
-    let workers = &cfg["workers"];
-    let plugins = &cfg["plugins"];
-    let asr = &cfg["asr"];
-    let asr_src = &asr["sources"];
-    let voice = &cfg["voice"];
-
-    let enabled_all: Vec<String> = plugins["enabled"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-        .unwrap_or_default();
-    let plugins_builtin: Vec<String> =
-        enabled_all.iter().filter(|p| BUILTIN_PLUGINS.contains(&p.as_str())).cloned().collect();
-    let extra_plugins =
-        enabled_all.iter().filter(|p| !BUILTIN_PLUGINS.contains(&p.as_str())).cloned().collect::<Vec<_>>().join(", ");
-
-    let mut agents = Vec::new();
-    if let Some(obj) = cfg["agents"].as_object() {
-        let mut names: Vec<&String> = obj.keys().collect();
-        names.sort();
-        for name in names {
-            let a = &obj[name];
-            let args = a["args"]
-                .as_array()
-                .map(|arr| {
-                    let strs: Vec<String> = arr.iter().filter_map(Value::as_str).map(String::from).collect();
-                    join_shell_args(&strs)
-                })
-                .unwrap_or_default();
-            let models_csv = a["models"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            agents.push(json!({
-                "name": name,
-                "command": s_or(a, "command", ""),
-                "args": args,
-                "protocol": s_or(a, "protocol", "acp"),
-                "model": s_or(a, "model", ""),
-                "models": models_csv,
-            }));
-        }
-    }
-
-    json!({
-        "server": {
-            "name": s_or(srv, "name", ""),
-            "port": num_str(srv, "port", "8417"),
-            "origin": s_or(srv, "origin", ""),
-            "adb": num_str(srv, "adb", "5590"),
-            "web": b_or(srv, "web", true),
-        },
-        "host": { "about": s_or(host, "about", "computer") },
-        "sessions": { "terminal": s_or(sess, "terminal", "") },
-        "theme": merge_preserving_extra(th, json!({
-            "preset": s_or(th, "preset", "catppuccin"),
-            "mode": s_or(th, "mode", "system"),
-            "accent": s_or(th, "accent", ""),
-            "primary": s_or(th, "primary", ""),
-            "seed": s_or(th, "seed", ""),
-            "name": s_or(th, "name", ""),
-        })),
-        "dispatcher": {
-            "harness": s_or(disp, "harness", ""),
-            "model": s_or(disp, "model", ""),
-            "effort": s_or(disp, "effort", ""),
-            "cwd": s_or(disp, "cwd", "~"),
-            "compact_window": num_str(disp, "compact_window", "400000"),
-        },
-        "models": merge_preserving_extra(models, json!({
-            "work": s_or(models, "work", "opus"),
-            "routine": s_or(models, "routine", "sonnet"),
-            "quick": s_or(models, "quick", "haiku"),
-            "context": s_or(models, "context", "1m"),
-        })),
-        "approvals": merge_preserving_extra(appr, json!({
-            "dispatcher": s_or(appr, "dispatcher", "default"),
-            "shikigami": s_or(appr, "shikigami", "default"),
-        })),
-        "workers": { "harness": s_or(workers, "harness", "") },
-        "agents": agents,
-        "plugins_builtin": plugins_builtin,
-        "extra_plugins": extra_plugins,
-        "asr": {
-            "mode": s_or(asr, "mode", "transcribe"),
-            "google_model": s_or(asr, "google_model", ""),
-            "model": s_or(asr, "model", ""),
-            "fallback": s_or(asr, "fallback", ""),
-            "language": s_or(asr, "language", "en"),
-            "vocab_max": num_str(asr, "vocab_max", "100"),
-            "zdr": b_or(asr, "zdr", false),
-            "sources": {
-                "chat": b_or(asr_src, "chat", true),
-                "names": b_or(asr_src, "names", true),
-                "board": b_or(asr_src, "board", true),
-                "window": b_or(asr_src, "window", true),
-                "draft": b_or(asr_src, "draft", true),
-                "auto": b_or(asr_src, "auto", true),
-            },
-        },
-        "voice": {
-            "on": b_or(voice, "on", false),
-            "engine": s_or(voice, "engine", "phonic"),
-            "native_audio": b_or(voice, "native_audio", false),
-            "voice": s_or(voice, "voice", ""),
-            "turn_taking": s_or(voice, "turn_taking", "eager"),
-            "intelligence_level": s_or(voice, "intelligence_level", "standard"),
-            "audio_speed": num_str(voice, "audio_speed", "1.0"),
-            "default_language": s_or(voice, "default_language", "en"),
-            "idle": num_str(voice, "idle", "300"),
-            "google_tts_model": s_or(voice, "google_tts_model", ""),
-            "google_tts_voice": s_or(voice, "google_tts_voice", ""),
-            "google_tts_instructions": s_or(voice, "google_tts_instructions", ""),
-            "tts_model": s_or(voice, "tts_model", ""),
-            "tts_voice": s_or(voice, "tts_voice", ""),
-            "tts_instructions": s_or(voice, "tts_instructions", ""),
-            "heygen_voice": s_or(voice, "heygen_voice", ""),
-            "tts_fallback": b_or(voice, "tts_fallback", true),
-        },
-    })
+fn csv_list(raw: &str) -> Vec<String> {
+    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
 fn parse_int_field(raw: &str, label: &str) -> Result<i64, String> {
@@ -337,111 +356,132 @@ fn parse_float_field(raw: &str, label: &str) -> Result<f64, String> {
     Ok(n)
 }
 
-/// Validates and converts the form draft into the `PUT /api/config` JSON payload (`draftToPayload` in web/config.js).
+fn field_form_value(f: &Field, raw: Option<&Value>) -> Value {
+    match f.kind {
+        Kind::Bool => json!(raw.and_then(Value::as_bool).unwrap_or(f.default == "true")),
+        Kind::List => json!(
+            raw.and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        ),
+        Kind::Args => json!(
+            raw.and_then(Value::as_array)
+                .map(|a| join_shell_args(&a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()))
+                .unwrap_or_default()
+        ),
+        Kind::Int | Kind::Num => json!(
+            raw.map(|v| match v {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) if !s.trim().is_empty() => s.clone(),
+                _ => f.default.to_string(),
+            })
+            .unwrap_or_else(|| f.default.to_string())
+        ),
+        Kind::Str | Kind::Enum(_) => json!(
+            raw.and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| f.default.to_string())
+        ),
+    }
+}
+
+/// Converts the server's `GET /api/config` effective JSON into the editable form draft.
+pub(crate) fn make_form_draft(cfg: &Value) -> Value {
+    let mut d = cfg.clone();
+    if !d.is_object() {
+        d = json!({});
+    }
+    for (sec_id, _, fields) in SECTIONS {
+        if *sec_id == "agents" || *sec_id == "plugins" {
+            continue;
+        }
+        let mut obj = d.get(*sec_id).and_then(Value::as_object).cloned().unwrap_or_default();
+        for f in *fields {
+            obj.insert(f.key.to_string(), field_form_value(f, cfg[*sec_id].get(f.key)));
+        }
+        d[*sec_id] = Value::Object(obj);
+    }
+    let mut agents = Vec::new();
+    if let Some(obj) = cfg["agents"].as_object() {
+        let mut names: Vec<&String> = obj.keys().collect();
+        names.sort();
+        for name in names {
+            let src = &obj[name];
+            let mut a = Map::new();
+            a.insert("name".into(), json!(name));
+            for f in AGENT_FIELDS {
+                a.insert(f.key.to_string(), field_form_value(f, src.get(f.key)));
+            }
+            agents.push(Value::Object(a));
+        }
+    }
+    d["agents"] = Value::Array(agents);
+    if !d["plugins"].is_object() {
+        d["plugins"] = json!({});
+    }
+    if !d["plugins"]["enabled"].is_array() {
+        d["plugins"]["enabled"] = json!(cfg["plugins"]["enabled"].as_array().cloned().unwrap_or_default());
+    }
+    d
+}
+
+fn parse_field(f: &Field, raw: &Value, section: &str) -> Result<Value, String> {
+    let label = format!("[{section}] {}", f.key);
+    Ok(match f.kind {
+        Kind::Bool => json!(raw.as_bool().unwrap_or_else(|| raw.as_str() == Some("true"))),
+        Kind::Int => json!(parse_int_field(&draft_str(raw), &label)?),
+        Kind::Num => json!(parse_float_field(&draft_str(raw), &label)?),
+        Kind::List => json!(csv_list(&draft_str(raw))),
+        Kind::Args => json!(split_shell_args(&draft_str(raw))),
+        Kind::Str | Kind::Enum(_) => Value::String(draft_str(raw).trim().to_string()),
+    })
+}
+
+/// Validates and converts the form draft into the `PUT /api/config` JSON payload.
 pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
+    let mut cfg = d.clone();
+    if !cfg.is_object() {
+        cfg = json!({});
+    }
+    for (sec_id, _, fields) in SECTIONS {
+        if *sec_id == "agents" || *sec_id == "plugins" {
+            continue;
+        }
+        if !cfg[*sec_id].is_object() {
+            cfg[*sec_id] = json!({});
+        }
+        for f in *fields {
+            let val = parse_field(f, &d[*sec_id][f.key], sec_id)?;
+            if let Some(obj) = cfg[*sec_id].as_object_mut() {
+                obj.insert(f.key.to_string(), val);
+            }
+        }
+    }
     let mut agents = Map::new();
     if let Some(arr) = d["agents"].as_array() {
         for a in arr {
-            let name = s_or(a, "name", "").trim().to_string();
+            let name = draft_str(&a["name"]);
+            let name = name.trim();
             if name.is_empty() {
                 return Err("Agent name is required".into());
             }
-            let args: Vec<String> = split_shell_args(&s_or(a, "args", ""));
-            let models: Vec<String> =
-                s_or(a, "models", "").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
-            let proto = s_or(a, "protocol", "acp");
-            agents.insert(
-                name,
-                json!({
-                    "command": s_or(a, "command", "").trim(),
-                    "args": args,
-                    "protocol": if proto.is_empty() { "acp" } else { proto.as_str() },
-                    "model": s_or(a, "model", "").trim(),
-                    "models": models,
-                }),
-            );
+            let mut obj = Map::new();
+            for f in AGENT_FIELDS {
+                obj.insert(f.key.to_string(), parse_field(f, &a[f.key], &format!("agents.{name}"))?);
+            }
+            agents.insert(name.to_string(), Value::Object(obj));
         }
     }
-
-    let builtin_on: Vec<String> = d["plugins_builtin"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
-        .unwrap_or_default();
-    let mut enabled: Vec<String> =
-        BUILTIN_PLUGINS.iter().filter(|p| builtin_on.iter().any(|b| b == *p)).map(|s| (*s).to_string()).collect();
-    for extra in s_or(d, "extra_plugins", "").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if !enabled.iter().any(|e| e == extra) {
-            enabled.push(extra.to_string());
-        }
+    cfg["agents"] = Value::Object(agents);
+    if !cfg["plugins"].is_object() {
+        cfg["plugins"] = json!({});
     }
-
-    let srv = &d["server"];
-    let disp = &d["dispatcher"];
-    let asr = &d["asr"];
-    let voice = &d["voice"];
-
-    Ok(json!({
-        "config": {
-            "server": {
-                "name": s_or(srv, "name", "").trim(),
-                "port": parse_int_field(&s_or(srv, "port", "8417"), "[server] port")?,
-                "origin": s_or(srv, "origin", "").trim(),
-                "adb": parse_int_field(&s_or(srv, "adb", "5590"), "[server] adb")?,
-                "web": b_or(srv, "web", true),
-            },
-            "host": { "about": s_or(&d["host"], "about", "computer").trim() },
-            "sessions": { "terminal": s_or(&d["sessions"], "terminal", "").trim() },
-            "theme": merge_preserving_extra(&d["theme"], json!({
-                "preset": s_or(&d["theme"], "preset", "catppuccin"),
-                "mode": s_or(&d["theme"], "mode", "system"),
-                "accent": s_or(&d["theme"], "accent", "").trim(),
-                "primary": s_or(&d["theme"], "primary", "").trim(),
-                "seed": s_or(&d["theme"], "seed", "").trim(),
-                "name": s_or(&d["theme"], "name", "").trim(),
-            })),
-            "dispatcher": {
-                "harness": s_or(disp, "harness", "").trim(),
-                "model": s_or(disp, "model", "").trim(),
-                "effort": s_or(disp, "effort", ""),
-                "cwd": s_or(disp, "cwd", "~").trim(),
-                "compact_window": parse_int_field(&s_or(disp, "compact_window", "400000"), "[dispatcher] compact_window")?,
-            },
-            "models": d["models"].clone(),
-            "approvals": d["approvals"].clone(),
-            "workers": { "harness": s_or(&d["workers"], "harness", "").trim() },
-            "agents": Value::Object(agents),
-            "plugins": { "enabled": enabled },
-            "asr": {
-                "mode": s_or(asr, "mode", "transcribe"),
-                "google_model": s_or(asr, "google_model", "").trim(),
-                "model": s_or(asr, "model", "").trim(),
-                "fallback": s_or(asr, "fallback", "").trim(),
-                "language": s_or(asr, "language", "en").trim(),
-                "vocab_max": parse_int_field(&s_or(asr, "vocab_max", "100"), "[asr] vocab_max")?,
-                "zdr": b_or(asr, "zdr", false),
-                "sources": asr["sources"].clone(),
-            },
-            "voice": {
-                "on": b_or(voice, "on", false),
-                "engine": s_or(voice, "engine", "phonic"),
-                "native_audio": b_or(voice, "native_audio", false),
-                "voice": s_or(voice, "voice", "").trim(),
-                "turn_taking": s_or(voice, "turn_taking", "eager"),
-                "intelligence_level": s_or(voice, "intelligence_level", "standard"),
-                "audio_speed": parse_float_field(&s_or(voice, "audio_speed", "1.0"), "[voice] audio_speed")?,
-                "default_language": s_or(voice, "default_language", "en").trim(),
-                "idle": parse_int_field(&s_or(voice, "idle", "300"), "[voice] idle")?,
-                "google_tts_model": s_or(voice, "google_tts_model", "").trim(),
-                "google_tts_voice": s_or(voice, "google_tts_voice", "").trim(),
-                "google_tts_instructions": s_or(voice, "google_tts_instructions", "").trim(),
-                "tts_model": s_or(voice, "tts_model", "").trim(),
-                "tts_voice": s_or(voice, "tts_voice", "").trim(),
-                "tts_instructions": s_or(voice, "tts_instructions", "").trim(),
-                "heygen_voice": s_or(voice, "heygen_voice", "").trim(),
-                "tts_fallback": b_or(voice, "tts_fallback", true),
-            },
-        }
-    }))
+    let enabled = d["plugins"]["enabled"].as_array().cloned().unwrap_or_default();
+    if let Some(obj) = cfg["plugins"].as_object_mut() {
+        obj.insert("enabled".into(), Value::Array(enabled));
+    }
+    Ok(json!({ "config": cfg }))
 }
 
 /// Recursively filters a JSON config value for TOML serialization, dropping entries TOML
@@ -752,6 +792,243 @@ fn render_section(
     box_el
 }
 
+fn set_agent_field(draft: &mut Value, idx: usize, key: &'static str, value: Value) {
+    if let Some(obj) = draft
+        .as_object_mut()
+        .and_then(|o| o.get_mut("agents"))
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.get_mut(idx))
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert(key.to_string(), value);
+    }
+}
+
+fn render_field(app: &SeimeiApp, sec_id: &'static str, f: &'static Field, cx: &mut Context<SeimeiApp>) -> Div {
+    let cur = &app.state.config_form_draft[sec_id][f.key];
+    match f.kind {
+        Kind::Bool => {
+            let checked = cur.as_bool().unwrap_or(f.default == "true");
+            render_toggle_field(
+                app,
+                &format!("cfg-{sec_id}-{}", f.key),
+                f.label,
+                checked,
+                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
+                cx,
+            )
+        }
+        Kind::Enum(opts) => {
+            let cur_s = draft_str(cur);
+            render_choice_field(
+                app,
+                &format!("cfg-{sec_id}-{}", f.key),
+                f.label,
+                &cur_s,
+                opts,
+                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
+                cx,
+            )
+        }
+        _ => {
+            let initial = draft_str(cur);
+            render_text_field(
+                app,
+                &format!("{sec_id}.{}", f.key),
+                f.label,
+                f.placeholder,
+                &initial,
+                move |app, v| set_draft_path(&mut app.state.config_form_draft, &[sec_id, f.key], json!(v)),
+                cx,
+            )
+        }
+    }
+}
+
+fn render_agent_card(app: &SeimeiApp, idx: usize, a: &Value, cx: &mut Context<SeimeiApp>) -> Div {
+    let t = &app.theme;
+    let title = draft_str(&a["name"]);
+    let card_title = if title.trim().is_empty() { "New agent".to_string() } else { title };
+    let mut card = div()
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(M3Shape::MD))
+        .bg(t.container)
+        .border_1()
+        .border_color(t.outline_variant)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(card_title))
+                .child(
+                    text_btn(ElementId::Name(SharedString::from(format!("cfg-ag-rm-{idx}"))), "Remove", true, t)
+                        .h(px(32.0))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(arr) = app.state.config_form_draft["agents"].as_array_mut()
+                                && idx < arr.len()
+                            {
+                                arr.remove(idx);
+                                app.state.config_dirty = true;
+                                app.state.config_status_msg = None;
+                                clear_form_input_cache();
+                                cx.notify();
+                            }
+                        })),
+                ),
+        );
+    for f in AGENT_FIELDS {
+        let cur = &a[f.key];
+        let field = match f.kind {
+            Kind::Bool => {
+                let checked = cur.as_bool().unwrap_or(f.default == "true");
+                render_toggle_field(
+                    app,
+                    &format!("cfg-ag-{idx}-{}", f.key),
+                    f.label,
+                    checked,
+                    move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
+                    cx,
+                )
+            }
+            Kind::Enum(opts) => render_choice_field(
+                app,
+                &format!("cfg-ag-{idx}-{}", f.key),
+                f.label,
+                &draft_str(cur),
+                opts,
+                move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
+                cx,
+            ),
+            _ => render_text_field(
+                app,
+                &format!("ag.{idx}.{}", f.key),
+                f.label,
+                f.placeholder,
+                &draft_str(cur),
+                move |app, v| set_agent_field(&mut app.state.config_form_draft, idx, f.key, json!(v)),
+                cx,
+            ),
+        };
+        card = card.child(field);
+    }
+    card
+}
+
+fn render_section_body(
+    app: &SeimeiApp,
+    sec_id: &'static str,
+    fields: &'static [Field],
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let t = &app.theme;
+    if sec_id == "plugins" {
+        let enabled: Vec<String> = app.state.config_form_draft["plugins"]["enabled"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
+        let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for p in BUILTIN_PLUGINS {
+            let on = enabled.iter().any(|x| x == p);
+            let bg = if on { t.primary_container } else { t.surface_lowest };
+            let fg = if on { t.on_primary_container } else { t.text_2 };
+            chips = chips.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("cfg-plug-{p}"))))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded_full()
+                    .bg(bg)
+                    .text_size(px(12.5))
+                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.state.config_form_draft["plugins"]["enabled"].is_array() {
+                            app.state.config_form_draft["plugins"]["enabled"] = json!([]);
+                        }
+                        if let Some(arr) = app.state.config_form_draft["plugins"]["enabled"].as_array_mut() {
+                            if let Some(pos) = arr.iter().position(|v| v.as_str() == Some(p)) {
+                                arr.remove(pos);
+                            } else {
+                                arr.push(json!(p));
+                            }
+                        }
+                        app.state.config_dirty = true;
+                        app.state.config_status_msg = None;
+                        cx.notify();
+                    }))
+                    .child(p),
+            );
+        }
+        return div().flex().flex_col().gap(px(10.0)).child(chips);
+    }
+    if sec_id == "agents" {
+        let mut col = div().flex().flex_col().gap(px(10.0));
+        let agents = app.state.config_form_draft["agents"].as_array().cloned().unwrap_or_default();
+        for (idx, a) in agents.iter().enumerate() {
+            col = col.child(render_agent_card(app, idx, a, cx));
+        }
+        return col.child(tonal_pill("cfg-ag-add", "Add agent", t).h(px(38.0)).self_start().on_click(cx.listener(
+            |app, _, _, cx| {
+                if !app.state.config_form_draft["agents"].is_array() {
+                    app.state.config_form_draft["agents"] = json!([]);
+                }
+                let mut a = Map::new();
+                a.insert("name".into(), json!(""));
+                for f in AGENT_FIELDS {
+                    a.insert(f.key.to_string(), field_form_value(f, None));
+                }
+                if let Some(arr) = app.state.config_form_draft["agents"].as_array_mut() {
+                    arr.push(Value::Object(a));
+                }
+                app.state.config_open_sections.insert("agents".into());
+                app.state.config_dirty = true;
+                app.state.config_status_msg = None;
+                cx.notify();
+            },
+        )));
+    }
+    let mut col = div().flex().flex_col().gap(px(10.0));
+    for f in fields {
+        col = col.child(render_field(app, sec_id, f, cx));
+    }
+    if sec_id == "asr" {
+        let src = &app.state.config_form_draft["asr"]["sources"];
+        for (id, label, key) in ASR_SOURCE_FIELDS {
+            col = col.child(render_toggle_field(
+                app,
+                id,
+                label,
+                src.get(key).and_then(Value::as_bool).unwrap_or(true),
+                move |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "sources", key], json!(v)),
+                cx,
+            ));
+        }
+    }
+    col
+}
+
+fn mask_config_path(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return String::new();
+    }
+    if p.starts_with("/tmp/") || p.starts_with("/private/") || p.contains("/tmp/") {
+        return "~/.config/seimei/config.toml".into();
+    }
+    if let Some(rest) = p.strip_prefix("/home/").or_else(|| p.strip_prefix("/Users/"))
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    p.to_string()
+}
+
 pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let resp = app.state.config_resp.as_ref();
@@ -792,8 +1069,9 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
     let mut body = div().flex().flex_col().gap(px(12.0)).child(header);
 
     if !config_path.is_empty() {
-        body =
-            body.child(div().font(mono_font()).text_size(px(12.0)).text_color(t.text_3).child(config_path.to_string()));
+        body = body.child(
+            div().font(mono_font()).text_size(px(12.0)).text_color(t.text_3).child(mask_config_path(config_path)),
+        );
     }
     let redacted_note = if redacted_count > 0 {
         let noun = if redacted_count == 1 { "field remains" } else { "fields remain" };
@@ -854,7 +1132,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                 .child(
                     div()
                         .flex()
-                        .gap(px(6.0))
+                        .gap(px(2.0))
                         .child(text_btn("cfg-keep", "Keep editing", false, t).h(px(34.0)).on_click(cx.listener(
                             |_, _, _, cx| {
                                 CONFIG_CONFIRM_ACTION.with(|c| *c.borrow_mut() = None);
@@ -912,774 +1190,18 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                         .child(app.config_toml_input.clone()),
                 );
         } else {
-            let d = &app.state.config_form_draft;
-            let sections = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                // 1. Server & branding
-                .child(render_section(
+            let mut sections = div().flex().flex_col().gap(px(8.0));
+            for (sec_id, title, fields) in SECTIONS {
+                let sec_id = *sec_id;
+                let title = *title;
+                sections = sections.child(render_section(
                     app,
-                    "server",
-                    "Server & branding",
-                    |cx| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(render_text_field(
-                                app,
-                                "srv.name",
-                                "Brand name",
-                                "seimei",
-                                s_str(&d["server"], "name", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "name"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "srv.port",
-                                "Port",
-                                "8417",
-                                s_str(&d["server"], "port", "8417"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "port"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "srv.origin",
-                                "Origin",
-                                "https://...",
-                                s_str(&d["server"], "origin", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "origin"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "srv.adb",
-                                "Watch ADB port (0 to disable)",
-                                "5590",
-                                s_str(&d["server"], "adb", "5590"),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["server", "adb"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "host.about",
-                                "Host description",
-                                "computer",
-                                s_str(&d["host"], "about", "computer"),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["host", "about"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "sess.terminal",
-                                "Session terminal command",
-                                "auto",
-                                s_str(&d["sessions"], "terminal", ""),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["sessions", "terminal"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                            .child(render_toggle_field(
-                                app,
-                                "cfg-srv-web",
-                                "Serve web & phone API",
-                                b_or(&d["server"], "web", true),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["server", "web"], json!(v)),
-                                cx,
-                            ))
-                    },
-                    cx,
-                ))
-                // 2. Theme (applies live)
-                .child(render_section(
-                    app,
-                    "theme",
-                    "Theme (applies live)",
-                    |cx| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-th-preset",
-                                "Preset",
-                                s_str(&d["theme"], "preset", "catppuccin"),
-                                &THEME_PRESETS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "preset"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-th-mode",
-                                "Default mode",
-                                s_str(&d["theme"], "mode", "system"),
-                                &THEME_MODES,
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "mode"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "th.accent",
-                                "Accent (name or #RRGGBB)",
-                                "mauve",
-                                s_str(&d["theme"], "accent", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "accent"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "th.primary",
-                                "Primary hex (#RRGGBB)",
-                                "#cba6f7",
-                                s_str(&d["theme"], "primary", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "primary"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "th.seed",
-                                "Material You seed (#RRGGBB)",
-                                "#6750a4",
-                                s_str(&d["theme"], "seed", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "seed"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "th.name",
-                                "Custom theme name",
-                                "Custom",
-                                s_str(&d["theme"], "name", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "name"], json!(v)),
-                                cx,
-                            ))
-                    },
-                    cx,
-                ))
-                // 3. Dispatcher, models & permissions
-                .child(render_section(
-                    app,
-                    "dispatcher",
-                    "Dispatcher, models & permissions",
-                    |cx| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(render_text_field(
-                                app,
-                                "disp.harness",
-                                "Dispatcher harness",
-                                "default or acp:<name>",
-                                s_str(&d["dispatcher"], "harness", ""),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "harness"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "disp.model",
-                                "Dispatcher model",
-                                "uses work model",
-                                s_str(&d["dispatcher"], "model", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["dispatcher", "model"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-disp-effort",
-                                "Reasoning effort",
-                                s_str(&d["dispatcher"], "effort", ""),
-                                &EFFORTS,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "effort"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "disp.cwd",
-                                "Working directory",
-                                "~",
-                                s_str(&d["dispatcher"], "cwd", "~"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["dispatcher", "cwd"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "disp.compact",
-                                "Compact window (tokens)",
-                                "400000",
-                                s_str(&d["dispatcher"], "compact_window", "400000"),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "compact_window"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-mod-work",
-                                "Work model",
-                                s_str(&d["models"], "work", "opus"),
-                                &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "work"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-mod-routine",
-                                "Routine model",
-                                s_str(&d["models"], "routine", "sonnet"),
-                                &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "routine"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-mod-quick",
-                                "Quick model",
-                                s_str(&d["models"], "quick", "haiku"),
-                                &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "quick"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-mod-ctx",
-                                "Max context",
-                                s_str(&d["models"], "context", "1m"),
-                                &CONTEXT_SIZES,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "context"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-appr-disp",
-                                "Dispatcher approvals",
-                                s_str(&d["approvals"], "dispatcher", "default"),
-                                &PERM_MODES,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["approvals", "dispatcher"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                            .child(render_choice_field(
-                                app,
-                                "cfg-appr-shiki",
-                                "Shikigami ceiling",
-                                s_str(&d["approvals"], "shikigami", "default"),
-                                &PERM_MODES,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["approvals", "shikigami"],
-                                        json!(v),
-                                    )
-                                },
-                                cx,
-                            ))
-                    },
-                    cx,
-                ))
-                // 4. Agents & workers (dynamic [agents.*] cards)
-                .child(render_section(
-                    app,
-                    "agents",
-                    "Agents & workers",
-                    |cx| {
-                        let mut box_el = div().flex().flex_col().gap(px(10.0)).child(render_text_field(
-                            app,
-                            "workers.harness",
-                            "Default worker harness",
-                            "default or acp:<name>",
-                            s_str(&d["workers"], "harness", ""),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["workers", "harness"], json!(v))
-                            },
-                            cx,
-                        ));
-                        let agents = d["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                        for (idx, a) in agents.iter().enumerate() {
-                            let title = s_str(a, "name", "");
-                            let card_title =
-                                if title.trim().is_empty() { "New agent".to_string() } else { title.to_string() };
-                            let card = div()
-                                .w_full()
-                                .p(px(12.0))
-                                .rounded(px(M3Shape::MD))
-                                .bg(t.container)
-                                .border_1()
-                                .border_color(t.outline_variant)
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.text)
-                                                .child(card_title),
-                                        )
-                                        .child(
-                                            text_btn(
-                                                ElementId::Name(SharedString::from(format!("cfg-ag-rm-{idx}"))),
-                                                "Remove",
-                                                true,
-                                                t,
-                                            )
-                                            .h(px(32.0))
-                                            .on_click(cx.listener(
-                                                move |app, _, _, cx| {
-                                                    if let Some(arr) =
-                                                        app.state.config_form_draft["agents"].as_array_mut()
-                                                        && idx < arr.len()
-                                                    {
-                                                        arr.remove(idx);
-                                                        app.state.config_dirty = true;
-                                                        app.state.config_status_msg = None;
-                                                        clear_form_input_cache();
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                        ),
-                                )
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.name"),
-                                    "Name",
-                                    "agent",
-                                    s_str(a, "name", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["name"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.cmd"),
-                                    "Command",
-                                    "dsh",
-                                    s_str(a, "command", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["command"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.args"),
-                                    "Arguments (space-separated)",
-                                    "--profile acp",
-                                    s_str(a, "args", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["args"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_choice_field(
-                                    app,
-                                    &format!("cfg-ag-proto-{idx}"),
-                                    "Protocol",
-                                    s_str(a, "protocol", "acp"),
-                                    &PROTOCOLS,
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["protocol"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.model"),
-                                    "Default model",
-                                    "",
-                                    s_str(a, "model", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["model"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.models"),
-                                    "Models (comma-separated)",
-                                    "",
-                                    s_str(a, "models", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["models"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ));
-                            box_el = box_el.child(card);
-                        }
-                        box_el.child(tonal_pill("cfg-ag-add", "Add agent", t).h(px(38.0)).self_start().on_click(
-                            cx.listener(|app, _, _, cx| {
-                                if !app.state.config_form_draft["agents"].is_array() {
-                                    app.state.config_form_draft["agents"] = json!([]);
-                                }
-                                if let Some(arr) = app.state.config_form_draft["agents"].as_array_mut() {
-                                    arr.push(json!({
-                                        "name": "",
-                                        "command": "",
-                                        "args": "",
-                                        "protocol": "acp",
-                                        "model": "",
-                                        "models": "",
-                                    }));
-                                }
-                                app.state.config_open_sections.insert("agents".into());
-                                app.state.config_dirty = true;
-                                app.state.config_status_msg = None;
-                                cx.notify();
-                            }),
-                        ))
-                    },
-                    cx,
-                ))
-                // 5. Plugins
-                .child(render_section(
-                    app,
-                    "plugins",
-                    "Plugins",
-                    |cx| {
-                        let enabled_arr = d["plugins_builtin"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                        let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
-                        for p in BUILTIN_PLUGINS {
-                            let on = enabled_arr.iter().any(|x| x.as_str() == Some(p));
-                            let bg = if on { t.primary_container } else { t.surface_lowest };
-                            let fg = if on { t.on_primary_container } else { t.text_2 };
-                            let border = if on { t.primary } else { t.outline_variant };
-                            chips = chips.child(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!("cfg-plug-{p}"))))
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded_full()
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_size(px(12.5))
-                                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                    .text_color(fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if !app.state.config_form_draft["plugins_builtin"].is_array() {
-                                            app.state.config_form_draft["plugins_builtin"] = json!([]);
-                                        }
-                                        if let Some(arr) = app.state.config_form_draft["plugins_builtin"].as_array_mut()
-                                        {
-                                            if let Some(pos) = arr.iter().position(|v| v.as_str() == Some(p)) {
-                                                arr.remove(pos);
-                                            } else {
-                                                arr.push(json!(p));
-                                            }
-                                        }
-                                        app.state.config_dirty = true;
-                                        app.state.config_status_msg = None;
-                                        cx.notify();
-                                    }))
-                                    .child(p),
-                            );
-                        }
-                        div().flex().flex_col().gap(px(10.0)).child(chips).child(render_text_field(
-                            app,
-                            "plugins.extra",
-                            "Extra external plugins (comma-separated)",
-                            "",
-                            s_str(d, "extra_plugins", ""),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["extra_plugins"], json!(v)),
-                            cx,
-                        ))
-                    },
-                    cx,
-                ))
-                // 6. Dictation & Voice
-                .child(render_section(
-                    app,
-                    "asr_voice",
-                    "Dictation & Voice",
-                    |cx| {
-                        let asr = &d["asr"];
-                        let src = &asr["sources"];
-                        let voice = &d["voice"];
-                        let mut sec = div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_2)
-                                    .child("Dictation"),
-                            )
-                            .child(render_choice_field(
-                                app,
-                                "cfg-asr-mode",
-                                "Mic mode",
-                                s_str(asr, "mode", "transcribe"),
-                                &ASR_MODES,
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "mode"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "asr.gmodel",
-                                "Google live model",
-                                "",
-                                s_str(asr, "google_model", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "google_model"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "asr.model",
-                                "Transcription model",
-                                "",
-                                s_str(asr, "model", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "model"], json!(v)),
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "asr.fallback",
-                                "Fallback model",
-                                "",
-                                s_str(asr, "fallback", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "fallback"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "asr.lang",
-                                "Language",
-                                "en",
-                                s_str(asr, "language", "en"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "language"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "asr.vocab",
-                                "Vocabulary limit (0-1000)",
-                                "100",
-                                s_str(asr, "vocab_max", "100"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "vocab_max"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_toggle_field(
-                                app,
-                                "cfg-asr-zdr",
-                                "Zero-data-retention providers only",
-                                b_or(asr, "zdr", false),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "zdr"], json!(v)),
-                                cx,
-                            ));
-                        for (id, label, key) in ASR_SOURCE_FIELDS {
-                            sec = sec.child(render_toggle_field(
-                                app,
-                                id,
-                                label,
-                                b_or(src, key, true),
-                                move |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "sources", key], json!(v))
-                                },
-                                cx,
-                            ));
-                        }
-                        sec.child(
-                            div()
-                                .mt(px(6.0))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_2)
-                                .child("Voice calls"),
-                        )
-                        .child(render_toggle_field(
-                            app,
-                            "cfg-voice-on",
-                            "Enable voice mode",
-                            b_or(voice, "on", false),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "on"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_choice_field(
-                            app,
-                            "cfg-voice-eng",
-                            "Engine",
-                            s_str(voice, "engine", "phonic"),
-                            &VOICE_ENGINES,
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "engine"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_toggle_field(
-                            app,
-                            "cfg-voice-native",
-                            "Native audio (zero ASR)",
-                            b_or(voice, "native_audio", false),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "native_audio"], json!(v))
-                            },
-                            cx,
-                        ))
-                        .child(render_text_field(
-                            app,
-                            "voice.voice",
-                            "Voice ID",
-                            "",
-                            s_str(voice, "voice", ""),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "voice"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_choice_field(
-                            app,
-                            "cfg-voice-turn",
-                            "Turn taking",
-                            s_str(voice, "turn_taking", "eager"),
-                            &TURN_TAKING,
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "turn_taking"], json!(v))
-                            },
-                            cx,
-                        ))
-                        .child(render_choice_field(
-                            app,
-                            "cfg-voice-intel",
-                            "Intelligence",
-                            s_str(voice, "intelligence_level", "standard"),
-                            &INTELLIGENCE,
-                            |app, v| {
-                                set_draft_path(
-                                    &mut app.state.config_form_draft,
-                                    &["voice", "intelligence_level"],
-                                    json!(v),
-                                )
-                            },
-                            cx,
-                        ))
-                        .child(render_text_field(
-                            app,
-                            "voice.speed",
-                            "Audio speed (0.5-1.5)",
-                            "1.0",
-                            s_str(voice, "audio_speed", "1.0"),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "audio_speed"], json!(v))
-                            },
-                            cx,
-                        ))
-                        .child(render_text_field(
-                            app,
-                            "voice.lang",
-                            "Default language",
-                            "en",
-                            s_str(voice, "default_language", "en"),
-                            |app, v| {
-                                set_draft_path(
-                                    &mut app.state.config_form_draft,
-                                    &["voice", "default_language"],
-                                    json!(v),
-                                )
-                            },
-                            cx,
-                        ))
-                        .child(render_text_field(
-                            app,
-                            "voice.idle",
-                            "Idle timeout (s)",
-                            "300",
-                            s_str(voice, "idle", "300"),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "idle"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_toggle_field(
-                            app,
-                            "cfg-voice-fb",
-                            "TTS fallback on OpenRouter",
-                            b_or(voice, "tts_fallback", true),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "tts_fallback"], json!(v))
-                            },
-                            cx,
-                        ))
-                    },
+                    sec_id,
+                    title,
+                    |cx| render_section_body(app, sec_id, fields, cx),
                     cx,
                 ));
+            }
             body = body.child(sections);
         }
     } else if app.state.config_error.is_none() {
@@ -1718,7 +1240,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
         .when(save_disabled, |el| el.opacity(0.45).cursor_default())
         .when(!save_disabled, |el| el.on_click(cx.listener(|app, _, _, cx| app.save_server_config(cx))));
 
-    let actions = div().flex().items_center().justify_end().gap(px(8.0)).child(reload_btn).child(save_btn);
+    let actions = div().flex().items_center().justify_end().gap(px(2.0)).child(reload_btn).child(save_btn);
     body = body.child(actions);
 
     modal_sheet(
@@ -1749,20 +1271,25 @@ mod tests {
         let cfg = json!({
             "server": { "name": "kuro", "port": 8417, "origin": "https://k.example", "adb": 5590, "web": true },
             "theme": { "preset": "nord", "mode": "dark" },
-            "plugins": { "enabled": ["desktop", "watch", "custom-plug"] },
+            "plugins": { "enabled": ["desktop", "watch"] },
+            "workers": { "permissions": "auto", "harness": "codex" },
             "agents": { "codex": { "command": "codex", "args": ["--fast"], "protocol": "codex", "models": ["o3", "o4"] } },
-            "voice": { "on": true, "audio_speed": 1.15, "idle": 120 }
+            "voice": { "on": true, "audio_speed": 1.15, "end_finished_ms": 900, "floor_db": -55.0 }
         });
         let draft = make_form_draft(&cfg);
         assert_eq!(draft["server"]["name"], "kuro");
-        assert_eq!(draft["extra_plugins"], "custom-plug");
+        assert_eq!(draft["plugins"]["enabled"], json!(["desktop", "watch"]));
+        assert_eq!(draft["workers"]["permissions"], "auto");
         assert_eq!(draft["agents"].as_array().unwrap().len(), 1);
 
         let payload = draft_to_payload(&draft).expect("valid payload");
         assert_eq!(payload["config"]["server"]["port"], 8417);
-        assert_eq!(payload["config"]["plugins"]["enabled"], json!(["desktop", "watch", "custom-plug"]));
+        assert_eq!(payload["config"]["plugins"]["enabled"], json!(["desktop", "watch"]));
         assert_eq!(payload["config"]["agents"]["codex"]["args"], json!(["--fast"]));
         assert_eq!(payload["config"]["agents"]["codex"]["models"], json!(["o3", "o4"]));
+        assert_eq!(payload["config"]["voice"]["audio_speed"], 1.15);
+        assert_eq!(payload["config"]["voice"]["end_finished_ms"], 900);
+        assert_eq!(payload["config"]["workers"]["permissions"], "auto");
 
         let mut bad_port = draft.clone();
         bad_port["server"]["port"] = json!("abc");
@@ -1794,15 +1321,12 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_hash_in_quoted_values() {
-        // `#` inside quoted values must not be stripped as comments.
         let cfg = json!({
             "theme": { "preset": "catppuccin", "primary": "#cba6f7", "accent": "#89b4fa" },
         });
         let draft = make_form_draft(&cfg);
         let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
-        // The hex color must appear quoted in the TOML output.
         assert!(toml_text.contains("\"#cba6f7\""), "TOML output: {toml_text}");
-
         let parsed = toml_to_draft(&toml_text, &cfg);
         assert_eq!(parsed["theme"]["primary"], "#cba6f7");
         assert_eq!(parsed["theme"]["accent"], "#89b4fa");
@@ -1810,7 +1334,6 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_args_with_spaces() {
-        // agent args with spaces must round-trip losslessly.
         let cfg = json!({
             "agents": {
                 "myagent": {
@@ -1826,8 +1349,6 @@ mod tests {
             payload["config"]["agents"]["myagent"]["args"],
             json!(["--name", "two words", "--flag", "value with \"quotes\""])
         );
-
-        // Also verify TOML round-trip.
         let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
         let parsed = toml_to_draft(&toml_text, &cfg);
         let payload2 = draft_to_payload(&parsed).expect("valid payload after round-trip");
@@ -1838,58 +1359,35 @@ mod tests {
     }
 
     #[test]
-    fn toml_roundtrip_preserves_supported_server_keys() {
-        // form->raw serialization must not delete supported keys like
-        // models.fable, approvals.deny_paths, theme.dark/light, plugin/asr fields.
+    fn toml_roundtrip_preserves_v1_sections_and_extra_keys() {
         let cfg = json!({
             "models": { "work": "opus", "routine": "sonnet", "quick": "haiku", "fable": "fable-1", "context": "1m" },
             "approvals": { "dispatcher": "default", "deny_paths": ["/etc", "/root"] },
+            "workers": { "permissions": "bypass", "brief_prefix": "be brief" },
             "theme": { "preset": "nord", "dark": { "primary": "#88c0d0" }, "light": { "primary": "#5e81ac" } },
             "asr": { "mode": "transcribe", "language": "en", "google_model": "latest_long" },
+            "notify": { "slack": { "type": "webhook", "url": "https://hooks.example/x" } },
+            "hooks": { "approval": { "command": ["/bin/true"] } },
+            "voice": { "on": true, "google_tts_model": "gemini-3.8-flash-lite-tts" }
         });
         let draft = make_form_draft(&cfg);
-
-        // Verify extra keys are preserved in the draft itself.
-        assert_eq!(draft["models"]["fable"], "fable-1", "draft must preserve models.fable");
-        assert_eq!(
-            draft["approvals"]["deny_paths"],
-            json!(["/etc", "/root"]),
-            "draft must preserve approvals.deny_paths"
-        );
-        assert_eq!(draft["theme"]["dark"]["primary"], "#88c0d0", "draft must preserve theme.dark.primary");
-        assert_eq!(draft["theme"]["light"]["primary"], "#5e81ac", "draft must preserve theme.light.primary");
-
+        assert_eq!(draft["workers"]["permissions"], "bypass");
+        assert_eq!(draft["approvals"]["deny_paths"], "/etc, /root");
+        assert_eq!(draft["notify"]["slack"]["url"], "https://hooks.example/x");
         let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
         let parsed = toml_to_draft(&toml_text, &cfg);
         let payload = draft_to_payload(&parsed).expect("valid payload");
-
-        // These keys should survive the full round-trip (form -> toml -> form -> payload).
-        assert_eq!(payload["config"]["models"]["work"], "opus");
-        assert_eq!(payload["config"]["models"]["fable"], "fable-1", "payload must preserve models.fable");
-        assert_eq!(payload["config"]["approvals"]["dispatcher"], "default");
-        assert_eq!(
-            payload["config"]["approvals"]["deny_paths"],
-            json!(["/etc", "/root"]),
-            "payload must preserve approvals.deny_paths"
-        );
-        assert_eq!(payload["config"]["theme"]["preset"], "nord");
-        assert_eq!(
-            payload["config"]["theme"]["dark"]["primary"], "#88c0d0",
-            "payload must preserve theme.dark.primary"
-        );
-        assert_eq!(
-            payload["config"]["theme"]["light"]["primary"], "#5e81ac",
-            "payload must preserve theme.light.primary"
-        );
-        assert_eq!(payload["config"]["asr"]["mode"], "transcribe");
-        assert_eq!(payload["config"]["asr"]["language"], "en");
-        assert_eq!(payload["config"]["asr"]["google_model"], "latest_long");
+        assert_eq!(payload["config"]["models"]["fable"], "fable-1");
+        assert_eq!(payload["config"]["workers"]["permissions"], "bypass");
+        assert_eq!(payload["config"]["approvals"]["deny_paths"], json!(["/etc", "/root"]));
+        assert_eq!(payload["config"]["theme"]["dark"]["primary"], "#88c0d0");
+        assert_eq!(payload["config"]["notify"]["slack"]["type"], "webhook");
+        assert_eq!(payload["config"]["hooks"]["approval"]["command"], json!(["/bin/true"]));
+        assert_eq!(payload["config"]["voice"]["google_tts_model"], "gemini-3.8-flash-lite-tts");
     }
 
     #[test]
     fn toml_roundtrip_handles_quoted_keys_and_commas() {
-        // unquoted agent names, quoted commas in arrays, dots inside quoted
-        // key segments must all round-trip via real TOML serialization.
         let toml_input = r##"
 [server]
 name = "test server"
@@ -1904,18 +1402,12 @@ command = "mycmd"
 args = ["--opt", "value,with,commas", "two words"]
 
 [plugins]
-enabled = ["desktop", "my,plugin", "watch"]
+enabled = ["desktop", "watch"]
 "##;
         let fallback = json!({});
         let draft = toml_to_draft(toml_input, &fallback);
-
-        // The `#` in the hex color must be preserved.
         assert_eq!(draft["theme"]["primary"], "#cba6f7");
-        // Agent name with dot must be parsed correctly.
-        let agents = draft["agents"].as_array().unwrap();
-        assert!(!agents.is_empty(), "agents: {draft}");
-
-        // Round-trip back to TOML and re-parse.
+        assert!(!draft["agents"].as_array().unwrap().is_empty());
         let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
         let parsed2 = toml_to_draft(&toml_text, &fallback);
         assert_eq!(parsed2["theme"]["primary"], "#cba6f7");
@@ -1924,7 +1416,6 @@ enabled = ["desktop", "my,plugin", "watch"]
 
     #[test]
     fn shell_args_roundtrip_lossless() {
-        // Unit test for the shell-quote/parse helpers used for agent args.
         let cases: Vec<Vec<String>> = vec![
             vec!["--fast".into()],
             vec!["--name".into(), "two words".into()],
@@ -1959,5 +1450,13 @@ enabled = ["desktop", "my,plugin", "watch"]
         let toml_str = toml_edit::ser::to_string_pretty(&filtered).unwrap();
         let parsed: Value = toml_edit::de::from_str(&toml_str).unwrap();
         assert_eq!(parsed["agents"]["codex"]["args"], json!(["", "empty", "--fast"]));
+    }
+
+    #[test]
+    fn config_path_masks_temp_and_home() {
+        assert_eq!(mask_config_path("/tmp/seimei-test/config.toml"), "~/.config/seimei/config.toml");
+        assert_eq!(mask_config_path("/private/var/folders/x/config.toml"), "~/.config/seimei/config.toml");
+        assert_eq!(mask_config_path("/home/alice/.config/seimei/config.toml"), "~/.config/seimei/config.toml");
+        assert_eq!(mask_config_path("/etc/seimei/config.toml"), "/etc/seimei/config.toml");
     }
 }

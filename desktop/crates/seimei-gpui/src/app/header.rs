@@ -1,17 +1,16 @@
-//! Top app bar (64px) and Chat/Trajectory/Tasks underline tab bar (48px) matching web/index.html & web/style.css.
+//! Top app bar (64px) matching web/index.html & web/style.css.
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, Pixels, Size, StatefulInteractiveElement, Styled, div,
-    px,
+    Context, Div, InteractiveElement, ParentElement, Pixels, Size, StatefulInteractiveElement, Styled, div, px,
 };
 use seimei_client::format::clock_local;
 
 use crate::app::SeimeiApp;
 use crate::assets::Icon;
-use crate::components::widgets::{count_badge, focus_ring_style, icon_btn_titled};
-use crate::motion::{effects_fast, effects_standard, is_reduced_motion};
+use crate::components::widgets::{count_badge, icon_btn_titled};
+use crate::motion::{effects_standard, is_reduced_motion};
 use crate::state::{ChatLane, Tab, UiState};
-use crate::theme::{AlphaExt, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
+use crate::theme::{AlphaExt, M3Type, SeimeiTheme, tabular_font};
 
 /// Viewport width at which outer 24px content margins engage (`@media (min-width: 900px)`).
 pub const WIDE_MARGINS_BREAKPOINT_PX: f32 = 900.0;
@@ -209,12 +208,11 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
     }
 
     if matches!(app.state.tab, Tab::Chat | Tab::Threads) {
-        inner =
-            inner.child(icon_btn_titled("hdr-new-thread", Icon::Compose, 22.0, t.text, "New side thread", t).on_click(
-                cx.listener(|app, _, _, cx| {
-                    app.open_draft_thread(None, cx);
-                }),
-            ));
+        inner = inner.child(icon_btn_titled("hdr-new-thread", Icon::Compose, 22.0, t.text, "New project", t).on_click(
+            cx.listener(|app, _, _, cx| {
+                app.open_draft_thread(None, cx);
+            }),
+        ));
     }
 
     let h = if compact_landscape { 48.0 } else { 64.0 };
@@ -236,72 +234,6 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
         bar = bar.px(px(4.0));
     }
     if reduced { bar } else { bar.transitions(|tr| tr.bg(effects_standard()).border_color(effects_standard())) }
-}
-
-/// Responsive lane tab bar with decoupled 900px margins and short-landscape compaction
-pub fn render_lane_tabs_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mut Context<SeimeiApp>) -> Div {
-    let width: f32 = viewport.width.into();
-    let wide_margins = has_wide_margins(width);
-    let compact_landscape = is_short_landscape(viewport);
-    let t = &app.theme;
-    let lifted = app.state.scrolled;
-    let bg = if lifted { t.container } else { t.surface };
-    let reduced = is_reduced_motion();
-    let tab_h = if compact_landscape { 34.0 } else { 48.0 };
-
-    let tabs = [
-        ("lt-chat", "Chat", ChatLane::Chat),
-        ("lt-traj", "Trajectory", ChatLane::Trajectory),
-        ("lt-tasks", "Tasks", ChatLane::Tasks),
-    ];
-
-    let mut inner = div().w_full().max_w(px(752.0)).mx_auto().flex().items_center().gap(px(4.0));
-    for (id, label, lane) in tabs {
-        let on = app.state.lane == lane;
-        let fg = if on { t.text } else { t.text_3 };
-        let base_bg = fg.with_alpha(0.0);
-        let hover = state_layer_hover(fg, gpui::transparent_black());
-        let press = state_layer_press(fg, gpui::transparent_black());
-        let mut btn = M3Type::LABEL_LG
-            .apply(
-                div()
-                    .id(id)
-                    .relative()
-                    .h(px(tab_h))
-                    .px(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(base_bg)
-                    .text_color(fg)
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .focus_visible(|s| focus_ring_style(s, t))
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(press))
-                    .on_click(cx.listener(move |app, _, _, cx| app.set_lane(lane, cx))),
-            )
-            .font_weight(FontWeight::MEDIUM)
-            .child(label);
-        if !reduced {
-            btn = btn.transitions(|tr| tr.bg(effects_fast()).text_color(effects_standard()));
-        }
-        if on {
-            btn = btn.child(
-                div().absolute().left(px(12.0)).right(px(12.0)).bottom_0().h(px(3.0)).rounded_t(px(3.0)).bg(t.primary),
-            );
-        }
-        inner = inner.child(btn);
-    }
-
-    let border_col = if lifted { t.outline.with_alpha(0.28) } else { t.outline.with_alpha(0.0) };
-    let mut nav =
-        div().flex_none().pb(px(4.0)).bg(bg).border_b_1().border_color(border_col).flex().items_center().child(inner);
-    if wide_margins {
-        nav = nav.px(px(40.0));
-    } else {
-        nav = nav.px(px(16.0));
-    }
-    if reduced { nav } else { nav.transitions(|tr| tr.bg(effects_standard()).border_color(effects_standard())) }
 }
 
 #[cfg(test)]

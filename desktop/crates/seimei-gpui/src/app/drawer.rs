@@ -7,7 +7,7 @@ use gpui::{
     AnimationExt, AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful,
     div, linear_color_stop, linear_gradient, px,
 };
-use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape_of, short_elapsed, when_local};
+use seimei_client::format::{now_ms, now_secs, phase_ms, shape_of, short_elapsed, when_local};
 
 use crate::app::SeimeiApp;
 use crate::app::header::seimei_news_count;
@@ -20,7 +20,6 @@ use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, st
 
 const RECENT_THREADS: usize = 3;
 const RECENT_AGENTS: usize = 4;
-const RECENT_WATCHES: usize = 3;
 const WATCH_REFRESH_THROTTLE_MS: u64 = 3000;
 
 static LAST_WATCH_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
@@ -239,7 +238,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     );
 
     // Brand / Chat item.
-    let chat_on = tab == Tab::Chat && !has_open_page;
+    let chat_on = tab == Tab::Chat && app.state.lane == ChatLane::Chat && !has_open_page;
     let chat_news = seimei_news_count(&app.state);
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
@@ -250,7 +249,29 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     }
     list = list.child(seimei_btn);
 
-    // Search item.
+    // Top-level Chat lanes: Trajectory and Tasks are primary destinations (single header, no lane strip).
+    let traj_on = tab == Tab::Chat && app.state.lane == ChatLane::Trajectory && !has_open_page;
+    list = list.child(
+        drawer_item("nav-trajectory", traj_on, t)
+            .child(icon(Icon::Clock, 22.0, if traj_on { t.on_primary_container } else { t.text_3 }))
+            .child(div().flex_1().truncate().child("Trajectory"))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.navigate_tab(Tab::Chat, cx);
+                app.set_lane(ChatLane::Trajectory, cx);
+            })),
+    );
+    let tasks_on = tab == Tab::Chat && app.state.lane == ChatLane::Tasks && !has_open_page;
+    list = list.child(
+        drawer_item("nav-tasks", tasks_on, t)
+            .child(icon(Icon::List, 22.0, if tasks_on { t.on_primary_container } else { t.text_3 }))
+            .child(div().flex_1().truncate().child("Tasks"))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.navigate_tab(Tab::Chat, cx);
+                app.set_lane(ChatLane::Tasks, cx);
+            })),
+    );
+
+    // Search item (messages and files are compact filter segments inside Search).
     let search_on = tab == Tab::Search && !has_open_page;
     list = list.child(
         drawer_item("nav-search", search_on, t)
@@ -259,9 +280,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
     );
 
-    // Side threads section (uniform neutral Icon::Thread + primary count_badge matching web/drawer.js:146-158).
+    // Projects section (uniform neutral Icon::Thread + primary count_badge matching web/drawer.js:146-158).
     list = list.child(divider(t)).child(
-        section_head("nav-threads", "Side threads", tab == Tab::Threads && !has_open_page, t).on_click(cx.listener(
+        section_head("nav-threads", "Projects", tab == Tab::Threads && !has_open_page, t).on_click(cx.listener(
             |app, _, _, cx| {
                 app.state.threads_show_archived = false;
                 handle_nav_tab_click(app, Tab::Threads, cx);
@@ -338,39 +359,6 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             }));
         list = list.child(row);
     }
-
-    // Watches section (22px icons + trailing due(w.at) on timers matching web/drawer.js:195-206).
-    list = list.child(divider(t)).child(
-        section_head("nav-watches", "Watches", tab == Tab::Watches && !has_open_page, t)
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx))),
-    );
-    for w in app.state.watches.iter().take(RECENT_WATCHES) {
-        let ic = match w.group.as_str() {
-            "time" => Icon::Timer,
-            "exits" => Icon::Terminal,
-            "hook" => Icon::Webhook,
-            "reboot" => Icon::Reboot,
-            _ => Icon::Bell,
-        };
-        let due_txt = if w.group == "time" { w.at.map(|ts| reset_clock_local(ts, now)) } else { None };
-        let mut row = drawer_item(ElementId::Name(SharedString::from(format!("nav-watch-{}", w.id))), false, t)
-            .child(icon(ic, 22.0, t.text_3))
-            .child(div().flex_1().min_w_0().truncate().child(w.title.clone()))
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx)));
-        if let Some(due) = due_txt {
-            row = row.child(trailing_meta(due, t.text_3));
-        }
-        list = list.child(row);
-    }
-
-    // Files item.
-    let files_on = tab == Tab::Files && !has_open_page;
-    list = list.child(divider(t)).child(
-        drawer_item("nav-files", files_on, t)
-            .child(icon(Icon::Files, 22.0, if files_on { t.on_primary_container } else { t.text_3 }))
-            .child(div().flex_1().child("Files"))
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Files, cx))),
-    );
 
     list
 }
@@ -532,7 +520,7 @@ fn mini_agent_tile(ag: &DrawerAgent, t: &SeimeiTheme, freeze_motion: bool) -> An
     let ph = phase_ms(&ag.name);
     let badge_spec = match ag.state {
         "ask" => Some((t.warn, t.on_warn, Icon::Question, false)),
-        "work" => Some((t.primary, t.on_primary, Icon::Spark, true)),
+        "work" => Some((t.primary, t.on_primary, Icon::Groups, true)),
         "idle" => Some((t.container_highest, t.text_2, Icon::Clock, false)),
         _ => None,
     };

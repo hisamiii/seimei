@@ -250,48 +250,21 @@ fn parse_seq(s: &str, depth: usize) -> Node {
                     items.push(Node::Accent { kind, body: Box::new(parse_seq(arg, depth + 1)) });
                     continue;
                 }
-                "mathbb" => {
+                "mathbb" | "mathcal" | "mathscr" | "mathbf" | "boldsymbol" | "bm" | "text" | "textrm" | "mathrm"
+                | "operatorname" | "mathsf" | "mathit" | "mathtt" | "texttt" => {
                     let (arg, a1) = read_arg(&s[next_i..]);
                     i = s.len() - a1.len();
-                    items.push(Node::Styled { style: MathFont::Blackboard, body: Box::new(parse_seq(arg, depth + 1)) });
-                    continue;
-                }
-                "mathcal" | "mathscr" => {
-                    let (arg, a1) = read_arg(&s[next_i..]);
-                    i = s.len() - a1.len();
-                    items.push(Node::Styled {
-                        style: MathFont::Calligraphic,
-                        body: Box::new(parse_seq(arg, depth + 1)),
-                    });
-                    continue;
-                }
-                "mathbf" | "boldsymbol" | "bm" => {
-                    let (arg, a1) = read_arg(&s[next_i..]);
-                    i = s.len() - a1.len();
-                    items.push(Node::Styled { style: MathFont::Bold, body: Box::new(parse_seq(arg, depth + 1)) });
-                    continue;
-                }
-                "text" | "textrm" | "mathrm" | "operatorname" | "mathsf" => {
-                    let (arg, a1) = read_arg(&s[next_i..]);
-                    i = s.len() - a1.len();
-                    let body = if matches!(cmd, "text" | "textrm") {
-                        Node::Text(arg.to_string())
-                    } else {
-                        parse_seq(arg, depth + 1)
+                    let (style, raw_text) = match cmd {
+                        "mathbb" => (MathFont::Blackboard, false),
+                        "mathcal" | "mathscr" => (MathFont::Calligraphic, false),
+                        "mathbf" | "boldsymbol" | "bm" => (MathFont::Bold, false),
+                        "text" | "textrm" => (MathFont::Roman, true),
+                        "mathrm" | "operatorname" | "mathsf" => (MathFont::Roman, false),
+                        "mathit" => (MathFont::Italic, false),
+                        _ => (MathFont::Mono, true),
                     };
-                    items.push(Node::Styled { style: MathFont::Roman, body: Box::new(body) });
-                    continue;
-                }
-                "mathit" => {
-                    let (arg, a1) = read_arg(&s[next_i..]);
-                    i = s.len() - a1.len();
-                    items.push(Node::Styled { style: MathFont::Italic, body: Box::new(parse_seq(arg, depth + 1)) });
-                    continue;
-                }
-                "mathtt" | "texttt" => {
-                    let (arg, a1) = read_arg(&s[next_i..]);
-                    i = s.len() - a1.len();
-                    items.push(Node::Styled { style: MathFont::Mono, body: Box::new(Node::Text(arg.to_string())) });
+                    let body = if raw_text { Node::Text(arg.to_string()) } else { parse_seq(arg, depth + 1) };
+                    items.push(Node::Styled { style, body: Box::new(body) });
                     continue;
                 }
                 "overbrace" | "underbrace" => {

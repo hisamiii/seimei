@@ -31,17 +31,7 @@ where
     })
 }
 
-/// Returns true when an SSE delta `stream` key belongs to the quick-reply lane (`"quick"` or `"q:<id>"`).
-pub fn is_quick_stream(stream: &str) -> bool {
-    stream == "quick" || stream.starts_with("q:")
-}
-
-/// Extracts the referenced event ID from a `"q:<id>"` quick-reply stream key.
-pub fn quick_stream_re(stream: &str) -> Option<u64> {
-    stream.strip_prefix("q:").and_then(|s| s.parse().ok())
-}
-
-/// Buffered streaming text for one active SSE delta stream (`"main"` or `"q:<id>"`).
+/// Buffered streaming text for the active SSE delta stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveStream {
     pub text: String,
@@ -137,8 +127,6 @@ pub struct SlashCommand {
 pub struct AuthMe {
     #[serde(default, deserialize_with = "null_default")]
     pub auth: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub passkeys: u32,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -157,8 +145,6 @@ pub struct DispatcherState {
     pub busy: bool,
     #[serde(default, deserialize_with = "null_default")]
     pub starting: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub quick_busy: u32,
     #[serde(default, deserialize_with = "null_default")]
     pub queued: u32,
     #[serde(default)]
@@ -208,16 +194,12 @@ struct EventRecordWire {
     who: Option<String>,
     #[serde(default)]
     voice: Option<bool>,
-    #[serde(default, deserialize_with = "null_default")]
-    quick: bool,
     #[serde(default)]
     thread: Option<String>,
     #[serde(default)]
     thread_name: Option<String>,
     #[serde(default)]
     from: Option<Value>,
-    #[serde(default, deserialize_with = "null_default")]
-    parallel: bool,
     #[serde(default, deserialize_with = "null_default")]
     queued: bool,
     #[serde(default, deserialize_with = "null_default")]
@@ -256,11 +238,9 @@ pub struct EventRecord {
     pub mode: Option<String>,
     pub who: Option<String>,
     pub voice: Option<bool>,
-    pub quick: bool,
     pub thread: Option<String>,
     pub thread_name: Option<String>,
     pub from: Option<Value>,
-    pub parallel: bool,
     pub queued: bool,
     pub steered: bool,
     pub quote: Option<String>,
@@ -310,11 +290,9 @@ impl From<EventRecordWire> for EventRecord {
             mode: w.mode,
             who: w.who,
             voice: w.voice,
-            quick: w.quick,
             thread: w.thread,
             thread_name: w.thread_name,
             from: w.from,
-            parallel: w.parallel,
             queued: w.queued,
             steered: w.steered,
             quote: w.quote,
@@ -375,8 +353,6 @@ impl EventRecord {
 
     pub fn bool_field(&self, key: &str) -> bool {
         match key {
-            "quick" => self.quick,
-            "parallel" => self.parallel,
             "queued" => self.queued,
             "steered" => self.steered,
             "voice" => self.voice.unwrap_or(false),
@@ -465,8 +441,6 @@ pub struct UserSessionInfo {
     pub question: bool,
     #[serde(default)]
     pub ask: Option<String>,
-    #[serde(default)]
-    pub ask_detail: Option<Value>,
     #[serde(default)]
     pub waiting_for: Option<String>,
     #[serde(default)]
@@ -593,8 +567,6 @@ pub struct SendRequest {
     pub cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -605,16 +577,6 @@ pub struct UploadResponse {
     pub size: u64,
     #[serde(default, deserialize_with = "null_default")]
     pub kind: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchHook {
-    #[serde(default, deserialize_with = "null_default")]
-    pub path: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub secret: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub auth: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -639,7 +601,9 @@ pub struct WatchItem {
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
-    pub hook: Option<WatchHook>,
+    pub owner_thread: Option<String>,
+    #[serde(default)]
+    pub owner_thread_name: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -812,6 +776,8 @@ pub enum StreamEvent {
     Threads(Value),
     /// Tasks board snapshot.
     Tasks(Value),
+    /// Declarative plugin panels snapshot (`GET /api/panels` and SSE `panels`).
+    Panels(Vec<Panel>),
     /// Rate-limit usage snapshot.
     Usage(Value),
     /// Phone Material You seed update.
@@ -830,6 +796,195 @@ pub enum StreamStatus {
     Online,
     Away { since_ms: u64 },
     Unauthorized,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PanelAction {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PanelItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub meta: Option<Value>,
+    #[serde(default)]
+    pub actions: Vec<PanelAction>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PanelSection {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub items: Vec<PanelItem>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Panel {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub empty: Option<String>,
+    #[serde(default)]
+    pub sections: Vec<PanelSection>,
+    #[serde(default)]
+    pub items: Vec<PanelItem>,
+    #[serde(default)]
+    pub actions: Vec<PanelAction>,
+}
+
+/// Canonical harness ID: strips legacy `acp:` prefixes.
+pub fn canonical_harness_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("acp:").unwrap_or(trimmed).to_string()
+}
+
+fn normalize_harness(entry: &Value) -> Option<Value> {
+    let mut obj = entry.as_object()?.clone();
+    let id = canonical_harness_id(obj.get("id").and_then(Value::as_str).unwrap_or(""));
+    if id.is_empty() {
+        return None;
+    }
+    obj.insert("id".into(), Value::String(id.clone()));
+    let models: Vec<String> = obj
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    let efforts: Vec<String> = obj
+        .get("efforts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    let label =
+        obj.get("label").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| {
+            let mut chars = id.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => id.clone(),
+            }
+        });
+    obj.entry("label").or_insert(Value::String(label));
+    obj.insert("models".into(), serde_json::json!(models));
+    obj.insert("efforts".into(), serde_json::json!(efforts));
+    if !obj.get("default_model").is_some_and(Value::is_string) {
+        obj.insert("default_model".into(), Value::String(models.first().cloned().unwrap_or_default()));
+    }
+    let caps = obj.get("capabilities").and_then(Value::as_object);
+    let cap_bool =
+        |key: &str, fallback: bool| caps.and_then(|c| c.get(key)).and_then(Value::as_bool).unwrap_or(fallback);
+    let capabilities = serde_json::json!({
+        "effort": cap_bool("effort", obj.get("effort").and_then(Value::as_bool).unwrap_or(!efforts.is_empty())),
+        "steer": cap_bool("steer", true),
+        "compact": cap_bool("compact", false),
+        "usage": cap_bool("usage", true),
+        "account": cap_bool("account", false),
+        "resume": cap_bool("resume", true),
+    });
+    obj.insert("capabilities".into(), capabilities);
+    Some(Value::Object(obj))
+}
+
+/// Normalizes the server harness registry, preferring `harnesses.items` with capabilities and falling back to
+/// `harnesses.list` (array on v1.0 HTTP, or object keyed by ID).
+pub fn harness_entries(harnesses: &Value) -> Vec<Value> {
+    let mut raw: Vec<Value> = Vec::new();
+    if let Some(items) = harnesses.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        raw.extend(items.iter().cloned());
+    } else if let Some(list) = harnesses.get("list") {
+        if let Some(arr) = list.as_array() {
+            raw.extend(arr.iter().cloned());
+        } else if let Some(obj) = list.as_object() {
+            for (key, val) in obj {
+                let mut val = val.clone();
+                if let Some(map) = val.as_object_mut()
+                    && map.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                {
+                    map.insert("id".into(), Value::String(key.clone()));
+                }
+                raw.push(val);
+            }
+        }
+    } else if let Some(obj) = harnesses.as_object() {
+        for (key, val) in obj {
+            let mut val = val.clone();
+            if let Some(map) = val.as_object_mut()
+                && map.get("id").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+            {
+                map.insert("id".into(), Value::String(key.clone()));
+            }
+            raw.push(val);
+        }
+    }
+    raw.iter().filter_map(normalize_harness).collect()
+}
+
+fn watch_from_panel_item(item: &PanelItem, section_id: &str) -> WatchItem {
+    let meta = item.meta.as_ref();
+    let at = meta.and_then(|m| m.get("at")).and_then(Value::as_f64);
+    let every = meta.and_then(|m| m.get("every")).and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let group = meta
+        .and_then(|m| m.get("group"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(section_id)
+        .to_string();
+    let running = item.active.or_else(|| meta.and_then(|m| m.get("running")).and_then(Value::as_bool)).unwrap_or(false);
+    WatchItem {
+        id: item.id.clone(),
+        group,
+        title: item.title.clone(),
+        sub: item.subtitle.clone(),
+        at,
+        every,
+        running,
+        ..Default::default()
+    }
+}
+
+/// Extracts watch rows from the declarative `watches` plugin panel.
+pub fn watches_from_panels(panels: &[Panel]) -> Vec<WatchItem> {
+    let mut out = Vec::new();
+    for panel in panels.iter().filter(|p| p.id == "watches") {
+        for section in &panel.sections {
+            for item in &section.items {
+                out.push(watch_from_panel_item(item, &section.id));
+            }
+        }
+        for item in &panel.items {
+            out.push(watch_from_panel_item(item, &panel.id));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -908,11 +1063,9 @@ mod tests {
                 "id": 99,
                 "type": "assistant",
                 "t": 100.0,
-                "quick": true,
                 "thread": "th1",
                 "from": 17,
                 "voice": true,
-                "parallel": true,
                 "queued": false,
                 "steered": true,
                 "quote": "earlier text",
@@ -926,12 +1079,10 @@ mod tests {
         .expect("rich event decodes");
         assert_eq!(int_ev.id, 99);
         assert_eq!(int_ev.raw_id, "99");
-        assert!(int_ev.quick);
         assert_eq!(int_ev.thread.as_deref(), Some("th1"));
         assert_eq!(int_ev.from_u64(), Some(17));
         assert_eq!(int_ev.from_str(), None);
         assert_eq!(int_ev.voice, Some(true));
-        assert!(int_ev.parallel);
         assert!(int_ev.steered);
         assert_eq!(int_ev.quote.as_deref(), Some("earlier text"));
         assert_eq!(int_ev.str_field("quote"), Some("earlier text"));
@@ -988,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_audit_local_config_watch_hook_and_session_fields() {
+    fn decodes_audit_local_config_watch_and_session_fields() {
         let audit: AuditResponse = serde_json::from_str(
             r#"{"calls":[{"event":"call","t":10.0,"who":"dispatcher","tool":"Bash","input":{"cmd":"ls"},"failed":true}]}"#,
         )
@@ -999,15 +1150,14 @@ mod tests {
 
         let watch: WatchItem = serde_json::from_str(
             r#"{
-                "id":"hk1","group":"hook","title":"deploy","sub":"POST /hooks/hk1",
-                "running":false,"hook":{"path":"/hooks/hk1","secret":"s3cr3t","auth":"token"}
+                "id":"w1","group":"time","title":"check build","sub":"seimei",
+                "running":false,"hook":{"path":"/hooks/w1","secret":"legacy","auth":"token"}
             }"#,
         )
         .expect("watch decodes");
-        let hook = watch.hook.expect("hook present");
-        assert_eq!(hook.path, "/hooks/hk1");
-        assert_eq!(hook.secret, "s3cr3t");
-        assert_eq!(hook.auth, "token");
+        assert_eq!(watch.id, "w1");
+        assert_eq!(watch.group, "time");
+        assert_eq!(watch.title, "check build");
 
         let local: LocalFileResponse = serde_json::from_str(
             r#"{"kind":"text","name":"a.rs","path":"/tmp/a.rs","size":12,"lines":["fn main() {}"],"truncated":false}"#,
@@ -1096,5 +1246,65 @@ mod tests {
             .as_deref(),
             Some("cargo clippy, 4m")
         );
+    }
+
+    #[test]
+    fn harness_entries_prefers_items_and_capabilities_with_list_fallback() {
+        let items = serde_json::json!({
+            "default": "claude",
+            "items": [{
+                "id": "acp:codex",
+                "label": "Codex",
+                "models": ["gpt-5"],
+                "default_model": "gpt-5",
+                "efforts": ["high"],
+                "capabilities": {"effort": true, "steer": false, "compact": true, "usage": false, "account": true, "resume": true}
+            }],
+            "list": {"old": {"id": "acp:old"}}
+        });
+        let entries = harness_entries(&items);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "codex");
+        assert_eq!(entries[0]["capabilities"]["steer"], false);
+        assert_eq!(entries[0]["capabilities"]["account"], true);
+        assert_eq!(entries[0]["capabilities"]["effort"], true);
+
+        let actual_v1 = serde_json::json!({
+            "default": "claude",
+            "list": [{"id": "claude", "label": "Claude", "builtin": true, "models": ["opus"], "efforts": ["low", "high"], "default_model": "opus"}]
+        });
+        let entries = harness_entries(&actual_v1);
+        assert_eq!(entries[0]["id"], "claude");
+        assert_eq!(entries[0]["capabilities"]["effort"], true);
+        assert_eq!(entries[0]["capabilities"]["steer"], true);
+        assert_eq!(entries[0]["capabilities"]["resume"], true);
+        let old_map = serde_json::json!({"list": {"acp:agy": {"models": ["gemini"], "efforts": ["high"]}}});
+        let entries = harness_entries(&old_map);
+        assert_eq!(entries[0]["id"], "agy");
+        assert_eq!(entries[0]["capabilities"]["effort"], true);
+        assert_eq!(entries[0]["capabilities"]["account"], false);
+    }
+
+    #[test]
+    fn panels_decode_and_watches_are_extracted() {
+        let panel: Panel = serde_json::from_str(
+            r#"{
+            "id":"watches","title":"Watches","icon":"watch","empty":"Timers and active triggers appear here.",
+            "badge":"1","sections":[{"id":"time","title":"Timers","items":[
+                {"id":"w1","title":"check build","subtitle":"seimei","badge":"Every 1h","active":true,
+                 "meta":{"group":"time","at":1700000000.0,"every":"1h","running":true},
+                 "actions":[{"id":"remove","label":"Remove","confirm":"seimei will be notified.","style":"danger"}]}
+            ]}]
+        }"#,
+        )
+        .expect("panel decodes");
+        assert_eq!(panel.sections[0].id, "time");
+        let watches = watches_from_panels(&[panel]);
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].id, "w1");
+        assert_eq!(watches[0].group, "time");
+        assert_eq!(watches[0].title, "check build");
+        assert_eq!(watches[0].every.as_deref(), Some("1h"));
+        assert!(watches[0].running);
     }
 }

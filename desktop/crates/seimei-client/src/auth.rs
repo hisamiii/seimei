@@ -27,6 +27,14 @@ impl AuthMode {
         AuthMode::Device(session)
     }
 
+    /// Returns the stored session cookie pair (`name=value`), if any.
+    pub fn cookie_value(&self) -> Option<String> {
+        match self {
+            AuthMode::None | AuthMode::Device(_) => None,
+            AuthMode::Cookie(lock) => lock.read().unwrap().clone(),
+        }
+    }
+
     /// Resolves the HTTP header (`Authorization` or `Cookie`) for a request.
     pub async fn auth_header(&self) -> Result<Option<(&'static str, String)>, DeviceError> {
         match self {

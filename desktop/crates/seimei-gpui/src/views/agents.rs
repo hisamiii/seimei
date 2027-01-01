@@ -19,9 +19,9 @@ use seimei_client::models::{EventRecord, UserSessionInfo, WorkerInfo, doing_line
 use serde_json::Value;
 
 use crate::app::header::spage_back_badge;
-use crate::app::{SeimeiApp, local_image_api_path};
+use crate::app::{SeimeiApp, local_image_api_path, local_image_thumb_api_path};
 use crate::assets::{Icon, icon};
-use crate::components::markdown::render_markdown;
+use crate::components::markdown::{render_markdown, render_selectable_text};
 use crate::components::widgets::{
     apply_stateful_group_radii, count_badge, empty_state, icon_btn, icon_btn_titled, tonal_pill,
 };
@@ -38,8 +38,6 @@ use crate::theme::{
 };
 use crate::views::chat as chat_view;
 use crate::views::threads::highlight_query_text;
-
-const FINISHED_CAP: usize = 15;
 
 struct AgentRowData {
     key: String,
@@ -323,57 +321,54 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
     } else if items.is_empty() && archived_count == 0 {
         content = content.child(empty_state("No shikigami or sessions yet", "", t));
     } else {
-        for (sec_state, title, color) in [
-            ("ask", "Needs you", t.warn),
-            ("work", "Working", t.primary),
-            ("idle", "Idle", t.text_3),
-            ("done", "Finished", t.text_3),
-        ] {
-            let group_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == sec_state).collect();
-            if group_items.is_empty() {
-                continue;
-            }
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(color))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            );
-            let total_in_group = group_items.len();
-            let cap = if sec_state == "done" && !app.state.agents_show_all_finished {
-                FINISHED_CAP.min(total_in_group)
+        let mut groups: Vec<(String, Vec<&AgentRowData>)> = Vec::new();
+        for item in &items {
+            let proj = item.project.trim();
+            let key = if proj.is_empty() { "General".to_string() } else { proj.to_string() };
+            if let Some((_, rows)) = groups.iter_mut().find(|(p, _)| p == &key) {
+                rows.push(item);
             } else {
-                total_in_group
-            };
-            let shown = &group_items[..cap];
+                groups.push((key, vec![item]));
+            }
+        }
+        groups.sort_by(|(pa, ra), (pb, rb)| {
+            let gen_a = pa == "General";
+            let gen_b = pb == "General";
+            let active_a = ra.iter().any(|r| r.state == "ask" || r.state == "work");
+            let active_b = rb.iter().any(|r| r.state == "ask" || r.state == "work");
+            gen_a
+                .cmp(&gen_b)
+                .then_with(|| active_b.cmp(&active_a))
+                .then_with(|| pa.to_lowercase().cmp(&pb.to_lowercase()))
+        });
+        for (project, group_items) in groups {
+            let active = group_items.iter().filter(|r| r.state == "ask" || r.state == "work").count();
+            let count_lbl =
+                if active > 0 { format!("{active} active") } else { format!("{} agents", group_items.len()) };
+            content = content.child(
+                div()
+                    .w_full()
+                    .mt(px(18.0))
+                    .mb(px(8.0))
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        M3Type::TITLE_SM
+                            .apply(div().text_color(t.text_3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project),
+                    )
+                    .child(M3Type::LABEL_MD.apply(div().font(tabular_font()).text_color(t.text_3)).child(count_lbl)),
+            );
             let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = shown.len();
-            for (i, item) in shown.iter().enumerate() {
+            let n = group_items.len();
+            for (i, item) in group_items.iter().enumerate() {
                 grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
             }
             content = content.child(grp);
-            if sec_state == "done" && total_in_group > cap {
-                content = content.child(
-                    div()
-                        .id("agents-show-all-done")
-                        .self_center()
-                        .mt(px(10.0))
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .rounded_full()
-                        .bg(t.container)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.primary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(state_layer_hover(t.primary, t.container)))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.state.agents_show_all_finished = true;
-                            cx.notify();
-                        }))
-                        .child(format!("Show all {total_in_group}")),
-                );
-            }
         }
 
         if archived_count > 0 {
@@ -640,7 +635,7 @@ fn agent_tile(item: &AgentRowData, t: &SeimeiTheme, freeze_motion: bool) -> AnyE
     };
     let badge_spec = match item.state {
         "ask" => Some((t.warn, t.on_warn, Icon::Question, false)),
-        "work" => Some((t.primary, t.on_primary, Icon::Spark, true)),
+        "work" => Some((t.primary, t.on_primary, Icon::Groups, true)),
         "idle" => Some((t.container_highest, t.text_2, Icon::Clock, false)),
         _ => None,
     };
@@ -905,6 +900,15 @@ struct DetailTimelineKey {
 type DetailTimelineEntry = (DetailTimelineKey, Arc<Vec<DetailTimelineItem>>);
 
 static DETAIL_TIMELINE_CACHE: OnceLock<Mutex<Option<DetailTimelineEntry>>> = OnceLock::new();
+
+/// Clears cached worker/session detail timeline data when hiding the window.
+pub(crate) fn clear_caches() {
+    if let Some(slot) = DETAIL_TIMELINE_CACHE.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
+    }
+}
 
 fn cached_build_detail_timeline(events: &[EventRecord], now: f64) -> Arc<Vec<DetailTimelineItem>> {
     let key = DetailTimelineKey {
@@ -1396,7 +1400,7 @@ pub fn render_detail_page_responsive(
             let name = th
                 .map(|x| x.name.clone())
                 .or_else(|| detail.meta["name"].as_str().map(String::from))
-                .unwrap_or_else(|| "Side thread".into());
+                .unwrap_or_else(|| "Project".into());
             let model = th
                 .and_then(|x| x.model.clone())
                 .or_else(|| detail.meta["model"].as_str().map(String::from))
@@ -1459,7 +1463,7 @@ pub fn render_detail_page_responsive(
             )
         }
         DetailKind::DraftThread { .. } => (
-            "New side thread".into(),
+            "New project".into(),
             String::new(),
             "New".into(),
             None,
@@ -1492,8 +1496,6 @@ pub fn render_detail_page_responsive(
     } else {
         t.text_3
     };
-    let show_status_dot = is_ask || is_busy;
-
     let mut title_btn = div()
         .id("spage-title-btn")
         .flex_1()
@@ -1508,7 +1510,6 @@ pub fn render_detail_page_responsive(
                 .items_center()
                 .gap(px(6.0))
                 .text_size(px(12.0))
-                .when(show_status_dot, |el| el.child(div().size(px(7.0)).rounded_full().bg(state_col)))
                 .when(!sub_proj.is_empty(), |el| {
                     el.child(div().text_color(t.text_2).font_weight(FontWeight::MEDIUM).child(format!("{sub_proj},")))
                 })
@@ -1699,7 +1700,8 @@ pub fn render_detail_page_responsive(
     };
 
     // Timeline scroll area.
-    let mut timeline = div().w_full().max_w(px(720.0)).mx_auto().mt_auto().flex().flex_col().gap(px(12.0));
+    let mut timeline =
+        div().w_full().max_w(px(720.0)).flex_shrink_0().mx_auto().mt_auto().flex().flex_col().gap(px(12.0));
 
     if detail.loading {
         timeline = timeline.child(div().py(px(80.0)).flex().justify_center().child(morph_loader(
@@ -1816,7 +1818,7 @@ pub fn render_detail_page_responsive(
                                         && let Some(p) = a["path"].as_str()
                                         && !p.is_empty()
                                     {
-                                        pic_items.push((local_image_api_path(p), None));
+                                        pic_items.push((local_image_api_path(p), Some(local_image_thumb_api_path(p))));
                                     }
                                 }
                             }
@@ -1952,7 +1954,11 @@ pub fn render_detail_page_responsive(
                                 bubble = bubble.child(frow);
                             }
                             if !text.is_empty() {
-                                bubble = bubble.child(text.to_string());
+                                bubble = bubble.child(render_selectable_text(
+                                    text.to_string(),
+                                    format!("det-ubub-txt-{ev_key}"),
+                                    t.on_primary_container.with_alpha(0.24),
+                                ));
                             }
 
                             let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0));
@@ -2053,7 +2059,13 @@ pub fn render_detail_page_responsive(
                             }
                         }
                         "question" | "asking" => {
-                            timeline = timeline.child(render_question_card(&title, text, t, app.freeze_motion));
+                            timeline = timeline.child(render_question_card(
+                                &title,
+                                text,
+                                &format!("det-q-{ev_key}"),
+                                t,
+                                app.freeze_motion,
+                            ));
                         }
                         "assistant" if !text.is_empty() => {
                             let k_ts = ev_key.clone();
@@ -2204,7 +2216,7 @@ pub fn render_detail_page_responsive(
                         .font(mono_font())
                         .text_size(px(11.5))
                         .text_color(t.text_3)
-                        .child(tail.join("\n")),
+                        .child(render_selectable_text(tail.join("\n"), "det-live-tail", t.primary.with_alpha(0.30))),
                 );
             }
             timeline = timeline.child(live_box);
@@ -2227,7 +2239,7 @@ pub fn render_detail_page_responsive(
             && let Some(q) = &w.question
             && !q.is_empty()
         {
-            timeline = timeline.child(render_question_card(&w.name, q, t, app.freeze_motion));
+            timeline = timeline.child(render_question_card(&w.name, q, &format!("det-wq-{id}"), t, app.freeze_motion));
         }
 
         // Interactive session AskUserQuestion `.qcard`
@@ -2336,24 +2348,27 @@ pub fn render_detail_page_responsive(
         None
     };
 
-    let stl = crate::smooth_scroll::bind(
-        div()
-            .id("spage-scroll")
-            .flex_1()
-            .min_h_0()
-            .mx(px(margin_x))
-            .rounded_t(px(M3Shape::XL))
-            .bg(t.surface_low)
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(40.0))
-            .flex()
-            .flex_col()
-            .child(timeline),
-        crate::smooth_scroll::DETAIL,
-        &app.detail_scroll,
-    );
+    crate::smooth_scroll::track(crate::smooth_scroll::DETAIL, &app.detail_scroll);
+    let detail_wheel_handle = app.detail_scroll.clone();
+    let stl = div()
+        .id("spage-scroll")
+        .track_scroll(&app.detail_scroll)
+        .on_scroll_wheel(cx.listener(move |app, ev, window, cx| {
+            crate::smooth_scroll::on_wheel(crate::smooth_scroll::DETAIL, &detail_wheel_handle, ev, window, cx);
+            app.sync_detail_scroll_pin(cx);
+        }))
+        .flex_1()
+        .min_h_0()
+        .mx(px(margin_x))
+        .rounded_t(px(M3Shape::XL))
+        .bg(t.surface_low)
+        .overflow_y_scroll()
+        .px(px(16.0))
+        .pt(px(12.0))
+        .pb(px(40.0))
+        .flex()
+        .flex_col()
+        .child(timeline);
 
     // Floating `"Latest [N]"` `.sjump` pill when unpinned / scrolled up
     let show_jump = !detail.loading && (!app.is_detail_near_bottom() || detail.missed > 0);
@@ -2809,7 +2824,7 @@ pub fn render_detail_page_responsive(
     div().absolute().inset_0().occlude().child(page)
 }
 
-fn render_question_card(name: &str, question: &str, t: &SeimeiTheme, freeze_motion: bool) -> Div {
+fn render_question_card(name: &str, question: &str, key: &str, t: &SeimeiTheme, freeze_motion: bool) -> Div {
     div()
         .w_full()
         .p(px(16.0))
@@ -2836,7 +2851,11 @@ fn render_question_card(name: &str, question: &str, t: &SeimeiTheme, freeze_moti
                 .line_height(px(24.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.on_warn_container)
-                .child(question.to_string()),
+                .child(render_selectable_text(
+                    question.to_string(),
+                    key.to_string(),
+                    t.on_warn_container.with_alpha(0.24),
+                )),
         )
 }
 

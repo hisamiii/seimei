@@ -15,8 +15,8 @@ use super::{icon_tile_round, page_scroll, section_heading_with_count};
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::widgets::{
-    apply_group_radii, apply_stateful_group_radii, empty_state, focus_ring_style, is_activate_key, segmented_button,
-    tonal_pill,
+    apply_group_radii, apply_stateful_group_radii, connected_segmented_button, empty_state, focus_ring_style,
+    is_activate_key, tonal_pill,
 };
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::shapes::{animated_chevron, shaped_badge, shaped_badge_arrive, wavy_progress};
@@ -43,7 +43,6 @@ thread_local! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TaskNavTarget {
     Worker(String),
-    Session(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,46 +63,26 @@ enum SubPart {
 }
 
 fn task_nav_target(item: &Value) -> Option<TaskNavTarget> {
-    if let Some(wid) = item["worker"].as_str().filter(|s| !s.is_empty()) {
-        return Some(TaskNavTarget::Worker(wid.to_string()));
-    }
-    let state = item["state"].as_str().unwrap_or("open");
-    if state != "done"
-        && let Some(pid) = item["session_pid"].as_u64()
-    {
-        return Some(TaskNavTarget::Session(pid));
-    }
-    None
+    item["worker"].as_str().filter(|s| !s.is_empty()).map(|wid| TaskNavTarget::Worker(wid.to_string()))
 }
 
 fn open_task_target(app: &mut SeimeiApp, target: &TaskNavTarget, cx: &mut Context<SeimeiApp>) {
     match target {
         TaskNavTarget::Worker(wid) => app.open_worker_detail(wid.clone(), cx),
-        TaskNavTarget::Session(pid) => app.open_session_detail(*pid, cx),
     }
-}
-
-fn owner_label(item: &Value) -> String {
-    item["owner"].as_str().unwrap_or("").to_string()
 }
 
 fn meta_parts(item: &Value, show_project: bool) -> Vec<SubPart> {
     let mut out = Vec::new();
     let proj = item["project"].as_str().unwrap_or("");
-    if let Some(branch) = item["branch"].as_str().filter(|s| !s.is_empty()) {
-        out.push(SubPart::Plain(branch.to_string()));
-    }
-    let owner = owner_label(item);
+    let owner = item["owner"].as_str().unwrap_or("");
     if !owner.is_empty() && owner != "you" && (show_project || owner != proj) {
-        out.push(SubPart::Plain(owner));
+        out.push(SubPart::Plain(owner.to_string()));
     }
     out
 }
 
 fn stale_days(item: &Value, paused_projects: &HashSet<&str>, now: f64) -> u64 {
-    if item["source"].as_str().is_some_and(|s| !s.is_empty()) {
-        return 0;
-    }
     let state = item["state"].as_str().unwrap_or("open");
     if state == "done" {
         return 0;
@@ -438,7 +417,9 @@ fn render_user_tick_button(
 
 pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
     let t = &app.theme;
-    let all_view = app.state.tasks_view_all;
+    let view = app.state.tasks_view.as_str();
+    let all_view = view == "all";
+    let watches_view = view == "watches";
     let bottom_pad = if app.state.snack.is_some() { 96.0 } else { 36.0 };
 
     if app.state.tasks_show_archived {
@@ -457,23 +438,48 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         .flex()
         .gap(px(2.0))
         .mb(px(8.0))
-        .child(segmented_button("tv-now", "Now", 0, 2, !all_view, t.container, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.tasks_view_all = false;
+        .child(connected_segmented_button("tv-now", "Now", 0, 3, view == "now", true, t.container, t).on_click(
+            cx.listener(|app, _, _, cx| {
+                app.state.tasks_view = "now".into();
                 app.prefs.tasks_view = "now".into();
                 seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
                 cx.notify();
-            },
-        )))
-        .child(segmented_button("tv-all", "All tasks", 1, 2, all_view, t.container, t).on_click(cx.listener(
+            }),
+        ))
+        .child(connected_segmented_button("tv-all", "All", 1, 3, all_view, true, t.container, t).on_click(cx.listener(
             |app, _, _, cx| {
-                app.state.tasks_view_all = true;
+                app.state.tasks_view = "all".into();
                 app.prefs.tasks_view = "all".into();
                 seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
                 cx.notify();
             },
-        )));
+        )))
+        .child(connected_segmented_button("tv-watches", "Watches", 2, 3, watches_view, true, t.container, t).on_click(
+            cx.listener(|app, _, _, cx| {
+                app.state.tasks_view = "watches".into();
+                app.prefs.tasks_view = "watches".into();
+                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                app.refresh_watches(cx);
+                cx.notify();
+            }),
+        ));
 
+    if watches_view {
+        return page_scroll(
+            "tasks-scroll",
+            div()
+                .w_full()
+                .max_w(px(720.0))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .child(switcher)
+                .child(crate::views::secondary::render_watches_content(app, cx)),
+            12.0,
+            bottom_pad,
+            app,
+        );
+    }
     let content: AnyElement = match &app.state.tasks {
         None => {
             if let Some(err) = &app.state.tasks_error
@@ -510,10 +516,14 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
             if all_items.is_empty() && archived_count == 0 {
                 div()
                     .w_full()
-                    .py(px(64.0))
                     .flex()
-                    .justify_center()
-                    .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child("No tasks"))
+                    .flex_col()
+                    .child(switcher)
+                    .child(empty_state(
+                        "No tasks",
+                        if all_view { "No tasks on the board yet." } else { "Tasks agents need from you appear here." },
+                        t,
+                    ))
                     .into_any_element()
             } else {
                 let mut wrap = div().w_full().flex().flex_col().child(switcher);
@@ -714,8 +724,8 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
         let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let n = up_next.len();
         for (i, item) in up_next.iter().enumerate() {
-            let owner = owner_label(item);
-            let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner)] };
+            let owner = item["owner"].as_str().unwrap_or("");
+            let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner.to_string())] };
             grp = grp.child(render_task_row(app, item, TaskKind::Open, parts, "upnext", i, n, false, false, "", cx));
         }
         col = col.child(grp);
@@ -1163,7 +1173,8 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         format!("{} of {}", hits.len(), all_items.len())
     };
 
-    let back_hover = state_layer_hover(t.text, gpui::transparent_black());
+    let back_base_bg = t.text.with_alpha(0.0);
+    let back_hover = state_layer_hover(t.text, back_base_bg);
     let header = div()
         .w_full()
         .min_h(px(48.0))
@@ -1175,6 +1186,7 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
                 .id("tarch-back")
                 .size(px(40.0))
                 .rounded_full()
+                .bg(back_base_bg)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1278,13 +1290,13 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         let prefix = format!("arch-{gi}");
         for (i, item) in rows.iter().enumerate() {
             let proj = item["project"].as_str().unwrap_or("");
-            let owner = owner_label(item);
+            let owner = item["owner"].as_str().unwrap_or("");
             let mut parts = Vec::new();
             if !proj.is_empty() {
                 parts.push(SubPart::Plain(proj.to_string()));
             }
             if !owner.is_empty() && owner != "you" && owner != proj {
-                parts.push(SubPart::Plain(owner));
+                parts.push(SubPart::Plain(owner.to_string()));
             }
             grp =
                 grp.child(render_task_row(app, item, TaskKind::Done, parts, &prefix, i, n, true, false, query_raw, cx));
@@ -1513,7 +1525,7 @@ fn render_task_row(
         let (ic, ic_color) = match kind {
             TaskKind::Ask => (Icon::Question, t.on_warn_container),
             TaskKind::Review => (Icon::Review, t.on_warn_container),
-            TaskKind::Run => (Icon::Spark, t.primary),
+            TaskKind::Run => (Icon::Timer, t.primary),
             TaskKind::Done => (Icon::Check, t.ok),
             TaskKind::Open | TaskKind::You => (Icon::OpenDot, t.text_3),
         };
@@ -1735,17 +1747,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn task_nav_target_prefers_worker_then_live_session_pid() {
-        let with_both = json!({ "worker": "w1", "session_pid": 4242, "state": "running" });
-        assert_eq!(task_nav_target(&with_both), Some(TaskNavTarget::Worker("w1".into())));
+    fn task_nav_target_links_worker() {
+        let linked = json!({ "worker": "w1", "state": "running" });
+        assert_eq!(task_nav_target(&linked), Some(TaskNavTarget::Worker("w1".into())));
 
-        let live_session = json!({ "worker": null, "session_pid": 4242, "state": "running" });
-        assert_eq!(task_nav_target(&live_session), Some(TaskNavTarget::Session(4242)));
-
-        let done_session = json!({ "worker": null, "session_pid": 4242, "state": "done" });
-        assert_eq!(task_nav_target(&done_session), None);
-
-        let done_worker = json!({ "worker": "w1", "session_pid": 4242, "state": "done" });
+        let done_worker = json!({ "worker": "w1", "state": "done" });
         assert_eq!(task_nav_target(&done_worker), Some(TaskNavTarget::Worker("w1".into())));
 
         let unlinked = json!({ "owner": "you", "state": "open" });

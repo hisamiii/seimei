@@ -30,7 +30,6 @@ struct PendingPayload {
     images: Vec<SendImage>,
     files: Vec<(String, String)>, // (name, upload_id)
     quote: Option<QuoteReply>,
-    mode: Option<String>,
 }
 
 static PENDING_PAYLOADS: OnceLock<Mutex<HashMap<String, PendingPayload>>> = OnceLock::new();
@@ -362,7 +361,9 @@ impl SeimeiApp {
                 self.state.chat_pinned = true;
                 self.state.chat_missed = 0;
                 if ev_is_traj {
-                    self.traj_scroll.scroll_to_bottom();
+                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+                } else if crate::smooth_scroll::is_animating_to_bottom(crate::smooth_scroll::CHAT) {
+                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
                 } else {
                     self.scroll_chat_to_bottom_soon(cx);
                 }
@@ -389,16 +390,16 @@ impl SeimeiApp {
         if pinned || self.state.chat_pinned {
             self.state.chat_pinned = true;
             if is_traj_delta {
-                self.traj_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
             } else {
-                self.chat_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
             }
         }
     }
 
     /// Hook for `app/mod.rs` (`StreamEvent::State`): clears `stop_pending`, keeps Working visible, and syncs placeholder.
     pub(crate) fn on_chat_state_updated(&mut self, was_busy: bool, cx: &mut Context<Self>) {
-        let now_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+        let now_busy = self.state.session.busy;
         if !self.state.session.busy {
             self.state.stop_pending = false;
             self.state.stop_retry_at = None;
@@ -440,7 +441,7 @@ impl SeimeiApp {
         if self.state.lane == ChatLane::Trajectory {
             format!("Message {brand} (switches to Chat)")
         } else if self.state.session.busy && self.open_approval_count() == 0 {
-            "Send alongside or follow up\u{2026}".into()
+            "Queue a follow-up\u{2026}".into()
         } else {
             format!("Message {brand}")
         }
@@ -662,13 +663,6 @@ impl SeimeiApp {
         self.state.commands.iter().filter(|c| c.name.to_ascii_lowercase().starts_with(&p)).cloned().collect()
     }
 
-    fn is_known_slash_command(&self, text: &str) -> bool {
-        let trimmed = text.trim();
-        let Some(rest) = trimmed.strip_prefix('/') else { return false };
-        let name = rest.split_whitespace().next().unwrap_or("");
-        !name.is_empty() && self.state.commands.iter().any(|c| c.name.eq_ignore_ascii_case(name))
-    }
-
     /// Handles ArrowUp/ArrowDown/Tab/Enter/Escape for the floating Chat slash command menu.
     /// Returns true when the key event was consumed.
     pub(crate) fn handle_chat_slash_key(
@@ -820,14 +814,6 @@ impl SeimeiApp {
                 let _ = std::fs::remove_file(path);
             }
         }
-        let is_cmd = images.is_empty() && files.is_empty() && self.is_known_slash_command(&text);
-        let busy = self.state.session.busy;
-        let mode = if busy && !is_cmd {
-            if self.open_approval_count() == 0 { Some("parallel".to_string()) } else { Some("steer".to_string()) }
-        } else {
-            None
-        };
-
         self.composer_input.update(cx, |i, cx| i.clear(cx));
         self.clear_persisted_chat_draft();
         self.state.slash_active = 0;
@@ -840,7 +826,7 @@ impl SeimeiApp {
             self.on_chat_lane_changed(ChatLane::Chat, cx);
         }
 
-        self.deliver_chat_payload(PendingPayload { text, images, files, quote, mode }, cx);
+        self.deliver_chat_payload(PendingPayload { text, images, files, quote }, cx);
     }
 
     fn deliver_chat_payload(&mut self, payload: PendingPayload, cx: &mut Context<Self>) {
@@ -869,7 +855,6 @@ impl SeimeiApp {
             cid: cid.clone(),
             text: payload.text.clone(),
             files: file_names,
-            mode: payload.mode.clone(),
             failed: None,
         });
 
@@ -879,7 +864,6 @@ impl SeimeiApp {
             files: (!file_ids.is_empty()).then_some(file_ids),
             cid: Some(cid.clone()),
             reply: payload.quote.as_ref().map(|q| q.event_id),
-            mode: payload.mode,
         };
 
         self.state.chat_pinned = true;
@@ -1028,9 +1012,9 @@ impl SeimeiApp {
                 let ok = weak.update(cx, |app, cx| {
                     if app.state.chat_pinned {
                         if is_traj {
-                            app.traj_scroll.scroll_to_bottom();
+                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll);
                         } else {
-                            app.chat_scroll.scroll_to_bottom();
+                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
                         }
                         cx.notify();
                     }
@@ -1446,33 +1430,20 @@ impl SeimeiApp {
         input
     }
 
-    pub(crate) fn ensure_expiry_ticker(&self, cx: &mut Context<Self>) {
-        if self.freeze_motion || EXPIRY_TICKER_RUNNING.swap(true, Ordering::SeqCst) {
+    fn spawn_poll_loop(
+        flag: &'static AtomicBool,
+        interval: Duration,
+        cx: &mut Context<Self>,
+        mut tick: impl FnMut(&mut Self, &mut Context<Self>) -> bool + 'static,
+    ) {
+        if flag.swap(true, Ordering::SeqCst) {
             return;
         }
         cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep_going = weak
-                    .update(cx, |app, cx| {
-                        let any_expiring = app.state.events.iter().any(|ev| {
-                            if ev.kind != "approval" {
-                                return false;
-                            }
-                            let aid = ev.str_field("aid").unwrap_or("");
-                            let settled = (!aid.is_empty() && app.state.approval_outcomes.contains_key(aid))
-                                || ev.str_field("status").is_some()
-                                || ev.str_field("decision").is_some();
-                            !settled && ev.f64_field("expires").is_some_and(|e| e > 0.0)
-                        });
-                        if any_expiring {
-                            cx.notify();
-                        }
-                        any_expiring
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    EXPIRY_TICKER_RUNNING.store(false, Ordering::SeqCst);
+                cx.background_executor().timer(interval).await;
+                if !weak.update(cx, |app, cx| tick(app, cx)).unwrap_or(false) {
+                    flag.store(false, Ordering::SeqCst);
                     break;
                 }
             }
@@ -1480,30 +1451,44 @@ impl SeimeiApp {
         .detach();
     }
 
-    /// 1s elapsed-clock ticker for running Activity blocks
-    pub(crate) fn ensure_live_clock_ticker(&self, cx: &mut Context<Self>) {
-        if self.freeze_motion || LIVE_CLOCK_TICKER_RUNNING.swap(true, Ordering::SeqCst) {
+    pub(crate) fn ensure_expiry_ticker(&self, cx: &mut Context<Self>) {
+        if self.freeze_motion {
             return;
         }
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep = weak
-                    .update(cx, |app, cx| {
-                        let active = app.state.session.busy || app.state.session.quick_busy > 0;
-                        if active && app.state.tab == Tab::Chat && app.state.detail.is_none() {
-                            cx.notify();
-                        }
-                        active
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    LIVE_CLOCK_TICKER_RUNNING.store(false, Ordering::SeqCst);
-                    break;
+        let mut prev_expiring = true;
+        Self::spawn_poll_loop(&EXPIRY_TICKER_RUNNING, Duration::from_secs(1), cx, move |app, cx| {
+            let now = seimei_client::format::now_secs();
+            let any_expiring = app.state.events.iter().any(|ev| {
+                if ev.kind != "approval" {
+                    return false;
                 }
+                let aid = ev.str_field("aid").unwrap_or("");
+                let settled = (!aid.is_empty() && app.state.approval_outcomes.contains_key(aid))
+                    || ev.str_field("status").is_some()
+                    || ev.str_field("decision").is_some();
+                let expires = ev.f64_field("expires").unwrap_or(0.0);
+                !settled && expires > now
+            });
+            if any_expiring || prev_expiring {
+                cx.notify();
             }
-        })
-        .detach();
+            prev_expiring = any_expiring;
+            any_expiring
+        });
+    }
+
+    /// 1s elapsed-clock ticker for running Activity blocks (`P1-E05`).
+    pub(crate) fn ensure_live_clock_ticker(&self, cx: &mut Context<Self>) {
+        if self.freeze_motion {
+            return;
+        }
+        Self::spawn_poll_loop(&LIVE_CLOCK_TICKER_RUNNING, Duration::from_secs(1), cx, |app, cx| {
+            let active = app.state.session.busy;
+            if active && app.state.tab == Tab::Chat && app.state.detail.is_none() {
+                cx.notify();
+            }
+            active
+        });
     }
 
     pub fn decide_approval(
@@ -1685,31 +1670,15 @@ impl SeimeiApp {
     }
 
     fn ensure_audio_poll(&self, cx: &mut Context<Self>) {
-        if AUDIO_POLL_RUNNING.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
-                let keep = weak
-                    .update(cx, |app, cx| {
-                        if let Some((event_id, playing, elapsed_secs, duration_secs)) = audio::poll_inline_audio() {
-                            app.state.audio_playing =
-                                Some(AudioPlaybackState { event_id, playing, elapsed_secs, duration_secs });
-                            cx.notify();
-                            playing
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    AUDIO_POLL_RUNNING.store(false, Ordering::SeqCst);
-                    break;
-                }
+        Self::spawn_poll_loop(&AUDIO_POLL_RUNNING, Duration::from_millis(200), cx, |app, cx| {
+            if let Some((event_id, playing, elapsed_secs, duration_secs)) = audio::poll_inline_audio() {
+                app.state.audio_playing = Some(AudioPlaybackState { event_id, playing, elapsed_secs, duration_secs });
+                cx.notify();
+                playing
+            } else {
+                false
             }
-        })
-        .detach();
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1763,87 +1732,67 @@ impl SeimeiApp {
     }
 
     fn ensure_asr_poll(&self, cx: &mut Context<Self>) {
-        if ASR_POLL_RUNNING.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
-                let keep = weak
-                    .update(cx, |app, cx| {
-                        let (chunks, voice_wav, err, done) = audio::drain_asr_finalized();
-                        let target_detail = app.state.asr_recording.as_ref().map(|r| r.target_detail).unwrap_or(false);
-                        if !chunks.is_empty() {
-                            let target = if target_detail {
-                                app.detail_composer_input.clone()
-                            } else {
-                                app.composer_input.clone()
-                            };
-                            for chunk in chunks {
-                                audio::record_dictated_text(&chunk);
-                                let cur = target.read(cx).value().to_string();
-                                let next = if cur.is_empty() {
-                                    chunk
-                                } else if cur.ends_with(char::is_whitespace) {
-                                    format!("{cur}{chunk}")
-                                } else {
-                                    format!("{cur} {chunk}")
-                                };
-                                target.update(cx, |i, cx| i.set_value(next, cx));
-                            }
-                            if !target_detail {
-                                app.schedule_save_chat_draft(cx);
-                            }
-                        }
-                        if let Some(wav) = voice_wav
-                            && let Some(c) = app.client.clone()
-                        {
-                            let rt = app.runtime.clone();
-                            let rx = rt.dispatch(async move {
-                                c.upload_file("voice-note.wav", wav).await.map_err(|e| e.to_string())
-                            });
-                            app.spawn_bg(rx, cx, |app, res, cx| match res {
-                                Ok(up) => {
-                                    app.state.attachments.push(PendingAttachment {
-                                        name: up.name,
-                                        upload_id: Some(up.id),
-                                        image_b64: None,
-                                    });
-                                    cx.notify();
-                                }
-                                Err(e) => app.show_snack(format!("Voice note upload failed: {e}"), None, cx),
-                            });
-                        }
-                        if let Some(e) = err {
-                            app.show_snack(e, None, cx);
-                        }
-                        if done {
-                            app.state.dictating = false;
-                            app.state.asr_recording = None;
-                            cx.notify();
-                            return false;
-                        }
-                        if let Some(snap) = audio::asr_ui_snapshot()
-                            && let Some(rec) = &mut app.state.asr_recording
-                        {
-                            let changed = rec.transcribing != snap.transcribing || !snap.transcribing;
-                            rec.transcribing = snap.transcribing;
-                            if changed {
-                                cx.notify();
-                            }
-                        } else {
-                            cx.notify();
-                        }
-                        app.state.asr_recording.is_some()
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    ASR_POLL_RUNNING.store(false, Ordering::SeqCst);
-                    break;
+        Self::spawn_poll_loop(&ASR_POLL_RUNNING, Duration::from_millis(80), cx, |app, cx| {
+            let (chunks, voice_wav, err, done) = audio::drain_asr_finalized();
+            let target_detail = app.state.asr_recording.as_ref().map(|r| r.target_detail).unwrap_or(false);
+            if !chunks.is_empty() {
+                let target = if target_detail { app.detail_composer_input.clone() } else { app.composer_input.clone() };
+                for chunk in chunks {
+                    audio::record_dictated_text(&chunk);
+                    let cur = target.read(cx).value().to_string();
+                    let next = if cur.is_empty() {
+                        chunk
+                    } else if cur.ends_with(char::is_whitespace) {
+                        format!("{cur}{chunk}")
+                    } else {
+                        format!("{cur} {chunk}")
+                    };
+                    target.update(cx, |i, cx| i.set_value(next, cx));
+                }
+                if !target_detail {
+                    app.schedule_save_chat_draft(cx);
                 }
             }
-        })
-        .detach();
+            if let Some(wav) = voice_wav
+                && let Some(c) = app.client.clone()
+            {
+                let rt = app.runtime.clone();
+                let rx =
+                    rt.dispatch(async move { c.upload_file("voice-note.wav", wav).await.map_err(|e| e.to_string()) });
+                app.spawn_bg(rx, cx, |app, res, cx| match res {
+                    Ok(up) => {
+                        app.state.attachments.push(PendingAttachment {
+                            name: up.name,
+                            upload_id: Some(up.id),
+                            image_b64: None,
+                        });
+                        cx.notify();
+                    }
+                    Err(e) => app.show_snack(format!("Voice note upload failed: {e}"), None, cx),
+                });
+            }
+            if let Some(e) = err {
+                app.show_snack(e, None, cx);
+            }
+            if done {
+                app.state.dictating = false;
+                app.state.asr_recording = None;
+                cx.notify();
+                return false;
+            }
+            if let Some(snap) = audio::asr_ui_snapshot()
+                && let Some(rec) = &mut app.state.asr_recording
+            {
+                let changed = rec.transcribing != snap.transcribing || !snap.transcribing;
+                rec.transcribing = snap.transcribing;
+                if changed {
+                    cx.notify();
+                }
+            } else {
+                cx.notify();
+            }
+            app.state.asr_recording.is_some()
+        });
     }
 
     pub(crate) fn is_call_row_expanded(&self, key: &str) -> bool {
@@ -1929,41 +1878,25 @@ impl SeimeiApp {
     }
 
     fn ensure_voice_poll(&self, cx: &mut Context<Self>) {
-        if VOICE_POLL_RUNNING.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
-                let keep = weak
-                    .update(cx, |app, cx| {
-                        let Some(snap) = audio::voice_snapshot() else {
-                            app.state.voice_call = None;
-                            cx.notify();
-                            return false;
-                        };
-                        if let Some(err) = snap.error {
-                            app.show_snack(err, None, cx);
-                        }
-                        if !snap.active {
-                            audio::hang_up_voice();
-                            app.state.voice_call = None;
-                            cx.notify();
-                            return false;
-                        }
-                        app.state.voice_call =
-                            Some(VoiceCallState { active: true, muted: snap.muted, status: snap.status });
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    VOICE_POLL_RUNNING.store(false, Ordering::SeqCst);
-                    break;
-                }
+        Self::spawn_poll_loop(&VOICE_POLL_RUNNING, Duration::from_millis(80), cx, |app, cx| {
+            let Some(snap) = audio::voice_snapshot() else {
+                app.state.voice_call = None;
+                cx.notify();
+                return false;
+            };
+            if let Some(err) = snap.error {
+                app.show_snack(err, None, cx);
             }
-        })
-        .detach();
+            if !snap.active {
+                audio::hang_up_voice();
+                app.state.voice_call = None;
+                cx.notify();
+                return false;
+            }
+            app.state.voice_call = Some(VoiceCallState { active: true, muted: snap.muted, status: snap.status });
+            cx.notify();
+            true
+        });
     }
 }
 

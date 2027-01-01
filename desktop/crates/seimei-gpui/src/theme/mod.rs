@@ -140,14 +140,40 @@ impl M3Type {
         M3TypeStyle { size: 11.0, line_height: 16.0, weight: FontWeight::MEDIUM, letter_spacing: 0.0 };
 }
 
+/// Composites a state layer of `fg` at `opacity` over `bg` using source-over alpha blending.
+fn blend_state_layer(fg: Hsla, bg: Hsla, opacity: f32) -> Hsla {
+    let src_a = (fg.alpha * opacity).clamp(0.0, 1.0);
+    let dst_a = bg.alpha.clamp(0.0, 1.0);
+    let out_a = (src_a + dst_a * (1.0 - src_a)).clamp(0.0, 1.0);
+    if out_a <= 0.0001 {
+        return fg.with_alpha(0.0);
+    }
+    if dst_a <= 0.0001 {
+        return fg.with_alpha(src_a);
+    }
+    if dst_a >= 0.9999 {
+        return mix_hsla(fg, bg, src_a);
+    }
+    let ra = hsla_to_rgba(fg);
+    let rb = hsla_to_rgba(bg);
+    let w = src_a / out_a;
+    let inv = 1.0 - w;
+    let r = (ra.color.red * w + rb.color.red * inv).clamp(0.0, 1.0);
+    let g = (ra.color.green * w + rb.color.green * inv).clamp(0.0, 1.0);
+    let bl = (ra.color.blue * w + rb.color.blue * inv).clamp(0.0, 1.0);
+    let hex =
+        (((r * 255.0).round() as u32) << 16) | (((g * 255.0).round() as u32) << 8) | ((bl * 255.0).round() as u32);
+    rgb_to_hsla(rgb(hex)).with_alpha(out_a)
+}
+
 /// M3E `.sl` hover state layer (`opacity: 0.08` of foreground over background).
 pub fn state_layer_hover(fg: Hsla, bg: Hsla) -> Hsla {
-    if bg.alpha <= 0.001 { fg.with_alpha(0.08) } else { mix_hsla(fg, bg, 0.08) }
+    blend_state_layer(fg, bg, 0.08)
 }
 
 /// M3E `.sl` press state layer (`opacity: 0.14` of foreground over background).
 pub fn state_layer_press(fg: Hsla, bg: Hsla) -> Hsla {
-    if bg.alpha <= 0.001 { fg.with_alpha(0.14) } else { mix_hsla(fg, bg, 0.14) }
+    blend_state_layer(fg, bg, 0.14)
 }
 
 /// Exact Material 3 Expressive shape corner tokens from web/style.css.
@@ -159,6 +185,7 @@ impl M3Shape {
     pub const LG: f32 = 16.0;
     pub const LG_INC: f32 = 20.0;
     pub const XL: f32 = 28.0;
+    pub const FULL: f32 = 999.0;
 }
 
 pub trait AlphaExt {
@@ -929,5 +956,42 @@ mod tests {
         assert_eq!(mcu::argb_from_hex("#cba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
         assert_eq!(mcu::argb_from_hex("fff"), Some(mcu::argb_from_rgb(0xff, 0xff, 0xff)));
         assert_eq!(mcu::argb_from_hex("ffcba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
+    }
+
+    #[test]
+    fn state_layers_composite_transparent_and_opaque_backgrounds() {
+        let fg = hsla_from_rgb(Rgb8(0xcd, 0xd6, 0xf4));
+        let opaque_bg = hsla_from_rgb(Rgb8(0x1e, 0x1e, 0x2e));
+
+        // Transparent black keeps foreground hue/brightness with state-layer alpha.
+        let h_tr = state_layer_hover(fg, gpui::transparent_black());
+        assert!((h_tr.alpha - 0.08).abs() < 1e-4, "hover alpha over transparent_black: {}", h_tr.alpha);
+        assert_eq!(hsla_hex(h_tr), hsla_hex(fg));
+
+        let p_tr = state_layer_press(fg, gpui::transparent_black());
+        assert!((p_tr.alpha - 0.14).abs() < 1e-4, "press alpha over transparent_black: {}", p_tr.alpha);
+        assert_eq!(hsla_hex(p_tr), hsla_hex(fg));
+
+        // Transparent foreground-tinted base behaves the same.
+        let h_fg0 = state_layer_hover(fg, fg.with_alpha(0.0));
+        assert!((h_fg0.alpha - 0.08).abs() < 1e-4);
+        assert_eq!(hsla_hex(h_fg0), hsla_hex(fg));
+
+        // Opaque background stays opaque and matches mix_hsla.
+        let h_op = state_layer_hover(fg, opaque_bg);
+        assert!((h_op.alpha - 1.0).abs() < 1e-4);
+        assert_eq!(hsla_hex(h_op), hsla_hex(mix_hsla(fg, opaque_bg, 0.08)));
+
+        let p_op = state_layer_press(fg, opaque_bg);
+        assert!((p_op.alpha - 1.0).abs() < 1e-4);
+        assert_eq!(hsla_hex(p_op), hsla_hex(mix_hsla(fg, opaque_bg, 0.14)));
+
+        // Semi-transparent background uses Porter-Duff source-over alpha and weighting.
+        let semi_bg = hsla_from_rgb(Rgb8(0x20, 0x20, 0x20)).with_alpha(0.20);
+        let h_semi = state_layer_hover(fg, semi_bg);
+        let expected_a = 0.08 + 0.20 * (1.0 - 0.08);
+        assert!((h_semi.alpha - expected_a).abs() < 1e-4, "semi alpha: {} vs {}", h_semi.alpha, expected_a);
+        let semi_rgb = hsla_to_rgba(h_semi);
+        assert!(semi_rgb.color.red > 0.20 && semi_rgb.color.blue > 0.25);
     }
 }

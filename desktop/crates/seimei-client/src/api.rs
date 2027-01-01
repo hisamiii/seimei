@@ -1,7 +1,9 @@
 //! Async HTTP client for seimei's REST API.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -12,8 +14,9 @@ use tokio::io::AsyncWriteExt;
 
 use crate::auth::AuthMode;
 use crate::models::{
-    AsrStatus, AuditResponse, AuthMe, ConfigResponse, DeviceInfo, HistoryResponse, LocalFileResponse, SearchResponse,
-    SecretInfo, SendRequest, SlashCommand, ThemeSeedRecord, UploadResponse, VoiceStatus, WatchItem, WorkerInfo,
+    AsrStatus, AuditResponse, AuthMe, ConfigResponse, DeviceInfo, HistoryResponse, LocalFileResponse, Panel,
+    SearchResponse, SecretInfo, SendRequest, SlashCommand, ThemeSeedRecord, UploadResponse, VoiceStatus, WatchItem,
+    WorkerInfo,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,20 +90,33 @@ pub fn task_tick_path(tid: &str) -> String {
     format!("api/tasks/{enc}/tick")
 }
 
+fn desktop_default_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::HeaderName::from_static("x-seimei-client"),
+        reqwest::header::HeaderValue::from_static("desktop"),
+    );
+    headers
+}
+
 fn build_http_clients() -> (reqwest::Client, reqwest::Client) {
     let http = reqwest::Client::builder()
         .user_agent(crate::device::AGENT)
+        .default_headers(desktop_default_headers())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest client builds");
     let http_unbounded = reqwest::Client::builder()
         .user_agent(crate::device::AGENT)
+        .default_headers(desktop_default_headers())
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("unbounded reqwest client builds");
     (http, http_unbounded)
 }
+
+type EtagCache = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
 
 #[derive(Clone)]
 pub struct SeimeiClient {
@@ -109,6 +125,7 @@ pub struct SeimeiClient {
     auth: AuthMode,
     http: reqwest::Client,
     http_unbounded: reqwest::Client,
+    etag_cache: EtagCache,
 }
 
 /// Percent-encodes a query-string value (form-urlencoding).
@@ -155,7 +172,7 @@ impl SeimeiClient {
         let base = base.trim_end_matches('/').to_string();
         let origin = origin_for_base(&base);
         let (http, http_unbounded) = build_http_clients();
-        SeimeiClient { base, origin, auth, http, http_unbounded }
+        SeimeiClient { base, origin, auth, http, http_unbounded, etag_cache: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     pub fn base(&self) -> &str {
@@ -278,28 +295,47 @@ impl SeimeiClient {
             Some(c) => AuthMode::cookie(c),
             None => AuthMode::none(),
         };
-        Ok(SeimeiClient { base, origin, auth, http, http_unbounded })
+        Ok(SeimeiClient { base, origin, auth, http, http_unbounded, etag_cache: Arc::new(Mutex::new(HashMap::new())) })
     }
 
     async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
         let url = self.url(path);
+        let get = method == Method::GET && body.is_none();
+        let cached = if get { self.etag_cache.lock().ok().and_then(|g| g.get(&url).cloned()) } else { None };
         for attempt in 0..2 {
             let hdr = self.auth.auth_header().await?;
-            let req = self.http.request(method.clone(), &url);
-            let req = Self::apply_auth(req, &hdr);
-            let req = self.with_origin(req, &method);
+            let mut req = self.http.request(method.clone(), &url);
+            req = Self::apply_auth(req, &hdr);
+            req = self.with_origin(req, &method);
+            if let Some((etag, _)) = &cached {
+                req = req.header("If-None-Match", etag);
+            }
             let req = match &body {
                 Some(b) => req.header("Content-Type", "application/json").json(b),
                 None => req,
             };
             let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status().as_u16();
+            let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
+            if status == 304 {
+                if let Some((_, bytes)) = cached {
+                    return Ok(bytes);
+                }
+                return Err(ApiError::Status(304, "Not Modified".into()));
+            }
             let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
             if self.retry_401(status, attempt, true, &hdr).await {
                 continue;
             }
             if !(200..300).contains(&status) {
                 return Err(status_error(status, &bytes));
+            }
+            if get && let Ok(mut g) = self.etag_cache.lock() {
+                if let Some(e) = etag {
+                    g.insert(url.clone(), (e, bytes.to_vec()));
+                } else {
+                    g.remove(&url);
+                }
             }
             return Ok(bytes.to_vec());
         }
@@ -317,22 +353,41 @@ impl SeimeiClient {
         range: Option<&str>,
     ) -> Result<Vec<u8>, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
+        let cacheable = range.is_none();
+        let cached = if cacheable { self.etag_cache.lock().ok().and_then(|g| g.get(&url).cloned()) } else { None };
         for attempt in 0..2 {
             let hdr = if send_auth { self.auth.auth_header().await? } else { None };
-            let req = self.http_unbounded.get(&url);
-            let req = Self::apply_auth(req, &hdr);
+            let mut req = self.http_unbounded.get(&url);
+            req = Self::apply_auth(req, &hdr);
+            if let Some((etag, _)) = &cached {
+                req = req.header("If-None-Match", etag);
+            }
             let req = match range {
                 Some(r) => req.header("Range", r),
                 None => req,
             };
             let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
             let status = resp.status().as_u16();
+            let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
+            if status == 304 {
+                if let Some((_, bytes)) = cached {
+                    return Ok(bytes);
+                }
+                return Err(ApiError::Status(304, "Not Modified".into()));
+            }
             let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
             if self.retry_401(status, attempt, send_auth, &hdr).await {
                 continue;
             }
             if !(200..300).contains(&status) {
                 return Err(status_error(status, &bytes));
+            }
+            if cacheable && let Ok(mut g) = self.etag_cache.lock() {
+                if let Some(e) = etag {
+                    g.insert(url.clone(), (e, bytes.to_vec()));
+                } else {
+                    g.remove(&url);
+                }
             }
             return Ok(bytes.to_vec());
         }
@@ -697,6 +752,29 @@ impl SeimeiClient {
         self.get_list("api/watches", "watches").await
     }
 
+    endpoint!(get state_snapshot, "api/state");
+
+    /// Loads watches from the declarative plugin panel, falling back to legacy `/api/watches`.
+    pub async fn watches_or_panels(&self) -> Result<Vec<WatchItem>, ApiError> {
+        if let Ok(panels) = self.panels().await
+            && panels.iter().any(|p| p.id == "watches")
+        {
+            return Ok(crate::models::watches_from_panels(&panels));
+        }
+        self.watches().await
+    }
+
+    pub async fn panels(&self) -> Result<Vec<Panel>, ApiError> {
+        let mut v = self.get_value("api/panels").await?;
+        serde_json::from_value(v["panels"].take()).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+
+    pub async fn panel_action(&self, panel: &str, action: &str, body: Value) -> Result<Value, ApiError> {
+        let p = encode_path_segment(panel);
+        let a = encode_path_segment(action);
+        self.post_value(&format!("api/panels/{p}/{a}"), body).await
+    }
+
     endpoint!(post_id_empty watch_remove, "api/watches", "remove");
 
     endpoint!(get gallery, "api/gallery");
@@ -1019,5 +1097,119 @@ mod tests {
         assert!(reload);
         let req2 = h2.await.unwrap();
         assert!(req2.starts_with("GET /api/history?limit=0 HTTP/1.1"), "got: {req2}");
+    }
+
+    #[tokio::test]
+    async fn send_and_thread_send_identify_desktop_client_headers() {
+        let (base, h1) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        let req = SendRequest { text: Some("hello from pc".into()), cid: None, images: None, files: None, reply: None };
+        SeimeiClient::new(base, AuthMode::none()).send(&req).await.unwrap();
+        let raw1 = h1.await.unwrap().to_ascii_lowercase();
+        assert!(raw1.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw1}");
+        assert!(raw1.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw1}");
+
+        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        SeimeiClient::new(base2, AuthMode::none()).thread_send("t1", json!({"text": "hi thread"})).await.unwrap();
+        let raw2 = h2.await.unwrap().to_ascii_lowercase();
+        assert!(raw2.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw2}");
+        assert!(raw2.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw2}");
+    }
+
+    #[tokio::test]
+    async fn panels_state_and_panel_action_match_v1_wire() {
+        let (base, h1) = spawn_one_shot_server(
+            "200 OK",
+            br#"{"panels":[{"id":"watches","title":"Watches","icon":"watch","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"check build","subtitle":"seimei","badge":"Every 1h","active":true,"meta":{"group":"time","at":1700000000.0,"every":"1h","running":true},"actions":[{"id":"remove","label":"Remove"}]}]}]}]}"#,
+        )
+        .await;
+        let panels = SeimeiClient::new(base, AuthMode::none()).panels().await.unwrap();
+        assert_eq!(panels.len(), 1);
+        assert_eq!(panels[0].id, "watches");
+        let req1 = h1.await.unwrap();
+        assert!(req1.starts_with("GET /api/panels HTTP/1.1"), "got: {req1}");
+
+        let (base2, h2) = spawn_one_shot_server(
+            "200 OK",
+            br#"{"panels":[{"id":"watches","title":"Watches","icon":"watch","sections":[{"id":"time","title":"Timers","items":[{"id":"w1","title":"check build","meta":{"group":"time","every":"1h","running":false}}]}]}]}"#,
+        )
+        .await;
+        let watches = SeimeiClient::new(base2, AuthMode::none()).watches_or_panels().await.unwrap();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].id, "w1");
+        assert_eq!(watches[0].every.as_deref(), Some("1h"));
+        let _ = h2.await.unwrap();
+
+        let (base3, h3) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        SeimeiClient::new(base3, AuthMode::none())
+            .panel_action("watches", "remove", json!({"id": "w1"}))
+            .await
+            .unwrap();
+        let req3 = h3.await.unwrap();
+        assert!(req3.starts_with("POST /api/panels/watches/remove HTTP/1.1"), "got: {req3}");
+        assert!(req3.contains(r#"{"id":"w1"}"#), "got: {req3}");
+
+        let (base4, h4) = spawn_one_shot_server(
+            "200 OK",
+            br#"{"state":{"connected":true,"busy":false},"harnesses":{"default":"claude","list":[]},"panels":[],"workers":[],"threads":{"list":[],"archived":0}}"#,
+        )
+        .await;
+        let state = SeimeiClient::new(base4, AuthMode::none()).state_snapshot().await.unwrap();
+        assert_eq!(state["state"]["connected"], true);
+        let req4 = h4.await.unwrap();
+        assert!(req4.starts_with("GET /api/state HTTP/1.1"), "got: {req4}");
+    }
+
+    async fn spawn_etag_server(
+        body: &'static [u8],
+        content_type: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut second_req = String::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let matched = req.to_ascii_lowercase().contains("if-none-match: w/\"v1\"");
+                let resp = if i == 1 && matched {
+                    "HTTP/1.1 304 Not Modified\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nETag: W/\"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if !(i == 1 && matched) {
+                    let _ = sock.write_all(body).await;
+                }
+                if i == 1 {
+                    second_req = req;
+                }
+            }
+            second_req
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn weak_etag_304_reuses_cached_json_and_local_bytes() {
+        let (base, h1) = spawn_etag_server(br#"{"ok":true}"#, "application/json").await;
+        let client = SeimeiClient::new(base, AuthMode::none());
+        assert_eq!(client.state_snapshot().await.unwrap(), json!({"ok":true}));
+        assert_eq!(client.state_snapshot().await.unwrap(), json!({"ok":true}));
+        let req2 = h1.await.unwrap();
+        assert!(req2.to_ascii_lowercase().contains("if-none-match: w/\"v1\""), "got: {req2}");
+
+        let (base2, h2) = spawn_etag_server(b"thumb-bytes", "image/webp").await;
+        let client2 = SeimeiClient::new(base2, AuthMode::none());
+        let first = client2.get_bytes_unbounded("api/local?raw=1&w=thumb&path=%2Ftmp%2Fa.png").await.unwrap();
+        let second = client2.get_bytes_unbounded("api/local?raw=1&w=thumb&path=%2Ftmp%2Fa.png").await.unwrap();
+        assert_eq!(first, b"thumb-bytes");
+        assert_eq!(second, b"thumb-bytes");
+        let req2b = h2.await.unwrap();
+        assert!(req2b.to_ascii_lowercase().contains("if-none-match: w/\"v1\""), "got: {req2b}");
     }
 }

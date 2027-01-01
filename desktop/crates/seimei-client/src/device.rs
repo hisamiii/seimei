@@ -148,11 +148,19 @@ pub fn forget(dir: &Path) {
     let _ = fs::remove_file(dir.join(KEY));
 }
 
-/// Writes a file whole through a rename; a private one is readable by its owner only.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes a file atomically via a freshly created same-dir temp file; a private file is 0600 from creation.
 pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -165,7 +173,13 @@ pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
         f.write_all(bytes)?;
         f.sync_all()
     });
-    done.and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))
+    match done.and_then(|_| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("{}: {e}", path.display()))
+        }
+    }
 }
 
 /// An error with its causes: reqwest's own text alone says only "error sending request".
