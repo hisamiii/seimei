@@ -235,8 +235,16 @@ export const relTime = (ts) => {
   return s < 45 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m`
     : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
 };
-export const dur = (sec, s = Math.max(0, Math.round(sec || 0)), m = Math.floor(s / 60)) => (s < 60 ? `${s}s`
-  : m < 60 ? `${m}m` : (m % 60 && m < 720 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`));
+export function dur(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) return m % 60 ? `${hr}h ${m % 60}m` : `${hr}h`;
+  const d = Math.floor(hr / 24);
+  return hr % 24 ? `${d}d ${hr % 24}h` : `${d}d`;
+}
 export const formatBytes = (n, v = Number(n || 0)) => (v < 1024 ? `${v} B`
   : v < 1048576 ? `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB` : `${(v / 1048576).toFixed(1)} MB`);
 export const fmtPct = (v) => `${Math.round(Math.max(0, Number(v || 0)) * 100)}%`;

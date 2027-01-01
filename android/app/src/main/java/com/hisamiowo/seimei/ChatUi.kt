@@ -1431,7 +1431,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     }
     val once = a.options.firstOrNull { it.id == "once" }
     val deny = a.options.firstOrNull { it.id == "deny" }
-    val extra = a.options.filter { it.id != "once" && it.id != "deny" }
+    val extra = a.options.filter { it.id != "once" && it.id != "deny" && it.kind != "deny" }
     if (a.outcome == null && extra.isNotEmpty() && !noting) {
       val t = Tk
       GroupedColumn(

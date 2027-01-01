@@ -648,9 +648,10 @@ function renderApproval(ev, reg) {
     const nLbl = { question: 'Answer', plan: 'Keep planning' }[act] || 'Deny with note';
     const noteWrap = h('div.col', { hidden: true }, noteIn, btn('filled sm', nLbl,
       () => decide(act === 'question' ? 'approve' : 'deny', { note: noteIn.value.trim() })));
-    const opts = (ev.options || []).map((o) => button('choice sl', {
-      title: o.where || o.rule || '', onClick: () => decide(o.kind === 'deny' ? 'deny' : 'approve', { option: o.id }),
-    }, o.label || o.id));
+    const opts = (ev.options || []).filter((o) => o.id !== 'once' && o.id !== 'deny' && o.kind !== 'deny')
+      .map((o) => button('choice sl', {
+        title: o.where || o.rule || '', onClick: () => decide('approve', { option: o.id }),
+      }, o.label || o.id));
     setKids(foot, opts.length > 0 && h('div.choices', ...opts), h('div.foot',
       button('btn icon sl', {
         'aria-label': 'Add note', onClick: () => (!(noteWrap.hidden = !noteWrap.hidden) && noteIn.focus()),

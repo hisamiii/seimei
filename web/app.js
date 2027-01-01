@@ -16,8 +16,8 @@ import {
 } from './chat.js';
 import { initMic, initVoice } from './voice.js';
 
-const [tasksEl, watchEl, filesEl, searchEl, usageEl, setEl] = [
-  'tasks', 'watches', 'files', 'search', 'usage', 'settings',
+const [tasksEl, searchEl, usageEl, setEl] = [
+  'tasks', 'search', 'usage', 'settings',
 ].map($);
 const WATCH_IC = { time: ICON.time, exits: ICON.term, reboot: ICON.reboot, ping: ICON.notify };
 const SLOT_IC = { ask: ICON.ask, review: ICON.review, run: ICON.spark, done: ICON.check };
@@ -91,13 +91,27 @@ function taskRow(t, kind, parts, { showTile = true, run = false, inList = false 
 function renderTasks() {
   if (archTasks.isOpen()) return setKids(tasksEl, archTasks.root);
   const tasks = S.tasks || [];
-  if (!tasks.length && !S.tasksArchived) {
-    return setKids(tasksEl, emptyCard(ICON.tasks, 'No tasks', 'Tasks agents need from you appear here.'));
-  }
+  const validViews = ['now', 'all', 'watches'];
+  if (!validViews.includes(T.view)) T.view = 'now';
   const parts = [segmented({
-    values: ['now', 'all'], value: T.view, labelOf: (v) => (v === 'now' ? 'Now' : 'All tasks'),
-    ariaLabel: 'Tasks view', onChange: (v) => ((T.view = v), ls.set('seimei.tb.view', v), renderTasks()),
+    values: validViews, value: T.view,
+    labelOf: (v) => (v === 'now' ? 'Now' : v === 'all' ? 'All' : 'Watches'),
+    ariaLabel: 'Tasks view',
+    onChange: (v) => {
+      T.view = v;
+      ls.set('seimei.tb.view', v);
+      renderTasks();
+      if (v === 'watches') loadWatches();
+    },
   })];
+  if (T.view === 'watches') {
+    parts.push(...watchNodes());
+    return setKids(tasksEl, ...parts);
+  }
+  if (!tasks.length && !S.tasksArchived) {
+    parts.push(emptyCard(ICON.tasks, 'No tasks', 'Tasks agents need from you appear here.'));
+    return setKids(tasksEl, ...parts);
+  }
   if (T.view === 'now') {
     const held = new Set((S.tasksProjects || []).filter((p) => p.paused).map((p) => p.name));
     const live = tasks.filter((t) => !isDone(t) && stOf(t) !== 'paused' && !held.has(t.project));
@@ -198,10 +212,9 @@ async function loadWatches() {
     const w = parseWatches((await api('api/panels').catch(() => null))?.panels);
     if (w) S.watches = w;
   }
-  if (S.tab === 'watches') renderWatches();
-  renderDrawer();
+  if (S.tab === 'chat' && S.lane === 'k' && T.view === 'watches') renderTasks();
 }
-function renderWatches() {
+function watchNodes() {
   const parts = [['time', 'Timers'], ['exits', 'On exit'], ['reboot', 'After reboot'], ['ping', 'Pings']]
     .flatMap(([g, title]) => {
       const rows = (S.watches || []).filter((w) => (w.group || 'ping') === g);
@@ -212,58 +225,67 @@ function renderWatches() {
             const rm = () => post('api/panels/watches/remove', { id: w.id }).catch(() => snack("Couldn't remove watch"));
             await post(`api/watches/${enc(w.id)}/remove`).catch(rm);
             S.watches = S.watches.filter((x) => x.id !== w.id);
-            renderWatches();
-            renderDrawer();
+            renderTasks();
           },
         }]),
       }, h(`span.tile${w.running ? '.sh.work' : '.done'}`, svg(WATCH_IC[g] || ICON.notify, 20)),
       h('span.tx', h('span.top', h('b', w.title), !!w.at && h('time', dueClock(w.at))),
         h('span.sub', [w.sub, w.every && `Every ${dur(w.every)}`].filter(Boolean).join(', ')))))) : [];
     });
-  setKids(watchEl, ...(parts.length ? parts
-    : [emptyCard(ICON.time, 'No watches yet', 'Timers and triggers appear here.')]));
+  return parts.length ? parts : [emptyCard(ICON.time, 'No watches yet', 'Timers and triggers appear here.')];
 }
 
 let galleryCache = null;
-async function renderFiles() {
-  if (!galleryCache) {
-    setKids(filesEl, h('div.empty', h('span.loader', h('i')), h('span', 'Loading files...')));
-    const res = await api('api/gallery').then((d) => d.items || []).catch(() => null);
-    if (res === null) {
-      return setKids(filesEl, emptyCard(ICON.alert, "Couldn't load files", 'Check your connection and try again.'));
-    }
-    galleryCache = res;
-  }
-  if (!galleryCache.length) {
-    return setKids(filesEl, emptyCard(ICON.files, 'No files yet', 'Images and files shared in chat appear here.'));
-  }
-  setKids(filesEl, ...groupByDay(galleryCache, (it) => it.t).flatMap(([day, items]) => {
-    const [imgs, files] = [items.filter((x) => x.type === 'image'), items.filter((x) => x.type !== 'image')];
-    return [
-      groupHead(day),
-      imgs.length > 0 && h('div.fgrid', imgs.map((im) => imgEl(im.file, im.caption || 'image', ''))),
-      files.length > 0 && h('div.grp', files.map((f) => fileEl(f.file, f.name || f.file,
-        [formatBytes(f.bytes), f.from].filter(Boolean).join(', ')))),
-    ];
-  }));
+let galleryLoading = false;
+async function ensureGallery() {
+  if (galleryCache || galleryLoading) return;
+  galleryLoading = true;
+  drawSearch(searchEl.querySelector('.search-res'));
+  const res = await api('api/gallery').then((d) => d.items || []).catch(() => null);
+  galleryLoading = false;
+  if (res !== null) galleryCache = res;
+  drawSearch(searchEl.querySelector('.search-res'), res === null);
 }
 
-const SR = { q: '', hits: [], more: false, t: 0 };
+const SR = { mode: 'messages', q: '', hits: [], more: false, t: 0 };
 function renderSearch(focus = false) {
-  let [inp, res] = [searchEl.querySelector('input'), searchEl.querySelector('.search-res')];
+  let [segWrap, inp, res] = [
+    searchEl.querySelector('.search-mode'), searchEl.querySelector('input'), searchEl.querySelector('.search-res'),
+  ];
   if (!inp) {
+    segWrap = h('div.search-mode');
     inp = h('input', {
-      type: 'search', placeholder: 'Search messages, projects, and agents...', 'aria-label': 'Search', value: SR.q,
-      onInput: () => ((SR.q = inp.value), clearTimeout(SR.t), (SR.t = setTimeout(() => runSearch(), 250))),
-      onKeydown: (e) => e.key === 'Enter' && (clearTimeout(SR.t), runSearch()),
+      type: 'search', 'aria-label': 'Search', value: SR.q,
+      onInput: () => {
+        SR.q = inp.value;
+        clearTimeout(SR.t);
+        if (SR.mode === 'files') drawSearch(res);
+        else SR.t = setTimeout(() => runSearch(), 250);
+      },
+      onKeydown: (e) => e.key === 'Enter' && (clearTimeout(SR.t), SR.mode === 'messages' ? runSearch() : drawSearch(res)),
     });
     res = h('div.search-res');
-    setKids(searchEl, h('div.asearch', svg(ICON.search, 18), inp), res);
+    setKids(searchEl, segWrap, h('div.asearch', svg(ICON.search, 18), inp), res);
   }
+  setKids(segWrap, segmented({
+    values: ['messages', 'files'], value: SR.mode,
+    labelOf: (v) => (v === 'messages' ? 'Messages' : 'Files'),
+    ariaLabel: 'Search mode',
+    onChange: (v) => {
+      SR.mode = v;
+      renderSearch(false);
+      if (v === 'messages' && SR.q.trim()) runSearch();
+    },
+  }));
+  inp.placeholder = SR.mode === 'files'
+    ? 'Filter files by name, caption, or sender...'
+    : 'Search messages, projects, and agents...';
   if (focus) requestAnimationFrame(() => inp.focus());
-  drawSearch(res);
+  if (SR.mode === 'files' && !galleryCache) ensureGallery();
+  else drawSearch(res);
 }
 async function runSearch(older = false) {
+  if (SR.mode !== 'messages') return;
   const [q, res] = [SR.q.trim(), searchEl.querySelector('.search-res')];
   if (!q) return (Object.assign(SR, { hits: [], more: false }), drawSearch(res));
   const before = older && SR.hits.length ? `&before=${enc(SR.hits.at(-1).t)}` : '';
@@ -272,9 +294,38 @@ async function runSearch(older = false) {
   else if (!older) Object.assign(SR, { hits: [], more: false });
   drawSearch(res);
 }
-function drawSearch(res) {
+function drawSearch(res, galleryErr = false) {
   if (!res) return;
   const q = SR.q.trim();
+  if (SR.mode === 'files') {
+    if (galleryLoading && !galleryCache) {
+      return setKids(res, h('div.empty', h('span.loader', h('i')), h('span', 'Loading files...')));
+    }
+    if (galleryErr && !galleryCache) {
+      return setKids(res, emptyCard(ICON.alert, "Couldn't load files", 'Check your connection and try again.'));
+    }
+    const all = galleryCache || [];
+    if (!all.length) {
+      return setKids(res, emptyCard(ICON.files, 'No files yet', 'Images and files shared in chat appear here.'));
+    }
+    const ql = q.toLowerCase();
+    const list = ql ? all.filter((it) => `${it.name || ''} ${it.file || ''} ${it.caption || ''} ${it.from || ''}`
+      .toLowerCase().includes(ql)) : all;
+    if (!list.length) {
+      return setKids(res, emptyCard(ICON.files, 'No matching files', `Nothing found for "${q}".`));
+    }
+    return setKids(res, ...groupByDay(list, (it) => it.t).flatMap(([day, items]) => {
+      const [imgs, files] = [items.filter((x) => x.type === 'image'), items.filter((x) => x.type !== 'image')];
+      return [
+        groupHead(day),
+        imgs.length > 0 && h('div.fgrid', imgs.map((im) => h('figure.fcard',
+          imgEl(im.file, im.caption || im.name || 'image', ''),
+          h('figcaption.fcap', im.caption || im.name || im.file)))),
+        files.length > 0 && h('div.grp', files.map((f) => fileEl(f.file, f.name || f.file,
+          [formatBytes(f.bytes), f.from].filter(Boolean).join(', ')))),
+      ];
+    }));
+  }
   if (!q) return setKids(res, emptyCard(ICON.search, 'Search everything', 'Search messages, projects, and agents.'));
   if (!SR.hits.length) return setKids(res, emptyCard(ICON.search, 'No matches', `Nothing found for "${q}".`));
   const open = (hit) => (hit.in === 'thread' ? openThread(hit.log, { targetEvent: hit.id })
@@ -441,7 +492,7 @@ async function themeTile(name, p) {
   setThemeVars(prev, await themeTokens(name, d, p));
   const ph = phoneSeed();
   const from = ph?.from && !/^(sdk_|emulator|generic)/i.test(ph.from) ? ph.from : 'your phone';
-  const sub = f.dynamic ? (ph ? `From ${from}'s wallpaper` : 'Custom seed') : (f[d ? 'dark' : 'light']?.label || '');
+  const sub = f.dynamic ? (ph ? `From ${from}'s wallpaper` : 'Custom color') : (f[d ? 'dark' : 'light']?.label || '');
   return button(`ttile${p.theme === name ? ' sel' : ''}`, {
     'aria-pressed': String(p.theme === name), onClick: () => setTheme({ theme: name }),
   }, prev, h('div.tlbl.col', h('b', f.name), h('span', sub)));
@@ -649,7 +700,7 @@ function openSecretsSheet() {
       sc.label ? `${sc.label} (${sc.name})` : sc.name, sc.t ? `Added ${fmtDay(sc.t)}` : '', 'Delete',
       { title: `Delete ${sc.name}?`, danger: true, ok: 'Delete' },
       `api/secrets/${enc(sc.name)}/delete`, openSecretsSheet,
-    ], 'No secrets yet')));
+    ], 'No secrets saved yet. When an agent asks for a key or token, a secret card appears in Chat and saves it here.')));
 }
 
 const opt = (ic, lbl, onClick, chev = true, danger = false) => button(`mopt sl${danger ? ' danger' : ''}`, { onClick },
@@ -681,12 +732,11 @@ function renderSettings() {
       'api/auth/logout', () => location.reload()), false, true)]));
 }
 
-// App shell: 280px permanent/modal drawer, Chat|Trajectory|Tasks tabs, routing, SSE, boot.
-const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+// App shell: 260px permanent/modal drawer, Chat|Trajectory|Tasks tabs, routing, SSE, boot.
+const TABS = ['chat', 'search', 'threads', 'agents', 'usage', 'settings'];
 const PAGES = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
 const TITLES = {
-  search: 'Search', threads: 'Projects', agents: 'Agents',
-  watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings',
+  search: 'Search', threads: 'Projects', agents: 'Agents', usage: 'Usage', settings: 'Settings',
 };
 const onBadge = (n) => (n > 99 ? '99+' : String(n));
 const railMq = matchMedia('(min-width: 1080px)');
@@ -708,35 +758,73 @@ function renderDrawer() {
     }, ic, h('span.lbl', label),
     badge > 0 && h(`i.nbadge${attn ? '.attn' : ''}`, onBadge(badge)), trail,
   );
+  const subItem = (dotCls, label, { on = false, run }) => button(
+    `dsub sl${on ? ' on' : ''}`, {
+      'aria-current': on ? 'page' : undefined, onClick: () => pick(run),
+    }, h(`i.sdot${dotCls ? `.${dotCls}` : ''}`, { 'aria-hidden': 'true' }), h('span.lbl', label),
+  );
   const tabItem = (ic, label, tab, extra = {}) => item(ic, label, {
     on: S.tab === tab && !open, run: () => goTab(tab), ...extra,
   });
 
   const liveThreads = S.threads.filter((t) => !t.archived);
   const projUnread = liveThreads.reduce((a, t) => a + Number(t.unread || t.attn || 0), 0);
+  const topProjects = [...liveThreads].sort((a, b) => {
+    const au = Number(a.unread || a.attn || 0) > 0 ? 1 : 0;
+    const bu = Number(b.unread || b.attn || 0) > 0 ? 1 : 0;
+    return bu - au || Number(b.updated || b.since || b.t || 0) - Number(a.updated || a.since || a.t || 0);
+  }).slice(0, 3);
+  const topProjIds = new Set(topProjects.map((t) => t.id));
+
   const liveWorkers = S.workers.filter((w) => !w.archived && w.state !== 'released');
-  const agentsAsking = liveWorkers.filter((w) => w.state === 'asking').length;
-  const agentsActive = liveWorkers.filter((w) => ['running', 'starting', 'asking'].includes(w.state)).length
-    + S.sessions.filter((s) => !s.archived && s.busy).length;
-  const watchCount = (S.watches || []).length;
+  const activeAgents = [
+    ...liveWorkers.filter((w) => ['asking', 'running', 'starting'].includes(w.state)).map((w) => ({
+      kind: 'worker', id: w.id, name: w.name || w.id, ask: w.state === 'asking',
+      ts: Number(w.updated || w.since || 0), run: () => openWorker(w.id),
+    })),
+    ...S.sessions.filter((s) => !s.archived).flatMap((s) => {
+      const ask = !!(s.question || s.ask || s.status === 'waiting');
+      const work = !!(s.status === 'busy' || s.busy);
+      if (!ask && !work) return [];
+      const n = s.name || s.title || '';
+      const name = n && !/^(vibe|dsh|\d+)$/i.test(n) ? n : (s.project || s.cwd?.split('/').pop() || `Session ${s.pid}`);
+      return [{
+        kind: 'session', id: String(s.pid), name, ask,
+        ts: Number(s.since || s.active || 0), run: () => openSession(s.pid),
+      }];
+    }),
+  ].sort((a, b) => Number(b.ask) - Number(a.ask) || b.ts - a.ts);
+  const agentsAsking = activeAgents.filter((a) => a.ask).length;
+  const agentsActive = activeAgents.length;
+  const topAgents = activeAgents.slice(0, 3);
+  const topAgentKeys = new Set(topAgents.map((a) => `${a.kind}:${a.id}`));
+  const openKey = open ? `${open.kind}:${open.id}` : '';
 
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
     tabItem(svg(ICON.thread, 24), 'Projects', 'threads', {
-      on: (S.tab === 'threads' && !open) || open?.kind === 'thread' || open?.kind === 'draft',
+      on: (S.tab === 'threads' && !open) || open?.kind === 'draft'
+        || (open?.kind === 'thread' && !topProjIds.has(open.id)),
       badge: projUnread,
       trail: !projUnread && liveThreads.length > 0 && h('time', String(liveThreads.length)),
     }),
+    ...topProjects.map((t) => subItem(
+      Number(t.unread || t.attn || 0) > 0 ? 'unread' : '',
+      t.name || t.id,
+      { on: open?.kind === 'thread' && open.id === t.id, run: () => openThread(t.id) },
+    )),
     tabItem(svg(ICON.bot, 24), 'Agents', 'agents', {
-      on: (S.tab === 'agents' && !open) || open?.kind === 'worker' || open?.kind === 'session',
+      on: (S.tab === 'agents' && !open)
+        || ((open?.kind === 'worker' || open?.kind === 'session') && !topAgentKeys.has(openKey)),
       badge: agentsAsking,
       attn: agentsAsking > 0,
       trail: !agentsAsking && agentsActive > 0 && h('time', String(agentsActive)),
     }),
-    tabItem(svg(ICON.time, 24), 'Watches', 'watches', {
-      trail: watchCount > 0 && h('time', String(watchCount)),
-    }),
-    tabItem(svg(ICON.files, 24), 'Files', 'files'),
+    ...topAgents.map((a) => subItem(
+      a.ask ? 'ask' : 'work',
+      a.name,
+      { on: openKey === `${a.kind}:${a.id}`, run: a.run },
+    )),
     tabItem(svg(ICON.search, 24), 'Search', 'search'));
 
   const w = primaryUsageWindow(S.usage);
@@ -748,7 +836,7 @@ function renderDrawer() {
 hooks.drawer = renderDrawer;
 
 const openDrawer = () => !isRail() && !pageOpen() && !sheetOpen() && !drawerOv.isOpen()
-  && (drawerOv.open(), renderDrawer(), loadWatches());
+  && (drawerOv.open(), renderDrawer());
 const runAfter = () => { const fn = afterDrawer; afterDrawer = null; fn?.(); };
 const closeDrawer = () => {
   if (isRail() || !drawerOv.isOpen()) return;
@@ -815,12 +903,22 @@ function updateTopBar() {
 hooks.status = updateTopBar;
 
 const TAB_SHOW = {
-  search: () => renderSearch(true), threads: renderThreads, agents: renderAgents,
-  watches: () => (renderWatches(), loadWatches()), files: renderFiles,
+  search: () => renderSearch(SR.mode === 'messages'), threads: renderThreads, agents: renderAgents,
   usage: () => loadUsage(), settings: renderSettings,
 };
 
 function goTab(tab, { push = true } = {}) {
+  if (tab === 'watches') {
+    T.view = 'watches';
+    ls.set('seimei.tb.view', 'watches');
+    showLane('k');
+    loadWatches();
+    return;
+  }
+  if (tab === 'files') {
+    SR.mode = 'files';
+    return goTab('search', { push });
+  }
   if (!TABS.includes(tab)) tab = 'chat';
   if (pageOpen()) closeActiveSubpage(true);
   document.body.dataset.tab = S.tab = tab;
@@ -885,7 +983,10 @@ const SSE_MAP = {
   usage: (ev) => ((S.usage = ev), renderUsage(), renderDrawer()),
   panels: (ev) => {
     const w = parseWatches(ev.panels);
-    if (w) ((S.watches = w), renderWatches(), renderDrawer());
+    if (w) {
+      S.watches = w;
+      if (S.tab === 'chat' && S.lane === 'k' && T.view === 'watches') renderTasks();
+    }
   },
   theme: phoneTheme,
   w: (ev) => hooks.workerEvent(ev),

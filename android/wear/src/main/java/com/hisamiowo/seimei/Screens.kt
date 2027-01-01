@@ -87,15 +87,50 @@ private fun CountdownText(targetSec: Double, color: Color, size: androidx.compos
 }
 
 @Composable
+private fun TransformingLazyColumnItemScope.WearSubRow(label: String, dotColor: Color, spec: TransformationSpec,
+  index: Int, count: Int, onClick: () -> Unit
+) {
+  val t = LocalT.current
+  val src = remember { MutableInteractionSource() }
+  val pressed by src.collectIsPressedAsState()
+  Row(
+    transformMod(spec)
+      .fillMaxWidth()
+      .heightIn(min = 36.dp)
+      .clip(segmentShape(index, count, pressed))
+      .background(t.container)
+      .clickable(interactionSource = src, indication = LocalIndication.current, onClick = onClick)
+      .padding(start = 18.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp)
+  ) {
+    Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+    T(label, Modifier.weight(1f), SMALL1, t.text2, FontWeight.Medium, 1)
+  }
+}
+
+@Composable
 fun Drawer(vm: Model) {
   val t = LocalT.current
   @Composable fun Time(s: String, color: Color = t.text3) = Meta(s, color = color)
   val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
   val liveThreads = vm.threads.filter { !it.optBoolean("archived") }
   val projUnread = liveThreads.sumOf { maxOf(0, it.optInt("unread")) }
+  val topProjects =
+    liveThreads
+      .sortedWith(
+        compareByDescending<JSONObject> { it.optInt("unread") > 0 }
+          .thenByDescending { maxOf(it.optDouble("updated", 0.0), it.optDouble("since", 0.0)) }
+      )
+      .take(3)
   val liveAgents = vm.agents().filter { !it.archived }
-  val agentsAsking = liveAgents.count { it.state == "ask" }
-  val agentsActive = liveAgents.count { it.state == "ask" || it.state == "work" }
+  val activeAgents =
+    liveAgents
+      .filter { it.state == "ask" || it.state == "work" }
+      .sortedWith(compareByDescending<Agent> { it.state == "ask" }.thenByDescending { it.since })
+  val agentsAsking = activeAgents.count { it.state == "ask" }
+  val agentsActive = activeAgents.size
+  val topAgents = activeAgents.take(3)
   val wBadge =
     vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null }
       ?: vm.watches.size.takeIf { it > 0 }?.toString()
@@ -115,8 +150,9 @@ fun Drawer(vm: Model) {
       }
     }
     item("r1") { Gap(4.dp) }
+    val projCount = 1 + topProjects.size
     item("threads") {
-      WearRow("Projects", spec, segment = 0 to 4, lead = { Ico(Icons.thread, 18.dp) },
+      WearRow("Projects", spec, segment = 0 to projCount, lead = { Ico(Icons.thread, 18.dp) },
         trail =
           when {
             projUnread > 0 -> ({ Time("$projUnread", t.error) })
@@ -127,8 +163,18 @@ fun Drawer(vm: Model) {
         vm.go(Screen.Threads)
       }
     }
+    itemsIndexed(topProjects, key = { _, th -> "dp:" + th.str("id") }) { i, th ->
+      val id = th.str("id")
+      WearSubRow(th.str("name").ifEmpty { id }, if (th.optInt("unread") > 0) t.error else t.text3, spec, i + 1,
+        projCount
+      ) {
+        vm.push(Screen.Agent("thread", id))
+      }
+    }
+    item("r2") { Gap(4.dp) }
+    val agentCount = 1 + topAgents.size
     item("agents") {
-      WearRow("Agents", spec, segment = 1 to 4, lead = { Ico(Icons.pulse, 18.dp) },
+      WearRow("Agents", spec, segment = 0 to agentCount, lead = { Ico(Icons.pulse, 18.dp) },
         trail =
           when {
             agentsAsking > 0 -> ({ Time("$agentsAsking", t.warn) })
@@ -139,15 +185,19 @@ fun Drawer(vm: Model) {
         vm.go(Screen.Agents)
       }
     }
+    itemsIndexed(topAgents, key = { _, a -> "da:" + a.kind + a.id }) { i, a ->
+      WearSubRow(a.name, if (a.state == "ask") t.warn else t.primary, spec, i + 1, agentCount) { vm.open(a) }
+    }
+    item("r3") { Gap(4.dp) }
     item("watches") {
-      WearRow("Watches", spec, segment = 2 to 4, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
+      WearRow("Watches", spec, segment = 0 to 2, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
         trail = wBadge?.let { { Time(it) } }
       ) {
         vm.go(Screen.Watches)
       }
     }
     item("files") {
-      WearRow("Files", spec, segment = 3 to 4, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
+      WearRow("Files", spec, segment = 1 to 2, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
     }
     item("r5") { Gap(4.dp) }
     item("usage") {

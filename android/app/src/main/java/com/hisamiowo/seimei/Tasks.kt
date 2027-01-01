@@ -163,45 +163,149 @@ private fun partsFor(t: Task, kind: String, inset: Boolean, nexts: Set<String>):
 fun TasksTab(vm: Seimei) {
   val raw = vm.board
   val b = remember(raw) { raw?.let(::board) }
-  var view by rememberSaveable { mutableStateOf("now") }
+  val view = vm.tasksView
   var doneShown by rememberSaveable { mutableStateOf(listOf<String>()) }
   var pausedShown by rememberSaveable { mutableStateOf(false) }
   var moreMine by rememberSaveable { mutableStateOf(false) }
   var detailTask by remember { mutableStateOf<Task?>(null) }
+  var watchMenu by remember { mutableStateOf<JSONObject?>(null) }
   if (vm.taskArchOpen) return TaskArchive(vm, b)
-  Column(Modifier.fillMaxSize()) {
-    if (b == null || (b.tasks.isEmpty() && b.archived == 0)) {
-      Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        if (b == null)
-          Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)
-          ) {
-            Loader(40.dp)
-            Text("Loading tasks…", style = Type.bodyMedium, color = Palette.text3)
-          }
-        else EmptyState(Icons.list, "No tasks", "Tasks from your projects appear here.")
+  val list = rememberLazyListState()
+  LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
+  LazyColumn(Modifier.fillMaxSize(), state = list,
+    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)
+  ) {
+    item("view") {
+      ViewSwitch(view) {
+        vm.tasksView = it
+        if (it == "watches") vm.loadWatches()
       }
-      return@Column
     }
-    val list = rememberLazyListState()
-    val nowBoard = remember(b) { now(b) }
-    LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
-    LazyColumn(Modifier.fillMaxSize(), state = list,
-      contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)
-    ) {
-      item("view") { ViewSwitch(view) { view = it } }
-      if (view == "now") nowItems(vm, nowBoard, moreMine, { moreMine = true }, { detailTask = it })
-      else
-        allItems(vm, b, doneShown, pausedShown, { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
-          { pausedShown = !pausedShown }, { detailTask = it }
-        )
+    if (view == "watches") {
+      watchItems(vm) { watchMenu = it }
+    } else if (b == null || (b.tasks.isEmpty() && b.archived == 0)) {
+      item("empty") {
+        Box(Modifier.fillMaxWidth().padding(top = 64.dp), contentAlignment = Alignment.Center) {
+          if (b == null)
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+              Loader(40.dp)
+              Text("Loading tasks…", style = Type.bodyMedium, color = Palette.text3)
+            }
+          else EmptyState(Icons.list, "No tasks", "Tasks from your projects appear here.")
+        }
+      }
+    } else if (view == "now") {
+      nowItems(vm, now(b), moreMine, { moreMine = true }, { detailTask = it })
+    } else {
+      allItems(vm, b, doneShown, pausedShown, { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
+        { pausedShown = !pausedShown }, { detailTask = it }
+      )
     }
   }
   detailTask?.let { t -> TaskDetailSheet(vm, t) { detailTask = null } }
+  watchMenu?.let { w ->
+    SheetScaffold({ watchMenu = null }, w.str("title")) {
+      ListRow(
+        RoundedCornerShape(16.dp),
+        bg = Color.Transparent,
+        minHeight = 72.dp,
+        padding = PaddingValues(horizontal = 8.dp),
+        onClick = {
+          watchMenu = null
+          vm.removeWatch(w.str("id"))
+        },
+        leading = { Icon(Icons.trash, null, Modifier.size(22.dp), tint = Palette.text2) }
+      ) {
+        Text("Remove", style = Type.bodyLarge)
+        Text("${vm.brand} will be notified.", style = Type.bodySmall, color = Palette.text3)
+      }
+    }
+  }
 }
 
 @Composable
 private fun ViewSwitch(view: String, pick: (String) -> Unit) =
-  ConnectedButtonGroup(listOf("now" to "Now", "all" to "All tasks"), view, pick, Modifier.padding(vertical = 4.dp))
+  ConnectedButtonGroup(listOf("now" to "Now", "all" to "All", "watches" to "Watches"), view, pick,
+    Modifier.padding(vertical = 4.dp)
+  )
+
+private fun ahead(t: Double): String {
+  val s = t - System.currentTimeMillis() / 1000.0
+  if (s <= 0) return "due"
+  return "in " +
+    when {
+      s < 3600 -> "${maxOf(1, Math.round(s / 60))}m"
+      s < 86400 -> "${Math.round(s / 3600)}h"
+      else -> "${Math.round(s / 86400)}d"
+    }
+}
+
+private fun LazyListScope.watchItems(vm: Seimei, onMenu: (JSONObject) -> Unit) {
+  if (vm.watches.isEmpty()) {
+    item("w-empty") {
+      Box(Modifier.fillMaxWidth().padding(top = 48.dp)) {
+        EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
+      }
+    }
+    return
+  }
+  for ((g, title) in WATCH_GROUPS) {
+    val rows = vm.watches.filter { it.str("group") == g }
+    if (rows.isEmpty()) continue
+    item("wh:$g") { GroupTitle(title, Palette.text2, trailing = "${rows.size}") }
+    grouped("wg:$g", rows.map { w -> GroupRow(w.str("id")) { s -> WatchRow(w, s) { onMenu(w) } } })
+  }
+}
+
+@Composable
+private fun WatchRow(w: JSONObject, shape: Shape, onClick: () -> Unit) {
+  val g = w.str("group")
+  val at = w.optDouble("at", 0.0).let { if (it.isNaN()) 0.0 else it }
+  val running = w.optBoolean("running")
+  val glyph = Icons.watch[g] ?: Icons.watch.getValue("ping")
+  ListRow(
+    shape,
+    bg = Colors.surfaceContainer,
+    onClick = onClick,
+    minHeight = 72.dp,
+    padding = PaddingValues(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+    leading = {
+      if (running)
+        ShapeTile("watch-" + w.str("id"), 44.dp, Colors.primary, true) {
+          Icon(glyph, null, Modifier.size(20.dp), tint = Colors.onPrimary)
+        }
+      else
+        Box(Modifier.size(44.dp).clip(CircleShape).background(Colors.surfaceContainerHigh),
+          contentAlignment = Alignment.Center
+        ) {
+          Icon(glyph, null, Modifier.size(20.dp), tint = Palette.text2)
+        }
+    }
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Text(w.str("title"), Modifier.weight(1f), style = Type.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+      val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
+      if (time.isNotEmpty())
+        Text(time, Modifier.padding(start = 8.dp), style = Type.labelMedium.copy(fontFeatureSettings = "tnum"),
+          color = Palette.text3
+        )
+    }
+    val sub =
+      if (g == "time")
+        listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" }
+        )
+          .filter { it.isNotEmpty() }
+          .joinToString(", ")
+      else w.str("sub")
+    if (sub.isNotEmpty())
+      Text(sub, style = Type.bodyMedium.copy(fontFeatureSettings = "tnum"), color = Palette.text3, maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+      )
+  }
+}
 
 private fun row(vm: Seimei, t: Task, kind: String, open: ((Task) -> Unit)? = null, inset: Boolean = false,
   pad: Dp = 16.dp, q: String = "", ref: Boolean = false, nexts: Set<String> = emptySet()

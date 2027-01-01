@@ -79,12 +79,14 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
   var taskArch by boardState.taskArch
   var taskArchOpen by boardState.taskArchOpen
   var taskArchQuery by boardState.taskArchQuery
+  var tasksView by mutableStateOf("now")
   private val searchState = SearchState()
   var searchQuery by searchState.query
   var searchHits by searchState.hits
   var searched by searchState.searched
   var searchMore by searchState.more
   var searching by searchState.searching
+  var searchMode by mutableStateOf("messages")
   private var searchRun = 0
   private val updateState = UpdateState<Release>()
   var release by updateState.release
@@ -875,25 +877,41 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
   }
 
   fun show(t: String) {
-    tab = t
     when (t) {
-      "chat" -> {
-        lane = "c"
-        if (page == null) unread = 0
-      }
-      "trajectory" -> lane = "t"
-      "tasks" -> {
+      "watches" -> {
+        tasksView = "watches"
+        tab = "tasks"
         lane = "k"
         ensureBoard()
+        loadWatches()
       }
-      "agents" -> refreshAll(force = true)
-      "threads" -> {
-        threadArchOpen = false
-        loadThreads()
+      "files" -> {
+        searchMode = "files"
+        tab = "search"
+        loadGallery()
       }
-      "watches" -> loadWatches()
-      "files" -> loadGallery()
-      "usage" -> refreshCost()
+      else -> {
+        tab = t
+        when (t) {
+          "chat" -> {
+            lane = "c"
+            if (page == null) unread = 0
+          }
+          "trajectory" -> lane = "t"
+          "tasks" -> {
+            lane = "k"
+            ensureBoard()
+            if (tasksView == "watches") loadWatches()
+          }
+          "search" -> if (searchMode == "files" && gallery == null) loadGallery()
+          "agents" -> refreshAll(force = true)
+          "threads" -> {
+            threadArchOpen = false
+            loadThreads()
+          }
+          "usage" -> refreshCost()
+        }
+      }
     }
     presence()
   }

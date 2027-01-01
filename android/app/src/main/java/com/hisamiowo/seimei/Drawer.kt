@@ -61,20 +61,57 @@ private fun DrawerItem(label: String, icon: @Composable () -> Unit, selected: Bo
 }
 
 @Composable
+private fun DrawerSubItem(label: String, dotColor: Color, selected: Boolean = false, onClick: () -> Unit) {
+  val colorSpec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.fastEffects()
+  val bg by animateColorAsState(if (selected) Colors.primaryContainer else Color.Transparent, colorSpec, label = "dsBg")
+  val fg by animateColorAsState(if (selected) Colors.onPrimaryContainer else Palette.text2, colorSpec, label = "dsFg")
+  Row(
+    Modifier.fillMaxWidth()
+      .padding(start = 24.dp, end = 12.dp)
+      .height(36.dp)
+      .clip(RoundedCornerShape(18.dp))
+      .background(bg)
+      .clickable(onClick = onClick)
+      .padding(horizontal = 16.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp)
+  ) {
+    Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+    Text(label, style = Type.labelMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+      color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis
+    )
+  }
+}
+
+@Composable
 fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
-  val pageKind = vm.page?.kind
-  val tab = if (vm.page == null) vm.tab else ""
+  val page = vm.page
+  val pageKind = page?.kind
+  val tab = if (page == null) vm.tab else ""
   val t = Tk
   val liveThreads = vm.threads.filter { !it.optBoolean("archived") }
   val projUnread = liveThreads.sumOf { maxOf(0, it.optInt("unread")) }
+  val topProjects =
+    liveThreads
+      .sortedWith(
+        compareByDescending<JSONObject> { it.optInt("unread") > 0 }
+          .thenByDescending { maxOf(it.optDouble("updated", 0.0), it.optDouble("since", 0.0)) }
+      )
+      .take(3)
+  val topProjIds = topProjects.map { it.str("id") }.toSet()
   val liveAgents =
     (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) +
         vm.sessions.map { fromSession(it, vm.seen) })
       .filter { !it.archived }
-  val agentsAsking = liveAgents.count { it.state == "ask" }
-  val agentsActive = liveAgents.count { it.state == "ask" || it.state == "work" }
-  val watchPanel = vm.panels.firstOrNull { it.id == "watches" }
-  val watchBadge = watchPanel?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
+  val activeAgents =
+    liveAgents
+      .filter { it.state == "ask" || it.state == "work" }
+      .sortedWith(compareByDescending<Agent> { it.state == "ask" }.thenByDescending { it.since })
+  val agentsAsking = activeAgents.count { it.state == "ask" }
+  val agentsActive = activeAgents.size
+  val topAgents = activeAgents.take(3)
+  val topAgentKeys = topAgents.map { "${it.kind}:${it.id}" }.toSet()
+  val openKey = page?.let { "${it.kind}:${it.id}" } ?: ""
   ModalDrawerSheet(drawerContainerColor = Colors.surfaceContainerLow,
     drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
   ) {
@@ -103,7 +140,8 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       ) {
         pick { vm.show("tasks") }
       }
-      DrawerItem("Projects", { Ico(Icons.thread) }, selected = tab == "threads" || pageKind == "thread",
+      DrawerItem("Projects", { Ico(Icons.thread) },
+        selected = tab == "threads" || (pageKind == "thread" && page.id !in topProjIds),
         trail =
           when {
             projUnread > 0 -> ({ DrawerBadge(if (projUnread > 99) "99+" else "$projUnread", Colors.error, bold = true) })
@@ -113,8 +151,17 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       ) {
         pick { vm.show("threads") }
       }
+      for (th in topProjects) {
+        val id = th.str("id")
+        val unread = th.optInt("unread") > 0
+        DrawerSubItem(th.str("name").ifEmpty { id }, if (unread) Colors.error else Colors.outline,
+          selected = pageKind == "thread" && page.id == id
+        ) {
+          pick { vm.openThread(id) }
+        }
+      }
       DrawerItem("Agents", { Ico(Icons.pulse) },
-        selected = tab == "agents" || pageKind == "worker" || pageKind == "session",
+        selected = tab == "agents" || ((pageKind == "worker" || pageKind == "session") && openKey !in topAgentKeys),
         trail =
           when {
             agentsAsking > 0 -> ({ DrawerBadge("$agentsAsking", t.warn, bold = true) })
@@ -124,12 +171,13 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       ) {
         pick { vm.show("agents") }
       }
-      DrawerItem("Watches", { Ico(Icons.watch.getValue("time")) }, selected = tab == "watches",
-        trail = watchBadge?.let { { DrawerBadge(it) } }
-      ) {
-        pick { vm.show("watches") }
+      for (a in topAgents) {
+        DrawerSubItem(a.name, if (a.state == "ask") t.warn else Colors.primary,
+          selected = openKey == "${a.kind}:${a.id}"
+        ) {
+          pick { if (a.kind == "worker") vm.openWorker(a.id) else a.id.toLongOrNull()?.let(vm::openSession) }
+        }
       }
-      DrawerItem("Files", { Ico(Icons.files) }, selected = tab == "files") { pick { vm.show("files") } }
       DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
     }
     Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp),
@@ -149,173 +197,6 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       }
     }
   }
-}
-
-private fun ahead(t: Double): String {
-  val s = t - System.currentTimeMillis() / 1000.0
-  if (s <= 0) return "due"
-  return "in " +
-    when {
-      s < 3600 -> "${maxOf(1, Math.round(s / 60))}m"
-      s < 86400 -> "${Math.round(s / 3600)}h"
-      else -> "${Math.round(s / 86400)}d"
-    }
-}
-
-@Composable
-fun WatchesTab(vm: Seimei) {
-  var menu by remember { mutableStateOf<JSONObject?>(null) }
-  val scroll = rememberScrollState()
-  LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-  if (vm.watches.isEmpty())
-    return EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
-  Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-    for ((g, title) in WATCH_GROUPS) {
-      val rows = vm.watches.filter { it.str("group") == g }
-      if (rows.isEmpty()) continue
-      GroupTitle(title, Palette.text2, trailing = "${rows.size}")
-      GroupedColumn(rows.map { w -> GroupRow(w.str("id")) { s -> WatchRow(w, s) { menu = w } } })
-    }
-  }
-  menu?.let { w ->
-    SheetScaffold({ menu = null }, w.str("title")) {
-      ListRow(
-        RoundedCornerShape(16.dp),
-        bg = Color.Transparent,
-        minHeight = 72.dp,
-        padding = PaddingValues(horizontal = 8.dp),
-        onClick = {
-          menu = null
-          vm.removeWatch(w.str("id"))
-        },
-        leading = { Icon(Icons.trash, null, Modifier.size(22.dp), tint = Palette.text2) }
-      ) {
-        Text("Remove", style = Type.bodyLarge)
-        Text("${vm.brand} will be notified.", style = Type.bodySmall, color = Palette.text3)
-      }
-    }
-  }
-}
-
-@Composable
-private fun WatchRow(w: JSONObject, shape: Shape, onClick: () -> Unit) {
-  val g = w.str("group")
-  val at = w.optDouble("at", 0.0).let { if (it.isNaN()) 0.0 else it }
-  val running = w.optBoolean("running")
-  val glyph = Icons.watch[g] ?: Icons.watch.getValue("ping")
-  ListRow(
-    shape,
-    bg = Colors.surfaceContainer,
-    onClick = onClick,
-    minHeight = 72.dp,
-    padding = PaddingValues(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
-    leading = {
-      if (running)
-        ShapeTile("watch-" + w.str("id"), 44.dp, Colors.primary, true) {
-          Icon(glyph, null, Modifier.size(20.dp), tint = Colors.onPrimary)
-        }
-      else
-        Box(Modifier.size(44.dp).clip(CircleShape).background(Colors.surfaceContainerHigh),
-          contentAlignment = Alignment.Center
-        ) {
-          Icon(glyph, null, Modifier.size(20.dp), tint = Palette.text2)
-        }
-    }
-  ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-      Text(w.str("title"), Modifier.weight(1f), style = Type.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-      val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
-      if (time.isNotEmpty())
-        Text(time, Modifier.padding(start = 8.dp), style = Type.labelMedium.copy(fontFeatureSettings = "tnum"),
-          color = Palette.text3
-        )
-    }
-    val sub =
-      if (g == "time")
-        listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" }
-        )
-          .filter { it.isNotEmpty() }
-          .joinToString(", ")
-      else w.str("sub")
-    if (sub.isNotEmpty())
-      Text(sub, style = Type.bodyMedium.copy(fontFeatureSettings = "tnum"), color = Palette.text3, maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
-  }
-}
-
-private sealed interface FileRow {
-  val key: String
-
-  data class Day(val label: String, override val key: String) : FileRow
-
-  data class Pics(val names: List<String>, override val key: String) : FileRow
-
-  data class Doc(val item: JSONObject, override val key: String) : FileRow
-}
-
-@Composable
-fun FilesTab(vm: Seimei) {
-  var zoom by remember { mutableStateOf<String?>(null) }
-  val list = rememberLazyListState()
-  LaunchedEffect(list) {
-    snapshotFlow { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 }.collect { vm.lifted = it }
-  }
-  val items = vm.gallery
-  if (items == null) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
-    return
-  }
-  if (items.isEmpty()) return EmptyState(Icons.files, "No files yet", "Images and files shared in chat appear here.")
-  val rows =
-    remember(items) {
-      buildList {
-        for ((dayKey, day) in items.groupBy { dayOf(it.optDouble("t")) }) {
-          add(FileRow.Day(dayLabel(day.first().optDouble("t")), "day:$dayKey"))
-          val (images, files) = day.partition { it.str("type") == "image" }
-          images.chunked(3).forEachIndexed { idx, row ->
-            add(FileRow.Pics(row.map { it.str("file") }, "pics:$dayKey:$idx"))
-          }
-          files.forEachIndexed { idx, f ->
-            add(FileRow.Doc(f, "doc:$dayKey:$idx:${f.str("file")}:${f.optDouble("t")}"))
-          }
-        }
-      }
-    }
-  LazyColumn(Modifier.fillMaxSize(), state = list,
-    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp)
-  ) {
-    items(rows, key = { it.key }) { entry ->
-      when (entry) {
-        is FileRow.Day ->
-          GroupTitle(entry.label, Palette.text2, start = 0.dp, end = 0.dp, top = 8.dp, bottom = 0.dp)
-        is FileRow.Pics ->
-          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (name in entry.names) Box(
-              Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).clickable { zoom = name }
-            ) {
-              Picture(vm, name, Modifier.fillMaxSize(), crop = true)
-            }
-            repeat(3 - entry.names.size) { Spacer(Modifier.weight(1f)) }
-          }
-        is FileRow.Doc -> {
-          val f = entry.item
-          Column {
-            FileChip(vm, FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind")),
-              Modifier.fillMaxWidth(), expired = expired(f.optDouble("t"))
-            )
-            val from = f.str("from")
-            if (from.isNotEmpty())
-              Text(from, Modifier.padding(start = 12.dp, top = 2.dp), style = Type.bodySmall, color = Palette.text3)
-          }
-        }
-      }
-    }
-  }
-  zoom?.let { Zoom(vm, it) { zoom = null } }
 }
 
 @Composable

@@ -28,7 +28,12 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
       Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
         Loader(36.dp, contained = false)
       }
-    else if (all.isEmpty()) Text("No secrets saved yet.", style = Type.bodyMedium, color = Tk.text3)
+    else if (all.isEmpty())
+      Text(
+        "No secrets saved yet. When an agent asks for a key or token, a secret card appears in Chat and saves it here.",
+        style = Type.bodyMedium,
+        color = Tk.text3
+      )
     else
       GroupedColumn(
         all.map { s ->

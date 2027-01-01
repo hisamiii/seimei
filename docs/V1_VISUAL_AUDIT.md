@@ -8,8 +8,16 @@ Nine visual and layout defects were found by inspecting every rendered screensho
 
 | Screen | Before (`3bf1631d`) | After |
 | --- | --- | --- |
-| Desktop rail and drawer | Inline lists overloaded rail and clipped Watches. | Clean M3E rail with 6 top-level links and badges. |
-| Android and Wear drawers | Inline projects and agents crowded mobile drawers. | Top-level destinations with unread and active badges. |
+| Desktop rail and drawer | Inline lists overloaded rail and clipped Watches. | 4-item M3E rail with compact non-collapsible sub-items. |
+| Android and Wear drawers | Inline lists crowded mobile drawers. | 4-item drawer with compact project and active agent sub-items. |
+| Tasks and Watches | Watches lived as a separate top-level nav destination. | Folded Watches into Tasks 3-way `Now \| All \| Watches` switcher. |
+| Search and Files | Files lived as a separate top-level nav destination. | Folded Files into Search `Messages \| Files` with live filtering. |
+| Ask cards | `Skip` appeared in both option list and footer button. | Filtered `deny` options out of list; single `Skip` button remains. |
+| Files media grid | Thumbnails left trailing gap with no labels. | Full-width auto-fit media cards with clean filename/caption footer. |
+| Empty states | Empty cards sat near top with dead space below. | Vertically centered empty cards across full-height pages. |
+| Mocha `Needs you` cards | Muted brown-on-brown subtitle contrast. | Brightened `--on-warn-container` to `#ffebd9` and boosted subtitle mix. |
+| Secrets sheet | Empty state felt like a dead end. | Added helper explaining agent secret cards save keys here. |
+| Theme and Usage polish | `Custom seed` label and raw `71h` countdown. | Renamed to `Custom color` and formatted durations as `2d 23h`. |
 | Desktop list headers | `.pgh` and `.ws-bar` shifted 80px left of cards. | `margin-block` aligns headers and buttons to 720px column. |
 | Agent and project detail | User bubbles stretched full width or centered. | Subpage timeline wraps messages in `.thread` for right alignment. |
 | Login screen | Emblem left-aligned and form pinned to top. | Centered emblem and vertically centered card on `1fr` grid. |
@@ -22,7 +30,7 @@ Nine visual and layout defects were found by inspecting every rendered screensho
 
 All automated build, lint, unit test, and headless browser checks passed after the final polish edit.
 
-- Headless Firefox: 95 screens captured and visually inspected, 0 errors, 0 computed 1px borders, `stray_procs=0`.
+- Headless Firefox v2: 95 screens captured in `m3e-v1-visual-audit-v2/` (0 errors, 0 computed 1px borders, `stray_procs=0`).
 - Rust workspace: `cargo test --workspace` passed (68 passed, 0 failed) and `cargo clippy --workspace --all-targets -- -D warnings` clean.
 - Web JavaScript: `node --check web/*.js` clean.
 - Android Gradle: `:shared:testDebugUnitTest`, `:app:testFossDebugUnitTest`, and `:wear:testDebugUnitTest` passed.

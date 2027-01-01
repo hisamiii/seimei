@@ -471,7 +471,6 @@ fun AppScreen(vm: Seimei) {
     if (vm.page != null) vm.closePage()
     run()
   }
-  LaunchedEffect(drawer.isOpen) { if (drawer.isOpen) vm.loadWatches() }
   val baseUriHandler = LocalUriHandler.current
   val uriHandler =
     remember(baseUriHandler, vm) {
@@ -506,8 +505,6 @@ fun AppScreen(vm: Seimei) {
                   "search" -> SearchTab(vm)
                   "threads" -> ThreadsTab(vm)
                   "agents" -> AgentsTab(vm)
-                  "watches" -> WatchesTab(vm)
-                  "files" -> FilesTab(vm)
                   "usage" -> UsageTab(vm)
                   "settings" -> SettingsTab(vm)
                 }

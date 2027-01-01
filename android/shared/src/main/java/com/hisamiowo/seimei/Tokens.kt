@@ -136,7 +136,7 @@ fun oledTokens(base: Tokens, dark: Boolean): Tokens =
       """
             000000 000000 000000 121218 1b1b24 252530 cba6f7 000000 282338 efe2ff
             7028d9 100d14 1e1e29 e4e6f5 a6e3a1 fab387 f38ba8 f0f2fa c2c6d8 9297ad
-            5f6378 2d2018 ffdcc4 1e291d c8f3c3 311c22 ffd0dc 000000 000000 000000
+            5f6378 2d2018 ffebd9 1e291d c8f3c3 311c22 ffd0dc 000000 000000 000000
             """
         .trimIndent()
     else
