@@ -103,7 +103,7 @@ def seed():
     worker("prefill-sweep", "done", cwd=f"{HOME}/src/yah", summary="Report: pp2048 1612 ms at matched clock; GPU held 41 min", age=2 * 86400)
     worker("kv-gate-run", "done", cwd=f"{HOME}/src/yah", summary="Report: long-context gate passed; GPU free after 3 min", age=3 * 86400)
     worker("old-render", "failed", cwd=f"{HOME}/wallpaper/shards", summary="Blender crashed at frame 9", age=20 * 3600)
-    worker("runner", "done", summary="(will be set running live)", tokens=200000, age=30)
+    worker("runner", "done", summary="Unit suite passed (42/42)", tokens=200000, age=30)
     (state / "workers.json").write_text(json.dumps(recs))
     # Chat history
     ev = []

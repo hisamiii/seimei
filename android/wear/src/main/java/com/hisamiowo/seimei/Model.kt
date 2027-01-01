@@ -238,14 +238,6 @@ class Model(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
       !it.archived
     }
 
-  fun recentAgents(n: Int): List<Agent> {
-    val all =
-      (workers.filter { it.str("state") != "released" }.map(::fromWorker) + sessions.map { fromSession(it, seen) })
-        .filter { !it.archived }
-    val rank = mapOf("ask" to 0, "work" to 1)
-    return all.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(n)
-  }
-
   fun push(s: Screen) {
     stack = stack + s
     when (s) {

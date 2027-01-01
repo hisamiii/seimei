@@ -89,25 +89,16 @@ private fun CountdownText(targetSec: Double, color: Color, size: androidx.compos
 @Composable
 fun Drawer(vm: Model) {
   val t = LocalT.current
-  @Composable
-  fun TransformingLazyColumnItemScope.Head(label: String, spec: TransformationSpec, to: Screen) {
-    Row(
-      transformMod(spec)
-        .fillMaxWidth()
-        .heightIn(min = 48.dp)
-        .clickable(onClickLabel = "Open all ${label.lowercase()}") { vm.go(to) }
-        .padding(start = 16.dp, end = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-      SectionText(label, Modifier.weight(1f), t.text2)
-      Meta("All")
-    }
-  }
-  @Composable fun Time(s: String) = Meta(s)
+  @Composable fun Time(s: String, color: Color = t.text3) = Meta(s, color = color)
   val edgeSize = if (isLargeWatch()) EdgeButtonSize.Medium else EdgeButtonSize.Small
-  val threads = vm.threads.take(3)
-  val agents = vm.recentAgents(4)
+  val liveThreads = vm.threads.filter { !it.optBoolean("archived") }
+  val projUnread = liveThreads.sumOf { maxOf(0, it.optInt("unread")) }
+  val liveAgents = vm.agents().filter { !it.archived }
+  val agentsAsking = liveAgents.count { it.state == "ask" }
+  val agentsActive = liveAgents.count { it.state == "ask" || it.state == "work" }
+  val wBadge =
+    vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null }
+      ?: vm.watches.size.takeIf { it > 0 }?.toString()
   Screen(
     spacing = 2.dp,
     edgeButton = {
@@ -124,41 +115,39 @@ fun Drawer(vm: Model) {
       }
     }
     item("r1") { Gap(4.dp) }
-    item("h-threads") { Head("Projects", spec, Screen.Threads) }
-    itemsIndexed(threads, key = { _, th -> "t" + th.str("id") }) { i, th ->
-      val u = th.optInt("unread")
-      WearRow(th.str("name"), spec, segment = i to threads.size, lead = { Ico(Icons.thread, 18.dp) },
-        trail = if (u > 0) ({ Meta("$u") }) else null
+    item("threads") {
+      WearRow("Projects", spec, segment = 0 to 4, lead = { Ico(Icons.thread, 18.dp) },
+        trail =
+          when {
+            projUnread > 0 -> ({ Time("$projUnread", t.error) })
+            liveThreads.isNotEmpty() -> ({ Time("${liveThreads.size}") })
+            else -> null
+          }
       ) {
-        vm.go(Screen.Agent("thread", th.str("id")))
+        vm.go(Screen.Threads)
       }
     }
-    if (vm.threadsArchived > 0)
-      item("arch") {
-        WearRow("Archived", spec, segment = 0 to 1, lead = { Ico(Icons.shelf, 18.dp) }) { vm.go(Screen.Threads) }
-      }
-    item("r2") { Gap(4.dp) }
-    item("h-agents") { Head("Agents", spec, Screen.Agents) }
-    itemsIndexed(agents, key = { _, a -> "a" + a.kind + a.id }) { i, a ->
-      WearRow(a.name, spec, segment = i to agents.size, lead = { Tile(a, 20.dp) },
-        trail = { RelativeTimeText(a.since, a.state == "done", Type.labelSmall, t.text3) }
+    item("agents") {
+      WearRow("Agents", spec, segment = 1 to 4, lead = { Ico(Icons.pulse, 18.dp) },
+        trail =
+          when {
+            agentsAsking > 0 -> ({ Time("$agentsAsking", t.warn) })
+            agentsActive > 0 -> ({ Time("$agentsActive") })
+            else -> null
+          }
       ) {
-        vm.go(Screen.Agent(a.kind, a.id))
+        vm.go(Screen.Agents)
       }
     }
-    item("r3") { Gap(4.dp) }
     item("watches") {
-      val wBadge =
-        vm.panels.firstOrNull { it.id == "watches" }?.badge?.ifEmpty { null }
-          ?: vm.watches.size.takeIf { it > 0 }?.toString()
-      WearRow("Watches", spec, segment = 0 to 2, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
+      WearRow("Watches", spec, segment = 2 to 4, lead = { Ico(Icons.watch.getValue("time"), 18.dp) },
         trail = wBadge?.let { { Time(it) } }
       ) {
         vm.go(Screen.Watches)
       }
     }
     item("files") {
-      WearRow("Files", spec, segment = 1 to 2, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
+      WearRow("Files", spec, segment = 3 to 4, lead = { Ico(Icons.files, 18.dp) }) { vm.go(Screen.Files) }
     }
     item("r5") { Gap(4.dp) }
     item("usage") {

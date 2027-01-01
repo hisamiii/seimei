@@ -27,23 +27,9 @@ import kotlin.math.abs
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
-private const val RECENT_THREADS = 3
-private const val RECENT_AGENTS = 4
-
 fun drawerNewsCount(vm: Seimei): Int {
   val agents = (vm.workers.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
   return agents.count { it.state == "ask" || it.bad } + vm.items.count { it is Item.Approval && it.outcome == null }
-}
-
-private fun recentAgents(vm: Seimei): List<Agent> {
-  val items =
-    (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) +
-        vm.sessions.map { fromSession(it, vm.seen) })
-      .filter { !it.archived }
-  val named = items.filter { !it.untitled }
-  val pool = if (named.isNotEmpty()) named else items
-  val rank = mapOf("ask" to 0, "work" to 1)
-  return pool.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)
 }
 
 @Composable private fun Ico(v: ImageVector) = Icon(v, null, Modifier.size(22.dp))
@@ -75,32 +61,26 @@ private fun DrawerItem(label: String, icon: @Composable () -> Unit, selected: Bo
 }
 
 @Composable
-private fun DrawerHead(label: String, on: Boolean, onClick: () -> Unit) {
-  val colorSpec = if (reducedMotion()) snap<Color>() else ExpressiveMotion.fastEffects()
-  val bg by animateColorAsState(if (on) Colors.primaryContainer else Color.Transparent, colorSpec, label = "dhBg")
-  val fg by animateColorAsState(if (on) Colors.onPrimaryContainer else Palette.text2, colorSpec, label = "dhFg")
-  ListRow(
-    RoundedCornerShape(24.dp),
-    Modifier.padding(horizontal = 12.dp).semantics { heading() },
-    bg = bg,
-    onClick = onClick,
-    minHeight = 48.dp,
-    padding = PaddingValues(start = 16.dp, end = 12.dp),
-    selected = on,
-    pressCorner = 14.dp,
-    trailing = { Icon(Icons.chev, null, Modifier.size(18.dp), tint = if (on) Colors.onPrimaryContainer else Palette.text3) }
-  ) {
-    Text(label, style = Type.labelLarge, fontWeight = FontWeight.SemiBold, color = fg)
-  }
-}
-
-@Composable
 fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
+  val pageKind = vm.page?.kind
   val tab = if (vm.page == null) vm.tab else ""
+  val t = Tk
+  val liveThreads = vm.threads.filter { !it.optBoolean("archived") }
+  val projUnread = liveThreads.sumOf { maxOf(0, it.optInt("unread")) }
+  val liveAgents =
+    (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) +
+        vm.sessions.map { fromSession(it, vm.seen) })
+      .filter { !it.archived }
+  val agentsAsking = liveAgents.count { it.state == "ask" }
+  val agentsActive = liveAgents.count { it.state == "ask" || it.state == "work" }
+  val watchPanel = vm.panels.firstOrNull { it.id == "watches" }
+  val watchBadge = watchPanel?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
   ModalDrawerSheet(drawerContainerColor = Colors.surfaceContainerLow,
     drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
   ) {
-    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
+    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
       val n = vm.unread
       DrawerItem(
         vm.brand,
@@ -112,62 +92,50 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
           }
         },
         selected = tab == "chat",
-        trail = if (n > 0) ({ DrawerBadge(if (n > 99) "99+" else "$n", bold = true) }) else null
+        trail = if (n > 0) ({ DrawerBadge(if (n > 99) "99+" else "$n", Colors.error, bold = true) }) else null
       ) {
         pick { vm.show("chat") }
       }
       val taskNeeds = remember(vm.board) { vm.board?.let(::board)?.let(::now)?.needs ?: 0 }
       DrawerItem("Trajectory", { Ico(Icons.clock) }, selected = tab == "trajectory") { pick { vm.show("trajectory") } }
       DrawerItem("Tasks", { Ico(Icons.list) }, selected = tab == "tasks",
-        trail = if (taskNeeds > 0) ({ DrawerBadge("$taskNeeds", bold = true) }) else null
+        trail = if (taskNeeds > 0) ({ DrawerBadge("$taskNeeds", t.warn, bold = true) }) else null
       ) {
         pick { vm.show("tasks") }
       }
-      DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
-      Spacer(Modifier.height(8.dp))
-      DrawerHead("Projects", tab == "threads") { pick { vm.show("threads") } }
-      for (t in vm.threads.take(RECENT_THREADS)) {
-        val tid = t.str("id")
-        val u = t.optInt("unread")
-        val wc = t.optInt("worker_count")
-        val trailText = if (u > 0) (if (u > 99) "99+" else "$u") else if (wc > 0) "${wc}a" else null
-        DrawerItem(t.str("name"), { Ico(Icons.thread) }, selected = vm.page?.kind == "thread" && vm.page?.id == tid,
-          trail = trailText?.let { { DrawerBadge(it, bold = u > 0) } }
-        ) {
-          pick { vm.openThread(tid) }
-        }
-      }
-      if (vm.threadsArchived > 0)
-        DrawerItem("Archived projects", { Ico(Icons.shelf) }) {
-          pick {
-            vm.show("threads")
-            vm.threadArchOpen = true
-            vm.loadThreads()
+      DrawerItem("Projects", { Ico(Icons.thread) }, selected = tab == "threads" || pageKind == "thread",
+        trail =
+          when {
+            projUnread > 0 -> ({ DrawerBadge(if (projUnread > 99) "99+" else "$projUnread", Colors.error, bold = true) })
+            liveThreads.isNotEmpty() -> ({ DrawerBadge("${liveThreads.size}") })
+            else -> null
           }
-        }
-      Spacer(Modifier.height(8.dp))
-      DrawerHead("Agents", tab == "agents") { pick { vm.show("agents") } }
-      for (a in recentAgents(vm)) {
-        val proj = a.workspaceName.ifEmpty { a.project }
-        DrawerItem(a.name, { MiniTile(a) }, selected = vm.page?.kind == a.kind && vm.page?.id == a.id,
-          sub = if (proj.isNotEmpty() && proj != a.name && proj != "General") proj else "",
-          trail = { DrawerBadge(if (a.state == "done") whenText(a.since) else short(a.since)) }
-        ) {
-          pick { vm.open(a) }
-        }
+      ) {
+        pick { vm.show("threads") }
       }
-      Spacer(Modifier.height(8.dp))
-      val watchPanel = vm.panels.firstOrNull { it.id == "watches" }
-      val watchBadge = watchPanel?.badge?.ifEmpty { null } ?: vm.watches.size.takeIf { it > 0 }?.toString()
+      DrawerItem("Agents", { Ico(Icons.pulse) },
+        selected = tab == "agents" || pageKind == "worker" || pageKind == "session",
+        trail =
+          when {
+            agentsAsking > 0 -> ({ DrawerBadge("$agentsAsking", t.warn, bold = true) })
+            agentsActive > 0 -> ({ DrawerBadge("$agentsActive") })
+            else -> null
+          }
+      ) {
+        pick { vm.show("agents") }
+      }
       DrawerItem("Watches", { Ico(Icons.watch.getValue("time")) }, selected = tab == "watches",
         trail = watchBadge?.let { { DrawerBadge(it) } }
       ) {
         pick { vm.show("watches") }
       }
       DrawerItem("Files", { Ico(Icons.files) }, selected = tab == "files") { pick { vm.show("files") } }
+      DrawerItem("Search", { Ico(Icons.search) }, selected = tab == "search") { pick { vm.show("search") } }
     }
-    Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
-      Spacer(Modifier.height(8.dp))
+    Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+      Spacer(Modifier.height(4.dp))
       val w = primaryUsageWindow(vm.usage)
       DrawerItem("Usage", { UsageRing(vm) }, selected = tab == "usage",
         trail = w?.let { { DrawerBadge(pct(it.optDouble("utilization"))) } }
@@ -181,36 +149,6 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
       }
     }
   }
-}
-
-@Composable
-private fun MiniTile(a: Agent) {
-  val t = Tk
-  val (bg, fg) =
-    when (a.state) {
-      "ask" -> t.warn to t.onWarn
-      "work" -> Colors.primary to Colors.onPrimary
-      "idle" -> t.containerHighest to Palette.text2
-      else -> Colors.surfaceContainerHigh to if (a.bad) Colors.error else Palette.text2
-    }
-  val glyph =
-    when (a.state) {
-      "ask" -> Icons.question
-      "work" -> a.icon ?: if (a.kind == "session") Icons.bash else Icons.pulse
-      "idle" -> a.icon ?: Icons.clock
-      else ->
-        when {
-          a.bad -> Icons.alert
-          a.end == "stopped" -> Icons.stopped
-          a.end == "interrupted" -> Icons.restarted
-          else -> Icons.check
-        }
-    }
-  if (a.state == "done")
-    Box(Modifier.size(24.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
-      Icon(glyph, null, Modifier.size(14.dp), tint = fg)
-    }
-  else ShapeTile(a.name, 24.dp, bg, working = false) { Icon(glyph, null, Modifier.size(14.dp), tint = fg) }
 }
 
 private fun ahead(t: Double): String {

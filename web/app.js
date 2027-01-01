@@ -11,8 +11,8 @@ import {
   sheetMenu, segmented, m3Switch, ask, snack, emptyCard, createArchiveView, wearShape, archRow,
   viewing, viewPop, closeView, artifactOpen, artifactPop, closeArtifact, bootChat, handleChatSse,
   getLastId, setOnlineState, syncFpCard, navCallbacks, dismissSlash, resizeInput, nearEnd, toEnd,
-  goToEvent, renderAgents, renderThreads, openThreadsArch, openDraftThread, openWorker, openSession,
-  openThread, pageOpen, activePage, subpagePop, agentsPop, closeActiveSubpage, tile, recentAgents,
+  goToEvent, renderAgents, renderThreads, openDraftThread, openWorker, openSession,
+  openThread, pageOpen, activePage, subpagePop, agentsPop, closeActiveSubpage,
 } from './chat.js';
 import { initMic, initVoice } from './voice.js';
 
@@ -702,46 +702,42 @@ function renderDrawer() {
   if (!drawerOpen() && !isRail()) return;
   const open = activePage();
   const pick = (run) => (isRail() ? run() : ((afterDrawer = run), closeDrawer()));
-  const item = (ic, label, { on = false, cls = '', trail = null, badge = 0, run }) => button(
+  const item = (ic, label, { on = false, cls = '', trail = null, badge = 0, attn = false, run }) => button(
     `ditem sl${on ? ' on' : ''}${cls ? ` ${cls}` : ''}`, {
       'aria-current': on ? 'page' : undefined, onClick: () => pick(run),
-    }, ic, h('span.lbl', ...(Array.isArray(label) ? label : [label])),
-    badge > 0 && h('i.nbadge', onBadge(badge)), trail,
+    }, ic, h('span.lbl', label),
+    badge > 0 && h(`i.nbadge${attn ? '.attn' : ''}`, onBadge(badge)), trail,
   );
-  const head = (label, tab) => button(`dhd sl${S.tab === tab && !open ? ' on' : ''}`, {
-    onClick: () => pick(() => goTab(tab)),
-  }, h('span', label), svg(ICON.chev, 18));
-
   const tabItem = (ic, label, tab, extra = {}) => item(ic, label, {
     on: S.tab === tab && !open, run: () => goTab(tab), ...extra,
   });
+
+  const liveThreads = S.threads.filter((t) => !t.archived);
+  const projUnread = liveThreads.reduce((a, t) => a + Number(t.unread || t.attn || 0), 0);
+  const liveWorkers = S.workers.filter((w) => !w.archived && w.state !== 'released');
+  const agentsAsking = liveWorkers.filter((w) => w.state === 'asking').length;
+  const agentsActive = liveWorkers.filter((w) => ['running', 'starting', 'asking'].includes(w.state)).length
+    + S.sessions.filter((s) => !s.archived && s.busy).length;
+  const watchCount = (S.watches || []).length;
+
   setKids($('drawer-list'),
     tabItem(h('i.glyph', { 'aria-hidden': 'true' }), brand(), 'chat', { badge: S.unread }),
-    tabItem(svg(ICON.search, 24), 'Search', 'search'),
-    h('div.dsep'), head('Projects', 'threads'),
-    ...S.threads.filter((t) => !t.archived).slice(0, 3).map((t) => item(svg(ICON.thread, 24), t.name || 'Project', {
-      on: open?.kind === 'thread' && open.id === t.id,
-      badge: Number(t.unread || t.attn || 0),
-      trail: Number(t.worker_count || 0) > 0 && h('time', String(t.worker_count)),
-      run: () => openThread(t.id),
-    })),
-    S.threadsArchived > 0 && item(svg(ICON.arch, 24), 'Archived', {
-      cls: 'darch', run: () => (goTab('threads'), openThreadsArch()),
+    tabItem(svg(ICON.thread, 24), 'Projects', 'threads', {
+      on: (S.tab === 'threads' && !open) || open?.kind === 'thread' || open?.kind === 'draft',
+      badge: projUnread,
+      trail: !projUnread && liveThreads.length > 0 && h('time', String(liveThreads.length)),
     }),
-    h('div.dsep'), head('Agents', 'agents'),
-    ...recentAgents(4).map((x) => {
-      const proj = (x.workspaceName || x.project) !== x.name ? (x.workspaceName || x.project) : '';
-      return item(tile(x, true), [h('b', x.name), proj && h('small', proj)], {
-        cls: `ag ${x.state}`, on: open?.kind === x.kind && String(open.id) === String(x.id),
-        trail: h('time', x.state === 'done' ? when(x.since) : relTime(x.since)),
-        run: () => (x.kind === 'session' ? openSession(x.id) : openWorker(x.id)),
-      });
+    tabItem(svg(ICON.bot, 24), 'Agents', 'agents', {
+      on: (S.tab === 'agents' && !open) || open?.kind === 'worker' || open?.kind === 'session',
+      badge: agentsAsking,
+      attn: agentsAsking > 0,
+      trail: !agentsAsking && agentsActive > 0 && h('time', String(agentsActive)),
     }),
-    h('div.dsep'), head('Watches', 'watches'),
-    ...(S.watches || []).slice(0, 3).map((w) => item(svg(WATCH_IC[w.group] || ICON.notify, 24), w.title, {
-      trail: w.group === 'time' && !!w.at && h('time', dueClock(w.at)), run: () => goTab('watches'),
-    })),
-    h('div.dsep'), tabItem(svg(ICON.files, 24), 'Files', 'files'));
+    tabItem(svg(ICON.time, 24), 'Watches', 'watches', {
+      trail: watchCount > 0 && h('time', String(watchCount)),
+    }),
+    tabItem(svg(ICON.files, 24), 'Files', 'files'),
+    tabItem(svg(ICON.search, 24), 'Search', 'search'));
 
   const w = primaryUsageWindow(S.usage);
   const pct = w ? Math.min(100, Math.max(0, Number(w.utilization || 0) * 100)) : 0;

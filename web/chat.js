@@ -258,6 +258,8 @@ export async function closeSheet(fromHist = false) {
 export const sheetPop = () => (!sheetOpen() || history.state?.sheet ? false : (closeSheet(true), true));
 
 $('scrim').onclick = () => closeSheet();
+setKids($('sheet-close'), svg(ICON.close, 20));
+$('sheet-close').onclick = () => closeSheet();
 on(shPanel, {
   keydown(e) {
     if (e.key !== 'Tab' || !sheetOpen()) return;
@@ -1171,14 +1173,6 @@ function norm(x, kind) {
     workspaceName: !isS ? (x.workspace_name || '') : '',
   };
 }
-export function recentAgents(limit = 4) {
-  const list = [
-    ...S.workers.filter((w) => w.state !== 'released').map((w) => norm(w, 'worker')),
-    ...S.sessions.map((s) => norm(s, 'session')),
-  ].filter((x) => !x.archived);
-  const r = { ask: 0, work: 1 };
-  return list.sort((a, b) => (r[a.state] ?? 2) - (r[b.state] ?? 2) || b.since - a.since).slice(0, limit);
-}
 const projectOf = (x) => x.workspaceName || x.project || 'General';
 export function tile(x, mini = false) {
   const live = x.state !== 'done';
@@ -1363,9 +1357,10 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     Object.assign(st.meta, u);
     syncHead();
   }), { hidden: isDraft });
+  const tlInner = h('div.thread');
   const [banner, wsBar, tl, qWrap, attBar, fileIn] = [
     h('div.sbanner.row.between', { hidden: true }), h('div.sbanner.row.wrap', { hidden: true }),
-    h('div.stl'), h('div', { hidden: true }),
+    h('div.stl', tlInner), h('div', { hidden: true }),
     h('div.attachments', { hidden: true }), h('input', { type: 'file', multiple: true, hidden: true }),
   ];
   const inp = h('textarea', {
@@ -1406,7 +1401,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
           .then((r) => r.thread?.id && openThread(r.thread.id))
           .catch((e) => snack(e.message || "Couldn't start project"));
       }
-      tl.append(h('article.msg.user.pending', { dataset: { cid } }, text));
+      tlInner.append(h('article.msg.user.pending', { dataset: { cid } }, text));
       tl.scrollTop = tl.scrollHeight;
       await post(`${url}/send`, { text, files: fids, cid }).catch((e) => snack(e.message || 'Send failed'));
     },
@@ -1417,12 +1412,12 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     if (ev.id) st.lastEv = ev.id;
     const stick = tl.scrollHeight - tl.scrollTop - tl.clientHeight < 96;
     if (ev.type === 'approval_done') return approvals.get(ev.aid)?.settle(ev);
-    if (ev.type === 'user') rmPending(tl, ev.cid);
-    if (ACT_EVS.has(ev.type)) feedRun(st, 'run', tl, false, ev);
+    if (ev.type === 'user') rmPending(tlInner, ev.cid);
+    if (ACT_EVS.has(ev.type)) feedRun(st, 'run', tlInner, false, ev);
     else {
       st.run = null;
       const n = renderEvent(ev, { approvals });
-      if (n) tl.append(n);
+      if (n) tlInner.append(n);
     }
     if (stick) tl.scrollTop = tl.scrollHeight;
     if (kind === 'thread' && st.lastEv) {
@@ -1475,7 +1470,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     try {
       const d = await api(`${url}?from=${st.next}`);
       A.backoff = 4000;
-      if (d.reset) (tl.replaceChildren(), Object.assign(st, { lastEv: 0, run: null }));
+      if (d.reset) (tlInner.replaceChildren(), Object.assign(st, { lastEv: 0, run: null }));
       if (d.session) {
         st.meta = d.session;
         ls.set('seimei.seen', { ...ls.get('seimei.seen', {}), [st.meta.session_id || id]: st.meta.active || 0 });
@@ -1501,14 +1496,14 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     (d.events || []).forEach(push);
     syncHead();
     tl.scrollTop = tl.scrollHeight;
-    const hit = targetEvent && tl.querySelector(`[data-id="${targetEvent}"]`);
+    const hit = targetEvent && tlInner.querySelector(`[data-id="${targetEvent}"]`);
     if (hit) (hit.scrollIntoView({ behavior: 'smooth', block: 'center' }), flash(hit));
     if (focus) inp.focus();
   } catch {
     const what = kind === 'thread' ? 'project' : kind === 'session' ? 'session' : 'agent';
     titleEl.textContent = what[0].toUpperCase() + what.slice(1);
     subEl.textContent = '';
-    setKids(tl, emptyCard(ICON.alert, `Couldn't load ${what}`, 'Check your connection and try again.'));
+    setKids(tlInner, emptyCard(ICON.alert, `Couldn't load ${what}`, 'Check your connection and try again.'));
     snack(`Couldn't load ${what}`);
   }
 }

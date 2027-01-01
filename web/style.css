@@ -64,15 +64,14 @@ button, .tr.go, .fgrid img, .box summary, .m3sw, .tseed-dot input { cursor: poin
 }
 
 .bar, .ltabs, .seg, .card, .card .actions, .wcard .foot, .composer-inner, .field, .attachments, .ts-row,
-.uqpct, .uqsub, .ufoot, .usplit, .uybtn, .sheet-foot, .tbt, .viewer-bar, .usec-bar h2,
-.ag .lbl { display: flex; }
+.uqpct, .uqsub, .ufoot, .usplit, .uybtn, .sheet-foot, .tbt, .viewer-bar, .usec-bar h2 { display: flex; }
 .btn, .tag, .re, .chip { display: inline-flex; align-items: center; }
 .row, .bar-inner, .ltabs-inner, .status, .working, .wcard .head, .call, .hop-chip, .fchip, .quote,
 .callbar, .callbar .pill, .tr, .tb, .prog, .prow, .tmore, .tall, .allclear, .agent, .agent .top,
-.archrow, .asearch, .usec-bar, .ubar, .usbtn, .mopt, .ditem, .dhd, .sbar, .m3sw-track, .snack,
+.archrow, .asearch, .usec-bar, .ubar, .usbtn, .mopt, .ditem, .sbar, .m3sw-track, .snack,
 .arch-bar, .lvl, .ltab { display: flex; align-items: center; }
-.col, .page, .thread, .wcard, .choices, .grp, .usec, .uqrow, .ustrail, .utok-cell, .drawer, .spage,
-.stl, .sheet, .sheet-body, .ttile, .arow, .signin, .pwform, .empty, .away,
+.col, .page, .thread, .wcard, .choices, .grp, .usec, .uqrow, .ustrail, .utok-cell, .drawer, .dscroll,
+.dfoot, .spage, .stl, .sheet, .sheet-body, .ttile, .arow, .signin, .pwform, .empty, .away,
 .hello { display: flex; flex-direction: column; }
 .tx, .tall > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .grow, .bar-inner, .ltabs-inner, .field, .field textarea, .field .live, .callbar .pill, .ts-row .ts,
@@ -95,7 +94,7 @@ body.login { display: grid; place-items: center; }
 .sl::after, .rbtn, .m3sw input, .tseed-dot input { opacity: 0; }
 .row, .callbar, .quote, .agent .top, .usec, .usec-bar h2, .ttile, .card .actions, .wcard .foot,
 .composer-inner, .attachments, .ts-row, .sheet-foot, .btn, .chip, .hop-chip { gap: 8px; }
-.col, .status, .tcard, .tbt, .arch-bar, .ag .lbl, .uqpct, .empty, .re { gap: 6px; }
+.col, .status, .tcard, .tbt, .arch-bar, .uqpct, .empty, .re { gap: 6px; }
 .wcard, .wcard .head, .working, .fchip, .tb, .usec-bar, .uqsub, .ufoot, .usplit, .usbtn, .uybtn,
 .ditem, .stl, .tgrid, .snack, .local-line { gap: 12px; }
 .thread, .card, .agent, .archrow, .mopt, .sheet-body, .signin, .away { gap: 14px; }
@@ -103,11 +102,10 @@ body.login { display: grid; place-items: center; }
 .wrap, .wcard .foot { flex-wrap: wrap; }
 .between, .usec-bar, .uqsub, .ufoot, .usplit, .uybtn { justify-content: space-between; }
 .sheet-foot, .dlg-acts { justify-content: flex-end; }
-.ts-row, .uqpct, .uqsub, .ufoot, .usplit, .ag .lbl { align-items: baseline; }
+.ts-row, .uqpct, .uqsub, .ufoot, .usplit { align-items: baseline; }
 .composer-inner, .field, .ustrail, .uybtn { align-items: flex-end; }
 .older, .traj-empty, .sys, .field .time, .lvl { align-self: center; }
-.trunc, #title, #quote-text, .tl, .ts, .agent .top b, .agent .sub, .ditem .lbl, .ag .lbl b,
-.ag .lbl small, .seg button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trunc, #title, #quote-text, .tl, .ts, .agent .top b, .agent .sub, .ditem .lbl, .seg button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btn, .callbar .who { white-space: nowrap; }
 .btn, .md code, .file-link, .fchip { text-decoration: none; }
 .field .time, .callbar .t, .pn, .agent time, .ditem time, .uqpct, .uqsub, .ufoot, .usplit,
@@ -120,25 +118,25 @@ body.login { display: grid; place-items: center; }
 .hello b { font: 650 28px/34px var(--sans); letter-spacing: -.025em; }
 .away h2 { font: 600 24px/30px var(--sans); letter-spacing: -.02em; }
 .btn, .seg button, .ltab, .older, .working, .away button, .settled-txt, .callbar .who, .callbar .mute,
-.callbar .speed, .tmore, .agent .proj, .ditem, .ag .lbl b, .kv-v, .lab, .box summary,
+.callbar .speed, .tmore, .agent .proj, .ditem, .kv-v, .lab, .box summary,
 .jump { font-weight: 500; }
-.hello b, .seg button.on, .wcard .foot .filled, .dhd.on, .utok-cell b, .tbt span,
+.hello b, .seg button.on, .wcard .foot .filled, .ditem.on, .utok-cell b, .tbt span,
 .snack button { font-weight: 600; }
-.status, .msg .time, .re, .sys, .slash-item span, .ref, .pn, .agent time, .ditem time, .ag .lbl small,
+.status, .msg .time, .re, .sys, .slash-item span, .ref, .pn, .agent time, .ditem time,
 .uqsub, .ufoot, .usplit, .ustrail small, .uylbl, .sbar .sub, .tlbl span { font-size: 12px; }
 .wcard .sub, .settled-txt, .sec-warn, .field .time, .callbar .t, .mopt small, .lab { font-size: 13px; }
 .icon-btn { width: 48px; height: 48px; }
 .glyph.g40, .card .badge, .wcard .badge, .fchip .ic, .tt, .allclear .shape,
 .ustile { width: 40px; height: 40px; }
-.ltab, .btn, .choice, .away button, .tmore, .dhd { min-height: 48px; }
+.ltab, .btn, .choice, .away button, .tmore { min-height: 48px; }
 .bar, .sbar { min-height: 64px; }
 .tr, .prow, .tall, .agent, .archrow, .allclear, .usbtn { min-height: 72px; }
 .choice, .call, .hop-chip, .tmore, .prow, .tall, .agent, .archrow, .usbtn, .uybtn, .mopt, .ditem,
-.dhd, .arow, .slash-item, .ttile { width: 100%; text-align: left; }
+.arow, .slash-item, .ttile { width: 100%; text-align: left; }
 .seg, .md table, .fgrid img, .sbar, .sheet, .sfield, .art-frame, .pwform input { width: 100%; }
 .lvl i, .ufill, .urest, .art-frame { height: 100%; }
-body, .spage, .sfield, .m3sw-track, .tprev, .art-panel { background: var(--surface); }
-.log, .page, .stl, .sheet .seg button { background: var(--surface-low); }
+body, .spage, .m3sw-track, .tprev, .art-panel { background: var(--surface); }
+.log, .page, .stl, .sfield, .sheet .seg button { background: var(--surface-low); }
 .card, .wcard, .chip, .hop, .bottom, .tall, .archrow, .drawer, .sbanner, .sheet, .sheet-foot,
 .art-head, .re, .md .table, .seg button, .grp > *, body.lifted .bar,
 body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
@@ -155,7 +153,7 @@ body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
 .uqrow.bad { background: var(--error-container); color: var(--on-error-container); }
 .loader, .hello-mark, .card .badge, .wcard .badge, .fab.tonal, .msg.user, .slash-item.on,
 .tub { background: var(--primary-container); color: var(--on-primary-container); }
-.ditem.on, .dhd.on { background: var(--tonal); color: var(--on-tonal); }
+.ditem.on { background: var(--tonal); color: var(--on-tonal); }
 .asking, .uqrow.warn { background: var(--warn-container); }
 .asking, .uqrow.warn, .asking :is(.tx b, .md), .asking .settle, .asking .foot .tonal, .needs .tl,
 .needs .tmore, .needs .agent :is(.top b, .proj, .line) { color: var(--on-warn-container); }
@@ -168,9 +166,9 @@ body.lifted[data-tab="chat"] .ltabs { background: var(--container); }
 .asking .foot .filled, .nbadge.attn, .tile.ask, .asking .badge, .tt.ask,
 .tt.review { background: var(--warn); color: var(--on-warn); }
 body, .bar .icon-btn, .ltab.on, .hello b, .empty b, .fchip, .prow .tl, .tall b, .agent.work .line,
-.asearch input, .ag .lbl b, .tprev, .dlg, .sheet .seg button:not(.on) { color: var(--text); }
+.asearch input, .tprev, .dlg, .sheet .seg button:not(.on) { color: var(--text); }
 a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
-.status[data-s="starting"], .sec-warn, .sys.warn, .ag.ask .lbl b { color: var(--warn); }
+.status[data-s="starting"], .sec-warn, .sys.warn { color: var(--warn); }
 .btn.text.danger, .mopt.danger, .mopt.danger > svg, .err, .agent.bad .line, .status[data-s="offline"],
 .status[data-s="away"], .out .del, .call.err b { color: var(--error); }
 .tag.bad { color: var(--on-error-container); }
@@ -178,11 +176,11 @@ a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
 .status, .ltab, .empty, .traj-empty, .msg .time, .re, .wcard .sub, .call b, .sys, .quote button,
 .slash-item code, .slash-item span, .ts, .ref, .pn, .tt.slot, .agent time, .agent .sub,
 .archrow .tx span, .asearch, .uqpct span, .uqsub, .ufoot, .usplit, .ustrail small, .uylbl,
-.utok-cell span, .mopt small, .mopt .chev, .ditem > svg, .ditem time, .dhd, .sbar .sub, .sheet-sub,
+.utok-cell span, .mopt small, .mopt .chev, .ditem > svg, .ditem time, .sbar .sub, .sheet-sub,
 .kv-k, .tlbl span, .local-ln, .tile, .field textarea::placeholder, .field .icon-btn { color: var(--text-3); }
 .icon-btn, .hello, .working, .rbtn, .md pre, .md blockquote, .settled-txt, .chip, .call, .hop-body,
 .field .time, .quote, .callbar .t, .tmore, .tall, .agent .proj, .ustile, .mopt > svg, .ditem,
-.ag .lbl small, .lab, .dlg p, .seg button, .settled .badge, .tag, .tile.idle { color: var(--text-2); }
+.lab, .dlg p, .seg button, .settled .badge, .tag, .tile.idle { color: var(--text-2); }
 .icon-btn, .loader, .fab, .rbtn, .card .badge, .wcard .foot .icon, .asking .settle, .att-x,
 .quote button, .tt, .tile, .m3sw-thumb, .tdot { border-radius: 50%; }
 .older, .away button, .tag, .asearch, .ufill, .urest, .m3sw-track, .tbt span,
@@ -196,7 +194,7 @@ a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
 .log, .page, .stl, .bottom, .sheet { border-radius: 28px 28px 0 0; }
 .glyph, .loader > i, .pic, .att-item.img img, .allclear b, .fgrid img, .mopt small, .art-frame,
 .out .add, .out .del { display: block; }
-.tmore, .asearch, .usec-head, .ufoot, .usplit, .ditem, .dhd { padding: 0 16px; }
+.tmore, .asearch, .usec-head, .ufoot, .usplit, .ditem { padding: 0 16px; }
 .tr, .prow, .tall, .allclear, .mopt, .box, .arow, .art-head, .snack { padding: 12px 16px; }
 .uqrow, .uybtn { padding: 18px 20px 16px; }
 .tall, .allclear, .archrow { margin-top: 16px; }
@@ -287,7 +285,7 @@ a, .btn.text, .tt.slot.run, .urefresh, .pcode { color: var(--primary); }
 .cbg > .btn:first-child:active { border-radius: var(--r) 4px 4px var(--r); }
 .cbg > .btn:last-child:active { border-radius: 4px var(--r) var(--r) 4px; }
 .cbg > .btn.on { border-radius: var(--r); }
-.ws-bar { margin: 10px 0 6px; }
+.ws-bar { margin-block: 10px 6px; }
 
 body > .bar { grid-row: 1; }
 body > .ltabs { grid-row: 2; }
@@ -439,9 +437,10 @@ body.lifted :is(.log, .page) { border-radius: 0; }
   left: 0; right: 0; bottom: calc(100% + 8px); max-height: 260px; padding: 6px; gap: 2px; z-index: 6;
   animation: expandIn var(--spring-fast-spatial);
 }
-.slash-item { padding: 9px 12px; }
+.slash-item { padding: 10px 12px; gap: 6px; min-height: 44px; flex: none; }
+.slash-item b, .slash-item code { white-space: nowrap; flex: none; }
 .slash-item code { font: 12px var(--mono); }
-.slash-item span { margin-left: auto; }
+.slash-item span { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .callbar .pill { gap: 10px; height: 52px; padding: 0 18px; }
 .callbar .lvl { flex: 1; justify-content: center; overflow: hidden; }
 .callbar .mute.on { background: var(--on-tonal); color: var(--tonal); }
@@ -472,7 +471,7 @@ body.lifted :is(.log, .page) { border-radius: 0; }
 .grp.done .agent .top b { color: var(--text-2); }
 .grp.board + .grp.board { margin-top: 12px; }
 
-.pgh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 20px 0 8px; padding: 0 16px; }
+.pgh { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-block: 20px 8px; padding: 0 16px; }
 .pgh .shd { margin: 0; padding: 0; }
 .pmeta {
   font: 500 12px/16px var(--sans); letter-spacing: .2px; color: var(--text-3);
@@ -552,9 +551,8 @@ mark {
   padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px);
   box-shadow: 0 6px 24px rgb(0 0 0 / .35); animation: drawerIn var(--spring-default-spatial);
 }
-.dsep { margin: 10px 0; }
-.dscroll { padding: 12px 12px 16px; }
-.dfoot { padding: 8px 12px 12px; margin-top: 4px; }
+.dscroll { padding: 12px 12px 16px; gap: 4px; }
+.dfoot { padding: 8px 12px 12px; margin-top: 4px; gap: 4px; }
 .ditem {
   min-height: 56px; border-radius: 28px;
   transition: border-radius var(--spring-fast-spatial), background-color var(--spring-fast-effects),
@@ -564,10 +562,8 @@ mark {
 .ditem > .glyph { width: 24px; height: 24px; background: var(--text-2); }
 .ditem.on > .glyph { background: currentColor; }
 .ditem.on > svg { color: inherit; }
-.ag .lbl small { flex: 1 1 0; min-width: 36px; }
 .ditem[data-tone="warn"] .ring-ico .f { stroke: var(--warn); }
 .ditem[data-tone="bad"] .ring-ico .f { stroke: var(--error); }
-.dhd { gap: 4px; border-radius: 24px; font: 500 12px/16px var(--sans); }
 .ring-ico { transform: rotate(-90deg); }
 .ring-ico circle { fill: none; stroke-width: 2.4; }
 .ring-ico .t { stroke: var(--outline-variant); }
@@ -581,11 +577,14 @@ mark {
 .sheet-wrap.closing .sheet { animation: sheetIn var(--spring-fast-effects) reverse forwards; }
 .sheet { max-height: 88dvh; animation: sheetIn var(--spring-default-spatial); }
 .sheet .handle { width: 32px; height: 4px; border-radius: 2px; background: var(--outline); margin: 14px auto 6px; }
+.icon-btn.sheet-close { position: absolute; top: 10px; right: 10px; z-index: 2; }
+.sheet-title { padding-right: 40px; }
 .sheet-body { padding: 8px 20px 20px; }
+.sheet-body:has(.sheet-foot) { padding-bottom: 0; }
 .sheet-sub { margin-top: 2px; }
-.sheet-foot { position: sticky; bottom: 0; padding: 12px 0 4px; margin-top: auto; }
+.sheet-foot { position: sticky; bottom: 0; padding: 12px 0 20px; margin-top: auto; }
 .sfield {
-  padding: 12px 14px; background: var(--container-high);
+  padding: 12px 14px; background: var(--surface-low);
   transition: box-shadow var(--spring-fast-effects), background-color var(--spring-fast-effects);
 }
 .sfield.mono { font: 13px/1.5 var(--mono); }
@@ -643,12 +642,12 @@ mark {
 .arch-bar { margin-top: 8px; }
 .arch-bar h2 { font: 600 22px/28px var(--sans); letter-spacing: -.02em; }
 .arow { gap: 4px; }
-body.login { padding: 24px; }
+body.login { grid-template-rows: 1fr; padding: 24px; }
 .signin { width: min(360px, 100%); }
 .signin h1 { font: 650 32px/38px var(--sans); letter-spacing: -.025em; }
 .signin .mark {
   display: grid; place-items: center; width: 72px; height: 72px; border-radius: 20px;
-  background: var(--primary-container); color: var(--on-primary-container);
+  margin-inline: auto; background: var(--primary-container); color: var(--on-primary-container);
 }
 .signin .mark .glyph { width: 44px; height: 44px; }
 .pwform { gap: 10px; }
@@ -688,14 +687,17 @@ body.login { padding: 24px; }
   .sheet-wrap.closing .sheet { animation: sheetPop var(--spring-fast-effects) reverse forwards; }
   .sheet:has(.tgrid) { max-width: 860px; }
   .sheet .handle { display: none; }
+  .icon-btn.sheet-close { top: 16px; right: 16px; }
   .sheet-body { padding: 22px 24px 24px; }
+  .sheet-body:has(.sheet-foot) { padding-bottom: 0; }
+  .sheet-foot { padding: 14px 0 24px; }
 }
 @media (min-width: 840px) { .bar-inner, .ltabs-inner { max-width: 752px; margin: 0 auto; } }
 @media (min-width: 900px) {
   .bar, .ltabs, .log, .page, .bottom, .stl { margin-inline: 24px; width: auto; }
 }
 @media (min-width: 1080px) {
-  body:not(.login) { grid-template-columns: 280px minmax(0, 1fr); }
+  body:not(.login) { grid-template-columns: 260px minmax(0, 1fr); }
   body:not(.login) > :is(.bar, .ltabs, main, .bottom) { grid-column: 2; }
   #drawer-btn, .dwrap .scrim { display: none; }
   .dwrap {
@@ -707,8 +709,8 @@ body.login { padding: 24px; }
   }
   .dscroll { padding-top: 44px; }
   .dfoot { padding-bottom: 20px; }
-  .spage { left: 280px; }
-  .jump, .snack { left: calc(50% + 140px); }
+  .spage { left: 260px; }
+  .jump, .snack { left: calc(50% + 130px); }
 }
 @media (max-width: 430px) { .utok-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) {
