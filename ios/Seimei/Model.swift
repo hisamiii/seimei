@@ -500,6 +500,7 @@ final class Model {
     }
 
     private func finishOpenSession(token: String?, cookie: String?) {
+        if self.token != token || self.cookie != cookie { ETagStore.shared.clear() }
         self.token = token; self.cookie = cookie; busy = false; phase = .open
         applyPendingDeepLink(); registerPush(); flushPendingPushToken(); sendPendingAnswers(); startStream()
     }
@@ -518,7 +519,7 @@ final class Model {
         }
     }
 
-    func changeServer() { error = nil; pairServer = nil }
+    func changeServer() { error = nil; pairServer = nil; ETagStore.shared.clear() }
 
     func pair(server typed: String, code: String, name: String, faceID: Bool) {
         guard !busy, let origin = normalizeOrigin(typed) else { return }
@@ -630,6 +631,7 @@ final class Model {
 
     func lock(clearLiveActivity: Bool = true) {
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync(); endLiveActivityBgTask()
+        ETagStore.shared.clear()
         if clearLiveActivity { liveActivity.endImmediately() }
         stopStream()
         if isAuthenticated { let old = api; Task { _ = try? await old.post("api/auth/logout") } }
@@ -648,6 +650,7 @@ final class Model {
     }
 
     private func forget(why: String?) {
+        ETagStore.shared.clear()
         clearSendGrace(); consecutiveBehindSyncs = 0; backgroundKeepAlive.stop(); stopBackgroundSync()
         endLiveActivityBgTask(); liveActivity.endImmediately()
         pendingDeepLink = nil; PhoneKey.delete()
@@ -671,6 +674,7 @@ final class Model {
     }
 
     private func remember(server: String, device: String?, name: String, faceID: Bool) {
+        if self.server != server { ETagStore.shared.clear() }
         self.server = server; self.device = device; self.name = name; self.faceID = faceID
         let d = UserDefaults.standard
         d.set(server, forKey: "server"); d.set(device, forKey: "device"); d.set(name, forKey: "name"); d.set(faceID, forKey: "faceID")
@@ -892,6 +896,10 @@ final class Model {
                 if !(destination == .chat && chatLane == "c" && navPath.isEmpty) { unreadChat += 1 }
             }
             insertRawEvent(ev, id: id); routeEvent(ev); publishLogs()
+            if replayingReset {
+                if firstEventId == 0 || id < firstEventId { firstEventId = id }
+                hasOlder = firstEventId > 1
+            }
             return
         }
         switch type {
@@ -1591,7 +1599,12 @@ final class Model {
             do {
                 _ = try await self.api.panelAction(panel: "watches", action: "remove", id: id)
             } catch {
-                _ = try? await self.api.post("api/watches/\(Api.escape(id))/remove")
+                do {
+                    _ = try await self.api.post("api/watches/\(Api.escape(id))/remove")
+                } catch {
+                    self.showToast("Couldn't remove watch")
+                    return
+                }
             }
             await self.refreshPanels()
             self.showToast("Watch removed")
@@ -1735,7 +1748,7 @@ final class Model {
               backgroundKeepAlive.isActive || liveActivityBgTask != .invalid else { stopBackgroundSync(); return }
         guard hasActiveWork || liveActivity.hasPendingCompletion || hasPendingOutgoing else { finishBackgroundWorkIfIdle(); return }
         if backgroundKeepAlive.isActive { backgroundKeepAlive.ensurePlaying() }
-        if streamTask == nil || (online && streamClock.age > 45) { startStream() }
+        if streamTask == nil || (online && streamClock.age >= Api.streamReadTimeout) { startStream() }
         let currentApi = api
         async let summaryResp = try? currentApi.get("api/history?limit=0")
         async let tasksResp = try? currentApi.get("api/tasks")

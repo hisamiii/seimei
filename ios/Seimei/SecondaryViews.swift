@@ -545,19 +545,24 @@ struct WatchesView: View {
         }
         .refreshable { await model.refreshPanels() }
         .task { await model.refreshPanels() }
-        .alert(item: $pendingConfirm) { pending in
-            Alert(
-                title: Text(pending.action.label),
-                message: Text(pending.action.confirm ?? ""),
-                primaryButton: .destructive(Text(pending.action.label)) {
-                    Task {
-                        if let err = await model.performPanelAction(panel: pending.panel, id: pending.item, action: pending.action) {
-                            model.showToast(err)
-                        }
-                    }
-                },
-                secondaryButton: .cancel()
-            )
+        .alert(
+            pendingConfirm?.action.label ?? "",
+            isPresented: Binding(
+                get: { pendingConfirm != nil },
+                set: { if !$0 { pendingConfirm = nil } }
+            ),
+            presenting: pendingConfirm
+        ) { pending in
+            if pending.action.style == "danger" {
+                Button(pending.action.label, role: .destructive) { confirmPendingAction(pending) }
+            } else {
+                Button(pending.action.label) { confirmPendingAction(pending) }
+            }
+            Button("Cancel", role: .cancel) { pendingConfirm = nil }
+        } message: { pending in
+            if let confirm = pending.action.confirm, !confirm.isEmpty {
+                Text(confirm)
+            }
         }
         .sheet(item: $selectedWatch) { rule in
             SheetShell(title: rule.title.isEmpty ? "Watch" : rule.title, detents: [.medium]) {
@@ -579,12 +584,36 @@ struct WatchesView: View {
         }
     }
 
+    private func confirmPendingAction(_ pending: PendingPanelAction) {
+        pendingConfirm = nil
+        Task {
+            if let err = await model.performPanelAction(panel: pending.panel, id: pending.item, action: pending.action) {
+                model.showToast(err)
+            }
+        }
+    }
+
+    private func runPanelAction(panel: String, item: String, action: PanelAction) {
+        if action.confirm != nil {
+            pendingConfirm = PendingPanelAction(panel: panel, item: item, action: action)
+        } else {
+            Task {
+                if let err = await model.performPanelAction(panel: panel, id: item, action: action) {
+                    model.showToast(err)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func panelContent(_ panel: Panel) -> some View {
         let hasSections = !panel.sections.isEmpty
         let hasItems = !panel.items.isEmpty
         if !hasSections && !hasItems {
-            EmptyStateView(title: panel.empty ?? "No \(panel.title.lowercased())", subtitle: panel.title)
+            EmptyStateView(
+                title: panel.title,
+                subtitle: panel.empty ?? "No \(panel.title.lowercased())"
+            )
         } else {
             if hasSections {
                 ForEach(panel.sections) { section in
@@ -602,26 +631,18 @@ struct WatchesView: View {
                     panelRow(panel: panel, item: item, shape: segmentShape(index: idx, count: panel.items.count))
                 }
             }
-            if !panel.actions.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(panel.actions) { action in
-                        Button(action.label) {
-                            if let confirm = action.confirm {
-                                pendingConfirm = PendingPanelAction(panel: panel.id, item: "", action: action)
-                            } else {
-                                Task {
-                                    if let err = await model.performPanelAction(panel: panel.id, id: "", action: action) {
-                                        model.showToast(err)
-                                    }
-                                }
-                            }
-                        }
-                        .font(.footnote.weight(.semibold)).foregroundStyle(t.onTonal)
-                        .padding(.horizontal, 14).frame(height: 36).background(t.tonal, in: Capsule()).contentShape(Capsule())
-                        .buttonStyle(.plain)
+        }
+        if !panel.actions.isEmpty {
+            HStack(spacing: 8) {
+                ForEach(panel.actions) { action in
+                    Button(action.label) {
+                        runPanelAction(panel: panel.id, item: "", action: action)
                     }
-                }.padding(.top, 10)
-            }
+                    .font(.footnote.weight(.semibold)).foregroundStyle(t.onTonal)
+                    .padding(.horizontal, 14).frame(height: 36).background(t.tonal, in: Capsule()).contentShape(Capsule())
+                    .buttonStyle(.plain)
+                }
+            }.padding(.top, 10)
         }
     }
 
@@ -645,15 +666,7 @@ struct WatchesView: View {
                 Menu {
                     ForEach(item.actions) { action in
                         Button(role: action.style == "danger" ? .destructive : nil) {
-                            if action.confirm != nil {
-                                pendingConfirm = PendingPanelAction(panel: panel.id, item: item.id, action: action)
-                            } else {
-                                Task {
-                                    if let err = await model.performPanelAction(panel: panel.id, id: item.id, action: action) {
-                                        model.showToast(err)
-                                    }
-                                }
-                            }
+                            runPanelAction(panel: panel.id, item: item.id, action: action)
                         } label: { Text(action.label) }
                     }
                 } label: {

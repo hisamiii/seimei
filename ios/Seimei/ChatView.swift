@@ -949,6 +949,18 @@ struct ChatRowView: View {
                 .padding(.vertical, 6).contentShape(Rectangle())
             }.buttonStyle(.plain)
 
+        case "cohort_settled":
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.2.fill").font(.caption).foregroundStyle(t.text3)
+                    Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+                    Spacer()
+                }
+                if !text.isEmpty { MarkdownView(text: text) }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(t.container, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
         case "failed":
             let first = text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? "Failed"
             Button { model.openWorker(wid) } label: {
@@ -1061,8 +1073,9 @@ struct ChatRowView: View {
                             Spacer(minLength: 4)
                             Text(secret.name).font(.caption.monospaced()).foregroundStyle(t.text3)
                         } else if isQuestion {
-                            Text("\(actor) asks you").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
-                            if !sub.isEmpty { tagPill(sub, fg: t.text2) }
+                            Text("\(actor) asks you").font(.subheadline.weight(.semibold))
+                                .foregroundStyle(settled ? t.text : t.onWarnContainer)
+                            if !sub.isEmpty { tagPill(sub, fg: settled ? t.text2 : t.onWarnContainer.opacity(0.8)) }
                             Spacer(minLength: 0)
                         } else {
                             Text("\(actor) wants to \(target)").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
@@ -1081,7 +1094,7 @@ struct ChatRowView: View {
                 } else if action == "edit" {
                     diffBox(detail)
                 } else if isQuestion {
-                    Text(detail).font(.subheadline).foregroundStyle(t.text)
+                    Text(detail).font(.subheadline).foregroundStyle(settled ? t.text : t.onWarnContainer)
                 } else {
                     Text(detail).font(.footnote.monospaced()).foregroundStyle(t.text2)
                         .padding(10).frame(maxWidth: .infinity, alignment: .leading)

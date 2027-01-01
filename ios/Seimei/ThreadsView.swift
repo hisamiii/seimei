@@ -8,87 +8,127 @@ import UniformTypeIdentifiers
 struct ThreadsView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
-    @State private var archiveQuery = ""
+    @AppStorage("projectsActiveCollapsed") private var activeCollapsed = false
+    @AppStorage("projectsIdleCollapsed") private var idleCollapsed = false
+    @AppStorage("projectsArchivedCollapsed") private var archivedCollapsed = true
+    @State private var archiveLoaded = false
+    @State private var archiveLoading = false
 
     private var activeThreads: [ThreadInfo] { model.threads.filter { !$0.archived }.sorted { $0.updated > $1.updated } }
     private var workingThreads: [ThreadInfo] { activeThreads.filter(\.busy) }
     private var idleThreads: [ThreadInfo] { activeThreads.filter { !$0.busy } }
+    private var archivedThreads: [ThreadInfo] {
+        (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
+    }
+    private var archivedCount: Int { max(model.threadsArchived, archivedThreads.count) }
 
     var body: some View {
-        if model.showArchivedThreads { archiveList } else { mainList }
-    }
-
-    private var mainList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if activeThreads.isEmpty && model.threadsArchived == 0 {
+                if activeThreads.isEmpty && archivedCount == 0 {
                     VStack(spacing: 6) {
-                        Text("No projects yet").font(.system(size: 16, weight: .medium)).foregroundStyle(t.text)
+                        Text("No projects yet").font(.callout.weight(.medium)).foregroundStyle(t.text)
                         Text("Start a project to keep side work out of Chat.")
-                            .font(.system(size: 14)).foregroundStyle(t.text3).multilineTextAlignment(.center)
+                            .font(.footnote).foregroundStyle(t.text3).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity).padding(.horizontal, 32).padding(.top, 80)
                 } else {
                     if !workingThreads.isEmpty {
-                        ListGroupHeader(title: "Active", color: t.primary)
-                        ForEach(Array(workingThreads.enumerated()), id: \.element.id) { idx, th in
-                            threadRow(th, shape: segmentShape(index: idx, count: workingThreads.count))
+                        groupHeader("Active", count: workingThreads.count, color: t.primary, collapsed: $activeCollapsed)
+                        if !activeCollapsed {
+                            ForEach(Array(workingThreads.enumerated()), id: \.element.id) { idx, th in
+                                threadRow(th, shape: segmentShape(index: idx, count: workingThreads.count))
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
                         }
                     }
                     if !idleThreads.isEmpty {
-                        ListGroupHeader(title: "Idle", color: t.text3)
-                        ForEach(Array(idleThreads.enumerated()), id: \.element.id) { idx, th in
-                            threadRow(th, shape: segmentShape(index: idx, count: idleThreads.count))
-                                .contextMenu {
-                                    Button { model.setThreadArchived(id: th.id, archived: true) } label: {
-                                        Label("Archive", systemImage: "archivebox")
+                        groupHeader("Idle", count: idleThreads.count, color: t.text3, collapsed: $idleCollapsed)
+                        if !idleCollapsed {
+                            ForEach(Array(idleThreads.enumerated()), id: \.element.id) { idx, th in
+                                threadRow(th, shape: segmentShape(index: idx, count: idleThreads.count))
+                                    .contextMenu {
+                                        Button { model.setThreadArchived(id: th.id, archived: true) } label: {
+                                            Label("Archive", systemImage: "archivebox")
+                                        }
                                     }
-                                }
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
                         }
                     }
-                    if model.threadsArchived > 0 {
-                        ArchivedSectionRow(subtitle: "\(model.threadsArchived) project\(model.threadsArchived == 1 ? "" : "s")") {
-                            withAnimation(Motion.snappy) { model.showArchivedThreads = true }
-                            Task { await model.refreshThreads() }
+                    if archivedCount > 0 {
+                        groupHeader("Archived", count: archivedCount, color: t.text3, collapsed: $archivedCollapsed) {
+                            loadArchivedIfNeeded()
                         }
-                        .padding(.top, 12)
+                        if !archivedCollapsed {
+                            if archiveLoading && archivedThreads.isEmpty {
+                                ProgressView().controlSize(.small).tint(t.primary)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            } else if archivedThreads.isEmpty {
+                                Text("No archived projects").font(.footnote).foregroundStyle(t.text3)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                            } else {
+                                ForEach(Array(archivedThreads.enumerated()), id: \.element.id) { idx, th in
+                                    threadRow(th, shape: segmentShape(index: idx, count: archivedThreads.count))
+                                        .contextMenu {
+                                            Button { model.setThreadArchived(id: th.id, archived: false) } label: {
+                                                Label("Unarchive", systemImage: "tray.and.arrow.up")
+                                            }
+                                        }
+                                        .transition(.opacity.combined(with: .move(edge: .top)))
+                                }
+                            }
+                        }
                     }
                 }
             }
             .padding(.horizontal, 12).padding(.bottom, 24)
             .animation(Motion.spring, value: model.threads)
+            .animation(Motion.spring, value: activeCollapsed)
+            .animation(Motion.spring, value: idleCollapsed)
+            .animation(Motion.spring, value: archivedCollapsed)
         }
         .background(t.surfaceLow)
         .refreshable { await model.refreshThreads() }
-        .task { await model.refreshThreads() }
+        .task {
+            await model.refreshThreads()
+            if !archivedCollapsed { loadArchivedIfNeeded() }
+        }
     }
 
-    private var archiveList: some View {
-        let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
-        let q = archiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hits = q.isEmpty ? archived : archived.filter { $0.name.lowercased().contains(q) || $0.last.lowercased().contains(q) }
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ArchiveSearchHeader(query: $archiveQuery, totalCount: archived.count, hitCount: hits.count) {
-                    withAnimation(Motion.snappy) { model.showArchivedThreads = false; archiveQuery = "" }
-                }
-                if hits.isEmpty {
-                    Text(q.isEmpty ? "Nothing archived. Quiet ones move here after a day." : "No matches")
-                        .font(.system(size: 14)).foregroundStyle(t.text3).frame(maxWidth: .infinity).padding(.top, 32)
-                } else {
-                    ForEach(Array(hits.enumerated()), id: \.element.id) { idx, th in
-                        threadRow(th, shape: segmentShape(index: idx, count: hits.count))
-                            .contextMenu {
-                                Button { model.setThreadArchived(id: th.id, archived: false) } label: {
-                                    Label("Unarchive", systemImage: "tray.and.arrow.up")
-                                }
-                            }
-                    }
-                }
-            }
-            .padding(.horizontal, 12).padding(.bottom, 24)
+    private func loadArchivedIfNeeded() {
+        guard !archiveLoaded, !archiveLoading else { return }
+        archiveLoaded = true
+        archiveLoading = true
+        Task {
+            await model.refreshThreads()
+            archiveLoading = false
         }
-        .background(t.surfaceLow)
+    }
+
+    private func groupHeader(
+        _ title: String, count: Int, color: Color, collapsed: Binding<Bool>,
+        onExpand: (() -> Void)? = nil
+    ) -> some View {
+        Button {
+            withAnimation(Motion.spring) {
+                let next = !collapsed.wrappedValue
+                collapsed.wrappedValue = next
+                if !next { onExpand?() }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(title).font(.footnote.weight(.semibold)).foregroundStyle(color)
+                Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(color.opacity(0.75))
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(t.text3)
+                    .rotationEffect(.degrees(collapsed.wrappedValue ? 0 : 90))
+            }
+            .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(count)")
+        .accessibilityHint(collapsed.wrappedValue ? "Expand" : "Collapse")
     }
 
     private func threadRow(_ th: ThreadInfo, shape: UnevenRoundedRectangle) -> some View {
@@ -98,13 +138,13 @@ struct ThreadsView: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(th.busy ? t.primary : t.containerHigh).frame(width: 42, height: 42)
                     if th.busy { ProgressView().controlSize(.mini).tint(t.onPrimary) }
-                    else { Image(systemName: "text.bubble").font(.system(size: 17)).foregroundStyle(t.text2) }
+                    else { Image(systemName: "folder").font(.system(size: 17)).foregroundStyle(t.text2) }
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(th.name).font(.system(size: 15, weight: th.unread ? .semibold : .medium)).foregroundStyle(t.text).lineLimit(1)
+                        Text(th.name).font(.subheadline.weight(th.unread ? .semibold : .medium)).foregroundStyle(t.text).lineLimit(1)
                         if th.sent > 0 {
-                            Text("Sent").font(.system(size: 11, weight: .medium)).foregroundStyle(t.text2)
+                            Text("Sent").font(.caption2.weight(.medium)).foregroundStyle(t.text2)
                                 .padding(.horizontal, 6).padding(.vertical, 1).background(t.containerHigh, in: Capsule())
                         }
                         Spacer(minLength: 4)
@@ -113,11 +153,11 @@ struct ThreadsView: View {
                     HStack(spacing: 6) {
                         let preview = th.busy ? (th.doing.isEmpty ? "Working\u{2026}" : th.doing) : th.last
                         Text(preview.isEmpty ? "No messages yet" : preview)
-                            .font(.system(size: 13)).foregroundStyle(th.busy ? t.primary : t.text3).lineLimit(1)
+                            .font(.footnote).foregroundStyle(th.busy ? t.primary : t.text3).lineLimit(1)
                         Spacer(minLength: 4)
                         if th.unreadCount > 0 {
                             Text(th.unreadCount > 99 ? "99+" : "\(th.unreadCount)")
-                                .font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundStyle(t.onPrimary)
+                                .font(.caption2.weight(.bold).monospacedDigit()).foregroundStyle(t.onPrimary)
                                 .padding(.horizontal, 7).padding(.vertical, 2).background(t.primary, in: Capsule())
                         }
                     }

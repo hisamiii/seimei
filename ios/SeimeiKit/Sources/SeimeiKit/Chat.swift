@@ -1173,6 +1173,17 @@ public final class ChatLog {
         case "worker":
             let event = jsonStr(ev, "event")
             let wid = jsonStr(ev, "worker")
+            if event == "cohort_settled" {
+                activityIndex = nil
+                let cohort = jsonStr(ev, "cohort")
+                let title = cohort.isEmpty ? "Cohort" : "Cohort \(cohort)"
+                put(.worker(
+                    key: key, event: event, name: title, worker: "", text: jsonStr(ev, "text"),
+                    model: "", cwd: "", effort: "", settled: nil
+                ))
+                lastSaid = title
+                break
+            }
             if event != "summoned", let (owner, idx) = asks.open.removeValue(forKey: wid) {
                 let word: String
                 if event == "settled" && jsonStr(ev, "by") == "user" {

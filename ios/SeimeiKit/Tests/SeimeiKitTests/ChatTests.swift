@@ -617,6 +617,36 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(text, "hello there")
     }
 
+    func testCohortSettledDoesNotProduceActivityPill() {
+        let log = ChatLog(lane: "c")
+        log.add(["id": 1, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "a.swift", "t": 1_700_000_000.0])
+        log.add([
+            "id": 2, "type": "worker", "event": "cohort_settled", "cohort": "c1",
+            "total": 2, "done": 2, "failed": 0, "text": "Cohort \"c1\" settled (2/2 done):", "t": 1_700_000_001.0,
+        ])
+        let activities = log.items.compactMap { item -> [ActivityStep]? in
+            if case .activity(_, let steps) = item { return steps }
+            return nil
+        }
+        XCTAssertEqual(activities.count, 1)
+        XCTAssertEqual(activities.first?.count, 1)
+        guard case .worker(_, let event, let name, _, let text, _, _, _, _) = log.items.last else {
+            return XCTFail("Expected cohort settled worker card")
+        }
+        XCTAssertEqual(event, "cohort_settled")
+        XCTAssertEqual(name, "Cohort c1")
+        XCTAssertTrue(text.contains("settled"))
+
+        let lone = ChatLog(lane: "c")
+        lone.add(["id": 3, "type": "worker", "event": "cohort_settled", "cohort": "c2", "text": "settled"])
+        let loneActivities = lone.items.compactMap { item -> [ActivityStep]? in
+            if case .activity(_, let steps) = item { return steps }
+            return nil
+        }
+        XCTAssertTrue(loneActivities.isEmpty)
+        XCTAssertTrue(lone.items.contains { if case .worker(_, "cohort_settled", _, _, _, _, _, _, _) = $0 { return true }; return false })
+    }
+
     func testContiguousToolsThoughtsButWorkersAndHopsCollapseIntoOnePill() {
         let log = ChatLog(lane: "c")
         log.add(["id": 1, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "a.swift", "t": 1_700_000_000.0])

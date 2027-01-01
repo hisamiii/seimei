@@ -300,6 +300,42 @@ final class V10WireTests: XCTestCase {
         XCTAssertEqual(Api.streamPath(after: 17), "api/stream?after=17&ping=45&cap=250")
     }
 
+    func testSSEReadTimeoutCoversServerPingInterval() {
+        XCTAssertGreaterThanOrEqual(Api.streamReadTimeout, 75)
+        XCTAssertEqual(Api.streamPath(after: 17), "api/stream?after=17&ping=45&cap=250")
+    }
+
+    func testETagStoreBoundsLRUAndEntrySizeAndClears() {
+        let store = ETagStore()
+        let small = Data([1, 2, 3])
+        for i in 0..<ETagStore.maxEntries {
+            store.store(key: "k\(i)", etag: "e\(i)", data: small)
+        }
+        XCTAssertEqual(store.count, ETagStore.maxEntries)
+        // Touch the oldest entry, then insert one more: the next oldest is evicted.
+        XCTAssertEqual(store.etag(for: "k0"), "e0")
+        store.store(key: "k64", etag: "e64", data: small)
+        XCTAssertNil(store.etag(for: "k1"))
+        XCTAssertEqual(store.etag(for: "k0"), "e0")
+        XCTAssertEqual(store.etag(for: "k64"), "e64")
+        XCTAssertEqual(store.count, ETagStore.maxEntries)
+
+        let maxData = Data(count: ETagStore.maxEntryBytes)
+        store.store(key: "max", etag: "emax", data: maxData)
+        XCTAssertEqual(store.data(for: "max")?.count, ETagStore.maxEntryBytes)
+        let tooBig = Data(count: ETagStore.maxEntryBytes + 1)
+        store.store(key: "big", etag: "ebig", data: tooBig)
+        XCTAssertNil(store.etag(for: "big"))
+        XCTAssertNil(store.data(for: "big"))
+        // Rewriting an existing key with an oversized body removes the stale entry.
+        store.store(key: "max", etag: "emax2", data: tooBig)
+        XCTAssertNil(store.etag(for: "max"))
+
+        store.clear()
+        XCTAssertEqual(store.count, 0)
+        XCTAssertNil(store.data(for: "k0"))
+    }
+
     func testSendPayloadDropsAlongsideMode() async throws {
         let body = SendPayload.body(text: "hello", images: [], files: ["f1"], cid: "c1", reply: 42)
         XCTAssertEqual(Set(body.keys), ["text", "images", "files", "cid", "reply"])

@@ -60,8 +60,11 @@ public enum SendPayload {
 }
 
 /// Conditional GET cache keyed by server, credentials, and path; stores weak ETags and bodies.
+/// Bounded like Android's Api: 64-entry LRU and no bodies larger than 512 KB.
 public final class ETagStore: @unchecked Sendable {
     public static let shared = ETagStore()
+    public static let maxEntries = 64
+    public static let maxEntryBytes = 512 * 1024
 
     private struct Entry {
         let etag: String
@@ -70,42 +73,73 @@ public final class ETagStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
+    private var lru: [String] = []
 
     public init() {}
+
+    private func touch(_ key: String) {
+        if let idx = lru.firstIndex(of: key) { lru.remove(at: idx) }
+        lru.append(key)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
 
     func etag(for key: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        return entries[key]?.etag
+        guard let entry = entries[key] else { return nil }
+        touch(key)
+        return entry.etag
     }
 
     func data(for key: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        return entries[key]?.data
+        guard let entry = entries[key] else { return nil }
+        touch(key)
+        return entry.data
     }
 
     func store(key: String, etag: String, data: Data) {
         lock.lock()
         defer { lock.unlock() }
+        if data.count > Self.maxEntryBytes {
+            if let idx = lru.firstIndex(of: key) { lru.remove(at: idx) }
+            entries.removeValue(forKey: key)
+            return
+        }
         entries[key] = Entry(etag: etag, data: data)
+        touch(key)
+        while entries.count > Self.maxEntries, let oldest = lru.first {
+            lru.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
     }
 
     func remove(key: String) {
         lock.lock()
         defer { lock.unlock() }
         entries.removeValue(forKey: key)
+        if let idx = lru.firstIndex(of: key) { lru.remove(at: idx) }
     }
 
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
         entries.removeAll()
+        lru.removeAll()
     }
 }
 
 /// The server's HTTP API as the app calls it: JSON both ways, with the bearer token or page session cookie once logged in.
 public struct Api {
+    /// SSE read timeout: longer than the 45s server ping so a quiet stream never reconnects in a loop.
+    public static let streamReadTimeout: TimeInterval = 75
+
     public let server: String
     public let token: String?
     public let cookie: String?
@@ -225,8 +259,8 @@ public struct Api {
         onPing: (@Sendable () -> Void)? = nil,
         onEvent: @Sendable ([String: Any]) async -> Void
     ) async throws {
-        // Server sends a ping every 15s; 45s detects a silent half-open TCP drop quickly.
-        var request = try buildRequest(Api.streamPath(after: after), method: "GET", timeout: 45)
+        // Server sends a ping every 45s; 75s read timeout matches Android and detects a silent TCP drop.
+        var request = try buildRequest(Api.streamPath(after: after), method: "GET", timeout: Api.streamReadTimeout)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
         let (bytes, response) = try await session.bytes(for: request)
