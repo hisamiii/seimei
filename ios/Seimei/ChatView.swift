@@ -1,0 +1,1691 @@
+import PhotosUI
+import SeimeiKit
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import WebKit
+
+/// Native chat and trajectory feed anchored to the bottom, matching Android's ChatUi with Liquid Glass controls.
+struct ChatView: View {
+    @Bindable var model: Model
+    let lane: String
+    @Environment(\.tokens) private var t
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var pickingPhotos = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var pickingFile = false
+    @State private var pinTracker = BottomPinTracker(pinned: true)
+    @State private var isPinned = true
+    @State private var settleTask: Task<Void, Never>?
+    @State private var lightboxFile: String?
+    @State private var downloadShareURL: URL?
+    @State private var composerHeight: CGFloat = 68
+
+    private var items: [ChatItem] { lane == "t" ? model.trajectoryItems : model.chatItems }
+    private var bottomSignature: String { "\(items.count):\(items.last?.id ?? "")" }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                messageScroll(proxy: proxy)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if lane == "c" || lane == "t" {
+                            ChatComposerView(model: model, lane: lane, pickingPhotos: $pickingPhotos, pickingFile: $pickingFile)
+                                .background {
+                                    GeometryReader { geo in
+                                        Color.clear
+                                            .onAppear { updateComposerHeight(geo.size.height) }
+                                            .onChange(of: geo.size.height) { _, h in updateComposerHeight(h) }
+                                    }
+                                }
+                        }
+                    }
+
+                if !isPinned && !items.isEmpty {
+                    Button { pinToBottom(proxy: proxy, animated: true, settle: true) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down").font(.system(size: 13, weight: .semibold))
+                            Text("Latest").font(.footnote.weight(.semibold))
+                        }
+                        .foregroundStyle(t.text).padding(.horizontal, 14).frame(height: 40)
+                        .glassSurface(in: Capsule(), tint: t.containerHigh, interactive: true).contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 16).padding(.bottom, max(64, composerHeight + 12))
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                }
+            }
+            .animation(Motion.snappy, value: isPinned)
+        }
+        .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { handleFileImport($0) }
+        .onChange(of: selectedPhotos) { _, picked in handlePhotoSelection(picked) }
+        .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
+            if let file = lightboxFile { ImageLightboxView(file: file, model: model) { lightboxFile = nil } }
+        }
+        .sheet(isPresented: Binding(get: { downloadShareURL != nil }, set: { if !$0 { downloadShareURL = nil } })) {
+            if let url = downloadShareURL { ShareSheet(items: [url]) }
+        }
+        .onDisappear { settleTask?.cancel(); settleTask = nil }
+    }
+
+    private func updateComposerHeight(_ height: CGFloat) {
+        guard height > 0 else { return }
+        if abs(composerHeight - height) > 0.5 { composerHeight = height }
+        if model.chatLane == lane && abs(model.composerHeight - height) > 0.5 { model.composerHeight = height }
+    }
+
+    private func pinToBottom(proxy: ScrollViewProxy, animated: Bool, settle: Bool) {
+        guard model.gotoItemKey == nil else { return }
+        pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 0.9 : 0.25)
+        if !isPinned { isPinned = true }
+        settleTask?.cancel()
+        if animated { withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) } }
+        else { proxy.scrollTo("bottom", anchor: .bottom) }
+        guard settle else { return }
+        settleTask = runBottomSettle(
+            proxy: proxy, isPinned: { pinTracker.state.pinned }, isInteracting: { pinTracker.state.userInteracting },
+            isLoadingOlder: { model.loadingOlder },
+            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
+        )
+    }
+
+    private func chatRow(_ item: ChatItem) -> some View {
+        ChatRowView(
+            item: item, model: model, lane: lane,
+            flashing: model.flashingItemKey == item.id, allowRunningSpinner: model.dispatcherBusy,
+            onOpenImage: { lightboxFile = $0 }, onDownloadFile: { downloadFile($0) }, onOpenLocalFile: { downloadLocal($0) }
+        )
+        .id(item.id)
+    }
+
+    private func messageScroll(proxy: ScrollViewProxy) -> some View {
+        let liveHoist = model.liveInsertIndex(for: lane)
+        let fallbackScroll: () -> Void = {
+            guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !pinTracker.state.hasGeometry else { return }
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if model.hasOlder { loadOlderButton }
+                if items.isEmpty && model.pendingMessages.isEmpty && model.awaySince == nil { emptyState }
+
+                if liveHoist > 0 && liveHoist <= items.count {
+                    let splitAt = items.count - liveHoist
+                    ForEach(items[..<splitAt]) { chatRow($0) }
+                    LiveStreamsSection(model: model, lane: lane, onFallbackScroll: fallbackScroll)
+                    ForEach(items[splitAt...]) { chatRow($0) }
+                    if lane == "c" { pendingBubbles }
+                } else {
+                    ForEach(items) { chatRow($0) }
+                    if liveHoist == 0 {
+                        LiveStreamsSection(model: model, lane: lane, onFallbackScroll: fallbackScroll)
+                        if lane == "c" { pendingBubbles }
+                    } else {
+                        if lane == "c" { pendingBubbles }
+                        LiveStreamsSection(model: model, lane: lane, onFallbackScroll: fallbackScroll)
+                    }
+                }
+
+                if !model.online, let since = model.awaySince { awayCard(since: since) }
+
+                Color.clear.frame(height: 1).id("bottom")
+                    .onAppear {
+                        if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
+                            pinTracker.setPinned(true); if !isPinned { isPinned = true }
+                        }
+                    }
+                    .onDisappear {
+                        if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
+                            pinTracker.setPinned(false); if isPinned { isPinned = false }
+                        }
+                    }
+            }
+            .padding(.horizontal, 16).padding(.top, 12)
+        }
+        .defaultScrollAnchor(.bottom)
+        .scrollDismissesKeyboard(.interactively)
+        .background(t.surfaceLow)
+        .trackBottomScroll(
+            tracker: pinTracker, loadingOlder: model.loadingOlder,
+            onPinnedChange: { if isPinned != $0 { isPinned = $0 } },
+            onUserScrollStart: { settleTask?.cancel() },
+            onRepin: {
+                guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !model.loadingOlder, model.gotoItemKey == nil else { return }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        )
+        .onAppear {
+            if model.chatLane == lane, let target = model.gotoItemKey {
+                jumpTo(target, proxy: proxy, animated: false)
+            } else {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.chatLane) { _, activeLane in
+            guard activeLane == lane else { return }
+            if abs(model.composerHeight - composerHeight) > 0.5 { model.composerHeight = composerHeight }
+            if let target = model.gotoItemKey { jumpTo(target, proxy: proxy, animated: true) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && pinTracker.state.pinned && !pinTracker.state.userInteracting && model.gotoItemKey == nil && !items.isEmpty {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.historyGeneration) { _, _ in
+            if model.gotoItemKey == nil && pinTracker.state.pinned && !pinTracker.state.userInteracting {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.gotoItemKey) { _, target in
+            if model.chatLane == lane, let target { jumpTo(target, proxy: proxy, animated: true) }
+        }
+        .onChange(of: bottomSignature) { oldSig, newSig in
+            guard !items.isEmpty, !model.loadingOlder else { return }
+            let isOpenApproval: Bool = {
+                if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _) = items.last { return outcome == nil }
+                return false
+            }()
+            if oldSig.hasPrefix("0:") {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            } else if !pinTracker.state.userInteracting && (pinTracker.state.pinned || isOpenApproval) {
+                let oldLast = oldSig.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first
+                let newLast = newSig.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first
+                pinToBottom(proxy: proxy, animated: oldLast != newLast, settle: true)
+            }
+        }
+        .onChange(of: model.pendingMessages.count) { oldCount, newCount in
+            if newCount > oldCount { pinToBottom(proxy: proxy, animated: true, settle: true) }
+        }
+        .onChange(of: model.dispatcherBusy) { _, busy in
+            if busy && lane == "c" && pinTracker.state.pinned && !pinTracker.state.userInteracting {
+                pinToBottom(proxy: proxy, animated: true, settle: false)
+            }
+        }
+    }
+
+    private func jumpTo(_ target: String, proxy: ScrollViewProxy, animated: Bool) {
+        model.gotoItemKey = nil; pinTracker.unpin(); if isPinned { isPinned = false }; settleTask?.cancel()
+        if animated {
+            withAnimation(Motion.spring) { proxy.scrollTo(target, anchor: .center) }
+        } else {
+            proxy.scrollTo(target, anchor: .center)
+            DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 6) {
+            Text(lane == "t" ? "No background activity yet" : "Say hello to \(model.brand)")
+                .font(.callout.weight(.medium)).foregroundStyle(t.text)
+            Text(lane == "t" ? "Worker updates and background turns appear here" : "Messages, cards, and results show up here")
+                .font(.footnote).foregroundStyle(t.text3).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 64)
+    }
+
+    private func awayCard(since: Date) -> some View {
+        VStack(spacing: 8) {
+            Text("Can't reach the server").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+            Text("Since \(shortClock(since.timeIntervalSince1970)). Reconnects on its own.").font(.footnote).foregroundStyle(t.text3)
+            Button { model.retryNow() } label: {
+                Text("Try now").font(.footnote.weight(.semibold)).foregroundStyle(t.onTonal)
+                    .padding(.horizontal, 16).frame(minHeight: 36).background(t.tonal, in: Capsule()).contentShape(Capsule())
+            }
+            .buttonStyle(.plain).padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity).padding(16).background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var loadOlderButton: some View {
+        Button {
+            pinTracker.unpin(); if isPinned { isPinned = false }; settleTask?.cancel(); model.loadOlder()
+        } label: {
+            Group {
+                if model.loadingOlder { ProgressView().controlSize(.small).tint(t.primary) }
+                else { Text("Load earlier").font(.footnote.weight(.medium)).foregroundStyle(t.primary) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var pendingBubbles: some View {
+        ForEach(model.pendingMessages) { pending in
+            HStack {
+                Spacer(minLength: 44)
+                VStack(alignment: .trailing, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let reply = pending.reply {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11))
+                                Text(anchorText(reply.text)).font(.caption).lineLimit(1)
+                            }
+                            .foregroundStyle(t.onPrimaryContainer.opacity(0.8)).padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(t.onPrimaryContainer.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        if !pending.imageData.isEmpty {
+                            HStack(spacing: 6) {
+                                ForEach(Array(pending.imageData.enumerated()), id: \.offset) { _, data in
+                                    if let ui = model.thumbnailImage(for: data) {
+                                        Image(uiImage: ui).resizable().scaledToFill().frame(width: 64, height: 64)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                }
+                            }
+                        }
+                        ForEach(pending.fileNames, id: \.self) { fname in
+                            HStack(spacing: 6) { Image(systemName: "doc").font(.caption); Text(fname).font(.caption).lineLimit(1) }
+                                .foregroundStyle(t.onPrimaryContainer).padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(t.onPrimaryContainer.opacity(0.14), in: Capsule())
+                        }
+                        if !pending.text.isEmpty {
+                            Text(pending.text).font(.body)
+                                .foregroundStyle(pending.failed ? t.onErrorContainer : t.onPrimaryContainer)
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 11)
+                    .background(pending.failed ? t.errorContainer : t.primaryContainer.opacity(0.62), in: userBubbleShape)
+                    .overlay(userBubbleShape.stroke(pending.failed ? t.error : Color.clear, lineWidth: 1.5))
+                    .onTapGesture { if pending.failed { model.retryPending(pending) } }
+
+                    if pending.failed {
+                        HStack(spacing: 4) {
+                            Button { model.retryPending(pending) } label: {
+                                Text("Retry").font(.caption.weight(.semibold)).foregroundStyle(t.primary)
+                                    .padding(.horizontal, 8).frame(minHeight: 36).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            Button { model.dismissPending(pending.id) } label: {
+                                Text("Dismiss").font(.caption).foregroundStyle(t.text3)
+                                    .padding(.horizontal, 8).frame(minHeight: 36).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private var userBubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 4, topTrailingRadius: 20, style: .continuous)
+    }
+
+    private func handlePhotoSelection(_ picked: [PhotosPickerItem]) {
+        guard !picked.isEmpty else { return }
+        Task {
+            for item in picked { if let data = try? await item.loadTransferable(type: Data.self) { model.chatAttachedImages.append(data) } }
+            selectedPhotos = []
+        }
+    }
+
+    private func handleFileImport(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let ok = url.startAccessingSecurityScopedResource(); defer { if ok { url.stopAccessingSecurityScopedResource() } }
+        if let data = try? Data(contentsOf: url) { model.chatAttachedFiles.append((name: url.lastPathComponent, data: data)) }
+    }
+
+    private func downloadFile(_ file: FileRef) {
+        Task {
+            if let url = try? await model.downloadUpload(file) { downloadShareURL = url }
+            else { model.showToast("Couldn't download \(file.name)") }
+        }
+    }
+
+    private func downloadLocal(_ ref: LocalRef) {
+        Task {
+            if let url = try? await model.downloadLocalFile(ref) { downloadShareURL = url }
+            else { model.showToast("Couldn't open \(ref.displayName)") }
+        }
+    }
+}
+
+// MARK: - Swipe Left To Reply
+
+enum SwipeToReplySpace { static var space: NamedCoordinateSpace { .named("SwipeToReply") } }
+
+struct HorizontalScrollExclusionKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value.append(contentsOf: nextValue()) }
+}
+
+struct HorizontalScrollActiveKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+struct SwipeToReply<Content: View>: View {
+    let enabled: Bool
+    let onReply: () -> Void
+    @ViewBuilder let content: () -> Content
+    @Environment(\.tokens) private var t
+
+    private enum DragPhase: Equatable { case inactive, pulling(CGFloat) }
+    private enum DragLock { case none, pulling, rejected }
+
+    private final class SwipeTracker {
+        var lock: DragLock = .none
+        var startLocation: CGPoint?
+        var crossed = false
+        var excludedRects: [CGRect] = []
+        var horizontalScrollActive = false
+    }
+
+    @GestureState(resetTransaction: Transaction(animation: Motion.snappy))
+    private var phase: DragPhase = .inactive
+    @State private var tracker = SwipeTracker()
+    private let threshold: CGFloat = 60
+
+    private var dx: CGFloat { if case .pulling(let v) = phase { return v }; return 0 }
+    private func isExcluded(_ point: CGPoint) -> Bool {
+        tracker.horizontalScrollActive || tracker.excludedRects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+    }
+
+    var body: some View {
+        let st = tracker
+        func syncStart(_ v: DragGesture.Value) {
+            if st.startLocation != v.startLocation { st.startLocation = v.startLocation; st.lock = .none; st.crossed = false }
+        }
+        return ZStack(alignment: .trailing) {
+            if dx > 4 {
+                Image(systemName: "arrowshape.turn.up.left.fill").font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(t.primary).opacity(Double(min(1, dx / threshold))).padding(.trailing, 8)
+            }
+            content().offset(x: -dx)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24, coordinateSpace: SwipeToReplySpace.space)
+                .updating($phase) { value, state, _ in
+                    guard enabled else { return }
+                    syncStart(value)
+                    if st.lock == .rejected { return }
+                    switch state {
+                    case .inactive:
+                        if isExcluded(value.startLocation) { st.lock = .rejected; return }
+                        let (tx, ty) = (value.translation.width, value.translation.height)
+                        if tx < 0 && abs(tx) > abs(ty) * 1.4 { st.lock = .pulling; state = .pulling(min(threshold * 1.25, -tx)) }
+                        else { st.lock = .rejected }
+                    case .pulling:
+                        if st.horizontalScrollActive { st.lock = .rejected; state = .inactive; return }
+                        state = .pulling(max(0, min(threshold * 1.25, -value.translation.width)))
+                    }
+                }
+                .onChanged { value in
+                    guard enabled else { return }
+                    syncStart(value)
+                    if st.lock == .none {
+                        if isExcluded(value.startLocation) { st.lock = .rejected; return }
+                        let (tx, ty) = (value.translation.width, value.translation.height)
+                        st.lock = (tx < 0 && abs(tx) > abs(ty) * 1.4) ? .pulling : .rejected
+                    }
+                    if st.horizontalScrollActive { st.lock = .rejected; st.crossed = false; return }
+                    guard st.lock == .pulling else { return }
+                    if min(threshold * 1.25, max(0, -value.translation.width)) >= threshold && !st.crossed {
+                        st.crossed = true; UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+                .onEnded { value in
+                    let should = st.lock == .pulling && st.crossed && !st.horizontalScrollActive && -value.translation.width >= threshold * 0.8
+                    st.lock = .none; st.startLocation = nil; st.crossed = false
+                    if should { onReply() }
+                },
+            including: enabled ? .all : .subviews
+        )
+        .coordinateSpace(SwipeToReplySpace.space)
+        .onPreferenceChange(HorizontalScrollExclusionKey.self) { if phase == .inactive { st.excludedRects = $0 } }
+        .onPreferenceChange(HorizontalScrollActiveKey.self) { active in
+            st.horizontalScrollActive = active
+            if active && st.lock == .pulling { st.lock = .rejected; st.crossed = false }
+        }
+        .onChange(of: phase) { _, next in if next == .inactive { st.lock = .none; st.startLocation = nil; st.crossed = false } }
+    }
+}
+
+// MARK: - Isolated Streaming & Composer Subviews
+
+private struct LiveStreamsSection: View {
+    var model: Model
+    let lane: String
+    let onFallbackScroll: () -> Void
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        Group {
+            if let stream = model.liveStream, stream.lane == lane, !stream.text.isEmpty {
+                MarkdownView(text: stream.text).frame(maxWidth: .infinity, alignment: .leading).id("live-stream")
+            } else if model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0 {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(t.primary)
+                    Text("Working\u{2026}").font(.footnote).foregroundStyle(t.text3)
+                }
+                .padding(.vertical, 4).id("busy-dot").transition(.opacity)
+            }
+        }
+        .onChange(of: model.liveTextCount) { _, count in
+            if count > 0, model.liveStream?.lane == lane { onFallbackScroll() }
+        }
+    }
+}
+
+private struct ChatComposerView: View {
+    @Bindable var model: Model
+    let lane: String
+    @Binding var pickingPhotos: Bool
+    @Binding var pickingFile: Bool
+    @Environment(\.tokens) private var t
+
+    private var canSend: Bool {
+        !model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !model.chatAttachedImages.isEmpty || !model.chatAttachedFiles.isEmpty
+    }
+    private var showStopButton: Bool { model.dispatcherBusy && !canSend }
+    private var matchingSlashCommands: [SlashCommand] {
+        lane == "c" ? SlashCommand.matching(draft: model.chatDraft, in: model.slashCommands) : []
+    }
+
+    var body: some View {
+        let matches = matchingSlashCommands
+        VStack(spacing: 8) {
+            if !matches.isEmpty {
+                slashCommandPicker(matches).transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let reply = model.replyTo {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(t.primary)
+                    Text(anchorText(reply.text)).font(.caption).lineLimit(1).foregroundStyle(t.text2)
+                    Spacer()
+                    Button { withAnimation(Motion.snappy) { model.replyTo = nil } } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 17)).foregroundStyle(t.text3)
+                            .frame(width: 36, height: 36).contentShape(Circle())
+                    }.buttonStyle(.plain).accessibilityLabel("Cancel reply")
+                }
+                .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 2)
+                .glassSurface(in: Capsule(), tint: t.container).padding(.horizontal, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if !model.chatAttachedImages.isEmpty || !model.chatAttachedFiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(model.chatAttachedImages.enumerated()), id: \.offset) { idx, data in
+                            ZStack(alignment: .topTrailing) {
+                                if let ui = model.thumbnailImage(for: data) {
+                                    Image(uiImage: ui).resizable().scaledToFill().frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                Button { withAnimation(Motion.snappy) { if model.chatAttachedImages.indices.contains(idx) { model.chatAttachedImages.remove(at: idx) } } } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(t.text, t.surfaceLowest)
+                                        .padding(3).frame(width: 36, height: 36, alignment: .topTrailing).contentShape(Circle())
+                                }.buttonStyle(.plain).accessibilityLabel("Remove photo")
+                            }
+                        }
+                        ForEach(Array(model.chatAttachedFiles.enumerated()), id: \.offset) { idx, file in
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc").foregroundStyle(t.primary)
+                                Text(file.name).foregroundStyle(t.text).lineLimit(1)
+                                Button { withAnimation(Motion.snappy) { if model.chatAttachedFiles.indices.contains(idx) { model.chatAttachedFiles.remove(at: idx) } } } label: {
+                                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(t.text3)
+                                        .frame(width: 36, height: 36).contentShape(Circle())
+                                }.buttonStyle(.plain).accessibilityLabel("Remove \(file.name)")
+                            }
+                            .font(.caption).padding(.leading, 12).padding(.trailing, 2).frame(minHeight: 36)
+                            .background(t.containerHigh, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            composerRow
+        }
+        .animation(Motion.spring, value: matches.map(\.id))
+        .animation(Motion.spring, value: model.replyTo != nil)
+        .animation(Motion.spring, value: model.chatAttachedImages.count + model.chatAttachedFiles.count)
+    }
+
+    private func slashCommandPicker(_ commands: [SlashCommand]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(commands) { cmd in
+                    Button {
+                        if cmd.hasArgs { model.chatDraft = "/\(cmd.name) " }
+                        else { model.chatDraft = "/\(cmd.name)"; model.sendChatComposer() }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text("/\(cmd.name)").font(.footnote.weight(.semibold).monospaced()).foregroundStyle(t.primary)
+                                if cmd.hasArgs { Text(cmd.args).font(.caption.weight(.medium).monospaced()).foregroundStyle(t.text3) }
+                            }
+                            if !cmd.summary.isEmpty {
+                                Text(cmd.summary).font(.caption).foregroundStyle(t.text2)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9).frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(6)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: min(CGFloat(commands.count) * 64 + 14, 260))
+        .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: t.container)
+        .padding(.horizontal, 14)
+    }
+
+    private var composerRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Menu {
+                Button { pickingPhotos = true } label: { Label("Photo", systemImage: "photo") }
+                Button { pickingFile = true } label: { Label("File", systemImage: "doc") }
+            } label: {
+                Image(systemName: "plus").font(.system(size: 17, weight: .semibold)).foregroundStyle(t.text2)
+                    .frame(width: 42, height: 42).glassSurface(in: Circle(), tint: t.container, interactive: true).contentShape(Circle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("Attach photo or file")
+
+            TextField("Message \(model.brand)", text: $model.chatDraft, axis: .vertical)
+                .lineLimit(1...7).font(.body).foregroundStyle(t.text)
+                .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 42)
+                .glassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous), tint: t.containerHigh)
+
+            if showStopButton {
+                Button { model.interrupt() } label: {
+                    Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold)).foregroundStyle(t.onPrimaryContainer)
+                        .frame(width: 42, height: 42).background(t.primaryContainer, in: Circle()).contentShape(Circle())
+                }
+                .buttonStyle(.plain).accessibilityLabel("Stop").transition(.scale(scale: 0.78).combined(with: .opacity))
+            } else {
+                Button { model.sendChatComposer() } label: {
+                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(canSend ? t.onPrimary : t.text3).frame(width: 42, height: 42)
+                        .background(canSend ? t.primary : t.containerHigh.opacity(0.75), in: Circle()).contentShape(Circle())
+                }
+                .buttonStyle(.plain).disabled(!canSend).accessibilityLabel("Send")
+                .transition(.scale(scale: 0.78).combined(with: .opacity))
+            }
+        }
+        .glassGroup(spacing: 8).padding(.horizontal, 12).padding(.vertical, 4)
+        .animation(Motion.snappy, value: showStopButton).animation(Motion.snappy, value: canSend)
+    }
+}
+
+// MARK: - Chat Row Renderer
+
+struct ChatRowView: View {
+    let item: ChatItem
+    @Bindable var model: Model
+    let lane: String
+    var flashing: Bool = false
+    var allowRunningSpinner: Bool = true
+    var allowReply: Bool = true
+    var onOpenImage: ((String) -> Void)? = nil
+    var onDownloadFile: ((FileRef) -> Void)? = nil
+    var onOpenLocalFile: ((LocalRef) -> Void)? = nil
+
+    @Environment(\.tokens) private var t
+    @State private var showTimestamp = false
+    @State private var expanded = false
+    @State private var expandedCallIds: Set<String> = []
+    @State private var expandedWorkerDone = false
+    @State private var showNoteField = false
+    @State private var noteInput = ""
+    @State private var secretInput = ""
+    @State private var secretError: String?
+
+    private var userBubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 4, topTrailingRadius: 20, style: .continuous)
+    }
+
+    var body: some View {
+        rowContent
+            .padding(.horizontal, flashing ? 6 : 0).padding(.vertical, flashing ? 4 : 0)
+            .background(flashing ? t.primary.opacity(0.18) : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(flashing ? t.primary.opacity(0.55) : Color.clear, lineWidth: 1.5))
+            .animation(Motion.snappy, value: flashing)
+    }
+
+    @ViewBuilder
+    private var rowContent: some View {
+        switch item {
+        case .day(_, let ts):
+            Text(dayLabel(ts)).font(.caption.weight(.semibold)).foregroundStyle(t.text3)
+                .frame(maxWidth: .infinity).padding(.vertical, 6)
+        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, let offer, let voiced, let local):
+            if role == "user" {
+                userMessageRow(text: text, images: images, ts: ts, files: files, anchor: anchor, thread: thread, threadName: threadName, sender: sender, voiced: voiced, local: local)
+            } else {
+                assistantMessageRow(text: text, ts: ts, anchor: anchor, replyId: replyId, offer: offer, voiced: voiced)
+            }
+        case .fold(_, let text, let goto):
+            Button { model.showLane("t", goto: goto) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch").font(.caption2)
+                    Text(text).font(.caption).lineLimit(2); Spacer()
+                    Image(systemName: "chevron.right").font(.caption2)
+                }
+                .foregroundStyle(t.text3).padding(.horizontal, 12).padding(.vertical, 8)
+                .background(t.container, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }.buttonStyle(.plain)
+        case .trig(_, let text):
+            Text(text).font(.caption.weight(.medium)).foregroundStyle(t.text3).padding(.top, 4)
+        case .note(_, let text, let level, let count, _):
+            let fg: Color = level == "error" ? t.error : (level == "warn" ? t.warn : t.text3)
+            Text(count > 1 ? "\(text) (\u{00D7}\(count))" : text).font(.caption).foregroundStyle(fg)
+                .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 3)
+        case .activity(_, let steps):
+            activityRow(steps: steps)
+        case .worker(_, let event, let name, let wid, let text, let wModel, _, let effort, let settled):
+            workerRow(event: event, name: name, wid: wid, text: text, wModel: wModel, effort: effort, settled: settled)
+        case .shown(_, let file, let caption, let w, let h, let from, let worker):
+            shownRow(file: file, caption: caption, w: w, h: h, from: from, worker: worker)
+        case .sent(_, let file, let caption, let ts, let from, let worker):
+            VStack(alignment: .leading, spacing: 4) {
+                sharerHeader(from: from, worker: worker)
+                FileChipView(file: file, expired: expiredUpload(ts), onUser: false) { onDownloadFile?(file) }
+                if !caption.isEmpty { Text(caption).font(.caption).foregroundStyle(t.text3) }
+            }
+        case .artifact(_, let artifact, _, let from, let worker):
+            VStack(alignment: .leading, spacing: 5) {
+                sharerHeader(from: from, worker: worker)
+                ArtifactCardView(artifact: artifact) { model.openArtifact = artifact }
+            }
+        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret):
+            approvalRow(aid: aid, who: who, action: action, target: target, detail: detail, expires: expires, outcome: outcome, options: options, sub: sub, subagent: subagent, done: done, secret: secret)
+        }
+    }
+
+    private func userMessageRow(
+        text: String, images: [String], ts: Double, files: [FileRef], anchor: SeimeiKit.Anchor?,
+        thread: String, threadName: String, sender: String, voiced: Bool, local: [LocalRef]
+    ) -> some View {
+        let localImages = local.filter { $0.isImage && !$0.isDenied && !$0.isMissing }
+        let localFiles = local.filter { !($0.isImage && !$0.isDenied && !$0.isMissing) }
+        return VStack(alignment: .trailing, spacing: 4) {
+            if !thread.isEmpty {
+                Button { model.openThread(thread) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "text.bubble").font(.system(size: 11))
+                        Text("From \(threadName.isEmpty ? "project" : threadName)").font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(t.text3).padding(.vertical, 4).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            if !sender.isEmpty { Text(sender).font(.caption.weight(.medium)).foregroundStyle(t.text3) }
+            HStack {
+                Spacer(minLength: 42)
+                VStack(alignment: .leading, spacing: 6) {
+                    if let anchor { anchorChip(anchor, onUser: true) }
+                    if !images.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(images, id: \.self) { img in
+                                ServerImageView(file: img, thumb: true, model: model, aspectRatio: 1)
+                                    .frame(height: 110).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .onTapGesture { onOpenImage?(img) }
+                            }
+                        }
+                    }
+                    if !localImages.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(localImages) { ref in
+                                LocalInlineImageView(ref: ref, model: model)
+                                    .frame(height: 110).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .onTapGesture { onOpenLocalFile?(ref) }
+                            }
+                        }
+                    }
+                    ForEach(files, id: \.id) { f in FileChipView(file: f, expired: expiredUpload(ts), onUser: true) { onDownloadFile?(f) } }
+                    ForEach(localFiles) { ref in LocalFileChipView(ref: ref, onUser: true) { onOpenLocalFile?(ref) } }
+                    if !text.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            if voiced { Image(systemName: "waveform").font(.caption).foregroundStyle(t.onPrimaryContainer.opacity(0.75)).padding(.top, 3) }
+                            Text(text).font(.body).foregroundStyle(t.onPrimaryContainer).textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 11)
+                .background(t.primaryContainer, in: userBubbleShape)
+                .onTapGesture { withAnimation(Motion.snappy) { showTimestamp.toggle() } }
+            }
+            if showTimestamp && ts > 0 {
+                Text(shortClock(ts)).font(.caption2.monospacedDigit()).foregroundStyle(t.text3).transition(.opacity)
+            }
+        }
+    }
+
+    private func assistantMessageRow(text: String, ts: Double, anchor: SeimeiKit.Anchor?, replyId: Int64, offer: Bool, voiced: Bool) -> some View {
+        let quote = allowReply ? item.quote(lane: lane) : nil
+        return SwipeToReply(enabled: quote != nil) {
+            if let q = quote { withAnimation(Motion.snappy) { model.replyTo = q } }
+        } content: {
+            VStack(alignment: .leading, spacing: 6) {
+                if let anchor { anchorChip(anchor, onUser: false) }
+                if voiced {
+                    HStack(spacing: 5) { Image(systemName: "waveform").font(.caption2); Text("Voice").font(.caption2.weight(.medium)) }.foregroundStyle(t.text3)
+                }
+                MarkdownView(text: text)
+                if offer, let q = quote { tonalActionPill("Start a project") { model.openDraftThread(quote: q) } }
+                else if lane == "t" && replyId > 0, let q = quote { tonalActionPill("Reply in chat") { model.replyTo = q; model.showLane("c") } }
+                if showTimestamp && ts > 0 {
+                    Text(shortClock(ts)).font(.caption2.monospacedDigit()).foregroundStyle(t.text3).transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            .onTapGesture { withAnimation(Motion.snappy) { showTimestamp.toggle() } }
+            .contextMenu {
+                if let q = quote {
+                    Button { model.replyTo = q; if lane == "t" { model.showLane("c") } } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    Button { model.openDraftThread(quote: q) } label: { Label("Start a project", systemImage: "folder") }
+                }
+                Button { UIPasteboard.general.string = text; model.showToast("Copied") } label: { Label("Copy", systemImage: "doc.on.doc") }
+            }
+        }
+    }
+
+    private func anchorChip(_ anchor: SeimeiKit.Anchor, onUser: Bool) -> some View {
+        let fg = onUser ? t.onPrimaryContainer : t.text3
+        let bg = onUser ? t.onPrimaryContainer.opacity(0.12) : t.container
+        return Button { model.showLane(anchor.lane, goto: anchor.goto) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11)).foregroundStyle(fg.opacity(0.8))
+                Text(anchor.text).font(.caption.weight(.medium)).foregroundStyle(fg).lineLimit(1)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }.buttonStyle(.plain)
+    }
+
+    private func tonalActionPill(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.footnote.weight(.medium)).foregroundStyle(t.onTonal)
+                .padding(.horizontal, 16).frame(minHeight: 40).background(t.tonal, in: Capsule()).contentShape(Capsule())
+        }.buttonStyle(.plain).padding(.top, 4)
+    }
+
+    private func cardButton(_ label: String, icon: String? = nil, bg: Color, fg: Color, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon { Image(systemName: icon).font(.system(size: 13, weight: .bold)) }
+                Text(label).font(.footnote.weight(.semibold))
+            }
+            .foregroundStyle(fg).frame(maxWidth: .infinity).frame(height: 42).background(bg, in: Capsule()).contentShape(Capsule())
+        }
+        .buttonStyle(.plain).disabled(disabled)
+    }
+
+    private func activityRow(steps: [ActivityStep]) -> some View {
+        let calls = steps.compactMap { if case .tool(let c) = $0 { return c }; return nil }
+        let running = allowRunningSpinner && calls.contains(where: \.running)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button { withAnimation(Motion.spring) { expanded.toggle() } } label: {
+                HStack(spacing: 7) {
+                    if running { ProgressView().controlSize(.mini).tint(t.primary) }
+                    else { Image(systemName: "wrench.and.screwdriver").font(.caption2).foregroundStyle(t.text3) }
+                    Text(activitySummary(steps: steps)).font(.footnote.weight(.medium)).foregroundStyle(t.text2).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(t.text3)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .padding(.horizontal, 12).frame(minHeight: 36).background(t.container, in: Capsule()).contentShape(Capsule())
+            }.buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                        switch step {
+                        case .thought(let thought):
+                            Text(thought).font(.footnote).foregroundStyle(t.text2).padding(.vertical, 2)
+                        case .tool(let c):
+                            toolCallRow(c)
+                        case .worker(let event, let name, let worker, let text):
+                            workerActivityRow(event: event, name: name, worker: worker, text: text)
+                        case .hop(let from, let to, let text, let isChannel):
+                            hopActivityRow(from: from, to: to, text: text, isChannel: isChannel)
+                        }
+                    }
+                }
+                .padding(10).background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func workerActivityRow(event: String, name: String, worker: String, text: String) -> some View {
+        let label: String = switch event {
+        case "summoned": "started"
+        case "done": "finished"
+        case "failed": "failed"
+        case "stopped": "stopped"
+        case "interrupted": "interrupted"
+        default: event
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            Button { model.openWorker(worker) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: event == "failed" ? "exclamationmark.triangle.fill" : "person.fill")
+                        .font(.caption2).foregroundStyle(event == "failed" ? t.error : t.text3)
+                    Text(name.isEmpty ? worker : name).font(.caption.weight(.semibold)).foregroundStyle(t.text)
+                    Text(label).font(.caption).foregroundStyle(event == "failed" ? t.error : t.text3)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(t.text3)
+                }
+                .padding(.vertical, 3).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if !text.isEmpty {
+                Text(text).font(.footnote).foregroundStyle(t.text2).lineLimit(6)
+            }
+        }
+    }
+
+    private func hopActivityRow(from: String, to: String, text: String, isChannel: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: isChannel ? "number" : "arrow.left.arrow.right").font(.caption2).foregroundStyle(t.primary)
+                Text("\(from) -> \(to)").font(.caption.weight(.medium)).foregroundStyle(t.text2).lineLimit(1)
+            }
+            if !text.isEmpty { MarkdownView(text: text) }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func toolCallRow(_ c: ToolCall) -> some View {
+        let isOpen = expandedCallIds.contains(c.id), hasDetail = !c.command.isEmpty || !c.out.isEmpty
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                guard hasDetail else { return }
+                withAnimation(Motion.snappy) { if isOpen { expandedCallIds.remove(c.id) } else { expandedCallIds.insert(c.id) } }
+            } label: {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: c.running ? "ellipsis.circle" : (c.error ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                        .font(.caption2).foregroundStyle(c.error ? t.error : (c.running ? t.primary : t.ok)).padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(c.name).font(.caption.weight(.semibold)).foregroundStyle(t.text)
+                        if !c.summary.isEmpty {
+                            Text(c.summary).font(.caption2.monospaced()).foregroundStyle(t.text3).lineLimit(isOpen ? nil : 2)
+                        }
+                    }
+                    Spacer()
+                    if hasDetail {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(t.text3)
+                            .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    }
+                }
+                .padding(.vertical, 4).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+
+            if isOpen {
+                if !c.command.isEmpty {
+                    Text("$ \(c.command)").font(.caption.monospaced()).foregroundStyle(t.text2)
+                        .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 8))
+                }
+                if !c.out.isEmpty {
+                    ScrollView {
+                        Text(String(c.out.prefix(4000))).font(.caption.monospaced())
+                            .foregroundStyle(c.error ? t.error : t.text3).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 160).padding(8).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+
+    // MARK: - Worker Cards
+
+    @ViewBuilder
+    private func workerRow(event: String, name: String, wid: String, text: String, wModel: String, effort: String, settled: String?) -> some View {
+        switch event {
+        case "summoned":
+            Button { model.openWorker(wid) } label: {
+                let meta = [wModel, effort].filter { !$0.isEmpty }.joined(separator: ", ")
+                HStack(spacing: 6) {
+                    Image(systemName: "person.fill").font(.caption2).foregroundStyle(t.primary)
+                    Text("\(name) started" + (meta.isEmpty ? "" : ", \(meta)")).font(.caption.weight(.medium)).foregroundStyle(t.text3).lineLimit(1)
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+
+        case "cohort_settled":
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.2.fill").font(.caption).foregroundStyle(t.text3)
+                    Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+                    Spacer()
+                }
+                if !text.isEmpty { MarkdownView(text: text) }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(t.container, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+        case "failed":
+            let first = text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? "Failed"
+            Button { model.openWorker(wid) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 15)).foregroundStyle(t.error)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(name) failed").font(.footnote.weight(.semibold)).foregroundStyle(t.onErrorContainer)
+                        Text(first).font(.footnote).foregroundStyle(t.onErrorContainer.opacity(0.85)).lineLimit(2)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(t.onErrorContainer.opacity(0.6))
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background(t.errorContainer, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }.buttonStyle(.plain)
+
+        case "asking":
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(t.warn).frame(width: 30, height: 30)
+                        Image(systemName: "questionmark").font(.system(size: 13, weight: .bold)).foregroundStyle(t.onWarn)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(t.onWarnContainer)
+                        Text(settled ?? "Needs your answer").font(.caption.weight(.medium)).foregroundStyle(t.onWarnContainer.opacity(0.78))
+                    }
+                    Spacer()
+                }
+                if !text.isEmpty { MarkdownView(text: text) }
+                if settled == nil { cardButton("Answer", bg: t.warn, fg: t.onWarn) { model.openWorker(wid) } }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(settled == nil ? t.warnContainer : t.container, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+        default:
+            VStack(alignment: .leading, spacing: 2) {
+                let headerShape = segmentShape(index: 0, count: text.isEmpty ? 1 : 2)
+                Button { model.openWorker(wid) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(t.ok)
+                        Text("\(name) finished").font(.footnote.weight(.semibold)).foregroundStyle(t.text)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(t.text3)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 11).background(t.container, in: headerShape).contentShape(headerShape)
+                }.buttonStyle(.plain)
+
+                if !text.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        let clipped = !expandedWorkerDone && text.count > 260
+                        MarkdownView(text: clipped ? String(text.prefix(260)) + "\u{2026}" : text)
+                        if text.count > 260 {
+                            Button { withAnimation(Motion.spring) { expandedWorkerDone.toggle() } } label: {
+                                Text(expandedWorkerDone ? "Show less" : "Show more").font(.footnote.weight(.semibold))
+                                    .foregroundStyle(t.primary).padding(.vertical, 6).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(t.container, in: segmentShape(index: 1, count: 2))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sharerHeader(from: String, worker: String) -> some View {
+        if !from.isEmpty {
+            Button { if !worker.isEmpty { model.openWorker(worker) } } label: {
+                Text(from).font(.caption.weight(.medium)).foregroundStyle(worker.isEmpty ? t.text3 : t.primary)
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private func shownRow(file: String, caption: String, w: Int, h: Int, from: String, worker: String) -> some View {
+        let ratio: CGFloat? = (w > 0 && h > 0) ? CGFloat(w) / CGFloat(h) : nil
+        return VStack(alignment: .leading, spacing: 5) {
+            sharerHeader(from: from, worker: worker)
+            ServerImageView(file: file, thumb: true, model: model, aspectRatio: ratio)
+                .frame(maxHeight: 360).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .onTapGesture { onOpenImage?(file) }
+            if !caption.isEmpty { Text(caption).font(.caption).foregroundStyle(t.text3) }
+        }
+    }
+
+    // MARK: - Approval, Question, Plan, Edit & Secret Cards
+
+    @ViewBuilder
+    private func approvalRow(
+        aid: String, who: String, action: String, target: String, detail: String,
+        expires: Double, outcome: String?, options: [ApprovalOption], sub: String, subagent: Bool,
+        done: ApprovalDone?, secret: SecretRequest?
+    ) -> some View {
+        let settled = outcome != nil, busy = model.decidingAids.contains(aid)
+        let actor = (who.isEmpty || who == "seimei") ? model.brand : who, isQuestion = action == "question"
+        let iconName = secret != nil ? "key.fill" : (isQuestion ? "questionmark" : (action == "plan" ? "list.bullet.rectangle" : (action == "edit" ? "pencil" : "lock.fill")))
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous).fill(settled ? t.containerHigh : t.primaryContainer).frame(width: 34, height: 34)
+                    Image(systemName: iconName).font(.system(size: 14, weight: .semibold)).foregroundStyle(settled ? t.text3 : t.onPrimaryContainer)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if let secret {
+                            Text("\(actor) asks for a secret").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+                            Spacer(minLength: 4)
+                            Text(secret.name).font(.caption.monospaced()).foregroundStyle(t.text3)
+                        } else if isQuestion {
+                            Text("\(actor) asks you").font(.subheadline.weight(.semibold))
+                                .foregroundStyle(settled ? t.text : t.onWarnContainer)
+                            if !sub.isEmpty { tagPill(sub, fg: settled ? t.text2 : t.onWarnContainer.opacity(0.8)) }
+                            Spacer(minLength: 0)
+                        } else {
+                            Text("\(actor) wants to \(target)").font(.subheadline.weight(.semibold)).foregroundStyle(t.text)
+                            if subagent { tagPill("subagent", fg: t.text3) }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    if !sub.isEmpty && !isQuestion && secret == nil { Text(sub).font(.caption).foregroundStyle(t.text3) }
+                }
+            }
+
+            if !detail.isEmpty && secret == nil {
+                if action == "plan" {
+                    MarkdownView(text: detail).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(t.surfaceLow, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else if action == "edit" {
+                    diffBox(detail)
+                } else if isQuestion {
+                    Text(detail).font(.subheadline).foregroundStyle(settled ? t.text : t.onWarnContainer)
+                } else {
+                    Text(detail).font(.footnote.monospaced()).foregroundStyle(t.text2)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            if !settled && expires > 0 { ApprovalExpiryView(expires: expires) }
+
+            if settled {
+                settledBadge(action: action, outcome: outcome ?? "", done: done, secret: secret, expires: expires)
+            } else if let secret {
+                secretCardBody(aid: aid, secret: secret, busy: busy)
+            } else {
+                approvalActions(aid: aid, action: action, isQuestion: isQuestion, options: options, busy: busy)
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(isQuestion && !settled ? t.warnContainer : t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .opacity(busy ? 0.65 : 1.0).animation(Motion.snappy, value: settled)
+    }
+
+    private func tagPill(_ text: String, fg: Color) -> some View {
+        Text(text).font(.caption2.weight(.medium)).foregroundStyle(fg)
+            .padding(.horizontal, 7).padding(.vertical, 2).background(t.containerHigh, in: Capsule())
+    }
+
+    private func diffBox(_ raw: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(raw.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                    let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++"), isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+                    Text(line).font(.caption.monospaced())
+                        .foregroundStyle(isAdd ? t.ok : (isDel ? t.error : t.text2))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+                        .background(isAdd ? t.okContainer.opacity(0.4) : (isDel ? t.errorContainer.opacity(0.4) : Color.clear))
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func settledBadge(action: String, outcome: String, done: ApprovalDone?, secret: SecretRequest?, expires: Double) -> some View {
+        let ok = outcome == "approved", neutral = outcome == "cancelled" || outcome == "restart"
+        let chosen = done?.chosen ?? "", note = done?.note ?? "", by = done?.by ?? ""
+        let label: String = {
+            if secret != nil || action == "secret" {
+                switch outcome {
+                case "approved": let n = secret?.name ?? ""; return n.isEmpty ? "Given" : "Given, saved as \(n)"
+                case "denied": return "Refused"
+                case "expired": return "No answer in time, not given"
+                default: break
+                }
+            }
+            if action == "question" {
+                switch outcome {
+                case "approved": return !chosen.isEmpty ? "Answered: \(chosen)" : (!note.isEmpty ? "Answered: \u{201C}\(note)\u{201D}" : "Answered")
+                case "expired": return "No answer in time"
+                case "denied": return by == "chat" ? "You answered in the chat" : "Skipped"
+                default: break
+                }
+            }
+            if outcome == "approved" {
+                if action == "plan" && (chosen.isEmpty || chosen == "Allow") { return "Went ahead" }
+                if chosen == "Allow" { return "Allowed once" }
+                if !chosen.isEmpty {
+                    let f = chosen.replacingOccurrences(of: "Always allow", with: "Always allowed").replacingOccurrences(of: "Allow ", with: "Allowed ")
+                    return note.isEmpty ? f : "\(f) \u{2014} \(note)"
+                }
+                return "Allowed"
+            }
+            if outcome == "denied" { return by == "chat" ? "Denied: you wrote in the chat" : (!note.isEmpty ? "Denied: \u{201C}\(note)\u{201D}" : "Denied") }
+            if outcome == "expired" { return expires > 0 ? "No answer in time, denied" : "No answer, denied" }
+            if outcome == "restart" { return "Canceled by a restart" }
+            return outcome == "cancelled" ? "Canceled" : outcome
+        }()
+        return HStack(spacing: 6) {
+            Image(systemName: ok ? "checkmark.circle.fill" : (neutral ? "minus.circle.fill" : "xmark.circle.fill"))
+                .foregroundStyle(ok ? t.ok : (neutral ? t.text3 : t.error))
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(t.text2)
+        }
+    }
+
+    @ViewBuilder
+    private func approvalActions(aid: String, action: String, isQuestion: Bool, options: [ApprovalOption], busy: Bool) -> some View {
+        let extra = options.filter { $0.kind != "allow" && $0.kind != "once" && $0.kind != "deny" }
+        let allowOpt = options.first { $0.kind == "allow" || $0.kind == "once" }
+        let denyOpt = options.first { $0.kind == "deny" }
+        let trimmedNote = noteInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let writingDenyNote = !isQuestion && !trimmedNote.isEmpty
+
+        if !extra.isEmpty {
+            VStack(spacing: 2) {
+                ForEach(Array(extra.enumerated()), id: \.element.id) { idx, opt in
+                    let shape = segmentShape(index: idx, count: extra.count, outer: 16, inner: 4)
+                    Button { model.decideApproval(aid: aid, approve: true, option: opt.id, note: trimmedNote) } label: {
+                        HStack(spacing: 10) {
+                            if opt.broad { Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(t.warn) }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(opt.label).font(.footnote.weight(.medium)).foregroundStyle(opt.broad ? t.onWarnContainer : t.text)
+                                let meta = [opt.rule, opt.whereText].filter { !$0.isEmpty }.joined(separator: ", ")
+                                if !meta.isEmpty {
+                                    Text(meta).font(.caption2.monospaced()).foregroundStyle(opt.broad ? t.onWarnContainer.opacity(0.8) : t.text3).lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(opt.broad ? t.warnContainer : t.containerHigh, in: shape).contentShape(shape)
+                    }.buttonStyle(.plain).disabled(busy || writingDenyNote)
+                }
+            }
+        }
+
+        if showNoteField {
+            TextField(isQuestion ? "Write an answer" : "Add a note", text: $noteInput)
+                .font(.footnote).foregroundStyle(t.text).padding(.horizontal, 12).padding(.vertical, 9)
+                .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+
+        HStack(spacing: 8) {
+            Button { withAnimation(Motion.snappy) { showNoteField.toggle() } } label: {
+                Image(systemName: "pencil").font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(showNoteField ? t.onPrimaryContainer : t.text2).frame(width: 42, height: 42)
+                    .background(showNoteField ? t.primaryContainer : t.containerHigh, in: Circle()).contentShape(Circle())
+            }.buttonStyle(.plain).accessibilityLabel(isQuestion ? "Write an answer" : "Add a note")
+
+            let denyLabel = writingDenyNote ? (action == "plan" ? "Keep planning" : "Deny with note") : (denyOpt?.label ?? (isQuestion ? "Skip" : "Deny"))
+            cardButton(denyLabel, bg: writingDenyNote ? t.primary : t.tonal, fg: writingDenyNote ? t.onPrimary : t.onTonal, disabled: busy) {
+                model.decideApproval(aid: aid, approve: false, option: denyOpt?.id ?? "deny", note: trimmedNote)
+            }
+
+            if !isQuestion || showNoteField || !trimmedNote.isEmpty || allowOpt != nil {
+                let allowDisabled = busy || writingDenyNote || (isQuestion && allowOpt == nil && trimmedNote.isEmpty)
+                cardButton(allowOpt?.label ?? (isQuestion ? "Answer" : "Allow"), icon: "checkmark",
+                           bg: allowDisabled ? t.containerHigh : t.primary, fg: allowDisabled ? t.text3 : t.onPrimary, disabled: allowDisabled) {
+                    model.decideApproval(aid: aid, approve: true, option: isQuestion ? (allowOpt?.id ?? "other") : (allowOpt?.id ?? "once"), note: trimmedNote)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func secretCardBody(aid: String, secret: SecretRequest, busy: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !secret.label.isEmpty { Text(secret.label).font(.footnote.weight(.medium)).foregroundStyle(t.text) }
+            if !secret.reason.isEmpty { Text(secret.reason).font(.caption).foregroundStyle(t.text2) }
+            if secret.replaces { Text("Replaces the existing \(secret.name) file.").font(.caption.weight(.medium)).foregroundStyle(t.warn) }
+            if secret.multiline {
+                TextEditor(text: $secretInput).font(.footnote.monospaced()).frame(minHeight: 72)
+                    .scrollContentBackground(.hidden).padding(8).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                SecureField("Secret value", text: $secretInput).font(.footnote.monospaced())
+                    .padding(10).background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            if let err = secretError { Text(err).font(.caption).foregroundStyle(t.error) }
+            HStack(spacing: 8) {
+                cardButton("Refuse", bg: t.tonal, fg: t.onTonal, disabled: busy) {
+                    secretInput = ""; secretError = nil; model.decideApproval(aid: aid, approve: false)
+                }
+                cardButton("Give", bg: t.primary, fg: t.onPrimary, disabled: busy || secretInput.isEmpty) {
+                    let val = secretInput
+                    Task {
+                        if let err = await model.submitSecret(aid: aid, value: val) { secretError = err }
+                        else { secretInput = ""; secretError = nil }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Approval Expiry Countdown
+
+private struct ApprovalExpiryView: View {
+    let expires: Double
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let rem = Int(ceil(expires - context.date.timeIntervalSince1970))
+            HStack(spacing: 4) {
+                Image(systemName: "clock").font(.system(size: 11))
+                Text(rem <= 0 ? "Expiring\u{2026}" : rem < 60 ? "\(rem)s left" : rem < 3600 ? String(format: "%d:%02d left", rem / 60, rem % 60) : "\(rem / 3600)h \((rem % 3600) / 60)m left")
+                    .font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(rem <= 10 ? t.error : (rem <= 30 ? t.warn : t.text3))
+        }
+    }
+}
+
+// MARK: - Interactive HTML/SVG Artifact Card & Sandboxed Viewer
+
+struct ArtifactCardView: View {
+    let artifact: ArtifactRef
+    let onOpen: () -> Void
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(t.tonal).frame(width: 40, height: 40)
+                    Image(systemName: artifact.isSvg ? "square.on.circle" : "chevron.left.forwardslash.chevron.right")
+                        .font(.callout.weight(.semibold)).foregroundStyle(t.onTonal)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(artifact.displayTitle).font(.footnote.weight(.medium)).foregroundStyle(t.text).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(artifact.badge).font(.caption2.weight(.semibold)).foregroundStyle(t.onTonal)
+                            .padding(.horizontal, 6).padding(.vertical, 2).background(t.tonal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Text(artifact.sizeText).font(.caption).foregroundStyle(t.text3)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.up.right.square").font(.system(size: 16)).foregroundStyle(t.text3)
+            }
+            .padding(.leading, 10).padding(.trailing, 14).padding(.vertical, 10).frame(maxWidth: 340, alignment: .leading)
+            .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }.buttonStyle(.plain)
+    }
+}
+
+struct ArtifactSheetView: View {
+    let artifact: ArtifactRef
+    @Bindable var model: Model
+    @Environment(\.tokens) private var t
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var content: String?
+    @State private var loadError: String?
+    @State private var shareURL: URL?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                t.surface.ignoresSafeArea()
+                if let err = loadError {
+                    Text(err).font(.footnote).foregroundStyle(t.error).multilineTextAlignment(.center).padding(20)
+                } else if let body = content {
+                    if scenePhase != .background { SandboxedArtifactWebView(content: body, isSvg: artifact.isSvg) }
+                } else { ProgressView().tint(t.primary) }
+            }
+            .navigationTitle(artifact.displayTitle).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Text(artifact.badge).font(.caption2.weight(.semibold)).foregroundStyle(t.onTonal)
+                        .padding(.horizontal, 7).padding(.vertical, 3).background(t.tonal, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let body = content {
+                        Button { UIPasteboard.general.string = body; model.showToast("Copied artifact source") } label: { Image(systemName: "doc.on.doc") }
+                            .accessibilityLabel("Copy source")
+                    }
+                    Button {
+                        Task {
+                            if let url = try? await model.downloadArtifact(artifact) { shareURL = url }
+                            else { model.showToast("Couldn't download artifact") }
+                        }
+                    } label: { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("Download")
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .task(id: artifact.id) {
+            content = nil; loadError = nil
+            do { content = try await model.fetchArtifact(artifact) }
+            catch ApiError.status(404, _) { loadError = "Artifact not found on server" }
+            catch ApiError.unauthorized { loadError = "Authentication required" }
+            catch { loadError = "Could not load artifact" }
+        }
+        .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+            if let url = shareURL { ShareSheet(items: [url]) }
+        }
+    }
+}
+
+private struct SandboxedArtifactWebView: UIViewRepresentable {
+    let content: String
+    let isSvg: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = !isSvg
+        config.allowsInlineMediaPlayback = false
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = context.coordinator; wv.isOpaque = false; wv.backgroundColor = .clear
+        let csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;"
+        let metaTag = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(csp)\">"
+        let html: String
+        if isSvg {
+            html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\(metaTag)<style>html,body{margin:0;padding:12px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box;background:transparent;}svg{max-width:100%;height:auto;}</style></head><body>\(content)</body></html>"
+        } else if let r = content.range(of: "<head>", options: .caseInsensitive) {
+            var injected = content; injected.insert(contentsOf: metaTag, at: r.upperBound); html = injected
+        } else {
+            html = "<!doctype html><html><head><meta charset=\"utf-8\">\(metaTag)</head><body>\(content)</body></html>"
+        }
+        context.coordinator.allowInitialLoad = true
+        wv.loadHTMLString(html, baseURL: nil)
+        return wv
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading(); webView.navigationDelegate = nil; webView.loadHTMLString("", baseURL: nil)
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var allowInitialLoad = true
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let scheme = navigationAction.request.url?.scheme?.lowercased()
+            if allowInitialLoad, navigationAction.navigationType == .other, scheme == nil || scheme == "about" {
+                allowInitialLoad = false; decisionHandler(.allow); return
+            }
+            decisionHandler(.cancel)
+        }
+    }
+}
+
+// MARK: - Downloadable File Chips (Unified Shell)
+
+private struct AttachmentChipShell: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    let disabled: Bool
+    let onUser: Bool
+    let onTap: () -> Void
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        Button { if !disabled { onTap() } } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 16)).foregroundStyle(onUser ? t.onPrimaryContainer : t.primary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.footnote.weight(.medium)).foregroundStyle(onUser ? t.onPrimaryContainer : t.text).lineLimit(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle).font(.caption2).foregroundStyle(onUser ? t.onPrimaryContainer.opacity(0.75) : t.text3)
+                    }
+                }
+                Spacer(minLength: 4)
+                if !disabled {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 16)).foregroundStyle(onUser ? t.onPrimaryContainer.opacity(0.8) : t.text3)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(onUser ? t.onPrimaryContainer.opacity(0.14) : t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .opacity(disabled ? 0.55 : 1)
+        }
+        .buttonStyle(.plain).disabled(disabled)
+    }
+}
+
+struct FileChipView: View {
+    let file: FileRef
+    let expired: Bool
+    var onUser: Bool = false
+    let onTap: () -> Void
+    var body: some View {
+        AttachmentChipShell(icon: "doc.fill", title: file.name.isEmpty ? file.id : file.name,
+                            subtitle: expired ? "Expired" : file.sizeText, disabled: expired, onUser: onUser, onTap: onTap)
+    }
+}
+
+struct LocalFileChipView: View {
+    let ref: LocalRef
+    var onUser: Bool = false
+    let onTap: () -> Void
+    var body: some View {
+        AttachmentChipShell(icon: ref.isDenied ? "lock.slash" : (ref.isImage ? "photo" : "doc.fill"), title: ref.displayName,
+                            subtitle: ref.isDenied ? "Denied path" : (ref.isMissing ? "Missing" : ref.sizeText),
+                            disabled: ref.isDenied || ref.isMissing, onUser: onUser, onTap: onTap)
+    }
+}
+
+struct LocalInlineImageView: View {
+    let ref: LocalRef
+    let model: Model
+    @Environment(\.tokens) private var t
+    @State private var image: UIImage?
+    @State private var failed = false
+    private var cacheKey: String { Api.localPath(ref.path, raw: true, thumb: true) }
+
+    var body: some View {
+        Group {
+            if let img = image ?? model.cachedImage(for: cacheKey) {
+                Image(uiImage: img).resizable().scaledToFill()
+            } else if failed {
+                HStack(spacing: 5) { Image(systemName: "photo"); Text(ref.displayName).lineLimit(1) }
+                    .font(.caption2).foregroundStyle(t.onPrimaryContainer.opacity(0.8)).padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(t.onPrimaryContainer.opacity(0.12))
+            } else {
+                ZStack { t.onPrimaryContainer.opacity(0.12); ProgressView().tint(t.onPrimaryContainer) }
+            }
+        }
+        .task(id: cacheKey) {
+            if let hit = model.cachedImage(for: cacheKey) { image = hit; return }
+            if let loaded = await model.loadLocalImage(path: ref.path) { image = loaded } else { failed = true }
+        }
+    }
+}
+
+// MARK: - Cached Server Image & Pinch-to-Zoom Lightbox
+
+struct ServerImageView: View {
+    let file: String
+    var thumb: Bool = true
+    let model: Model
+    var aspectRatio: CGFloat? = nil
+    var contentMode: ContentMode = .fill
+
+    @Environment(\.tokens) private var t
+    @State private var image: UIImage?
+    @State private var failed = false
+    private var cacheKey: String { Api.filePath(file, thumb: thumb) }
+
+    var body: some View {
+        Group {
+            if let img = image ?? model.cachedImage(for: cacheKey) {
+                Image(uiImage: img).resizable().aspectRatio(contentMode: contentMode)
+            } else if failed {
+                HStack(spacing: 6) { Image(systemName: "photo"); Text("Couldn't load image") }
+                    .font(.caption).foregroundStyle(t.text3).frame(maxWidth: .infinity, minHeight: 120).background(t.container)
+            } else {
+                ZStack { t.container; ProgressView().tint(t.primary) }
+                    .frame(maxWidth: .infinity).aspectRatio(aspectRatio ?? 1.5, contentMode: .fit).frame(minHeight: 120, maxHeight: 320)
+            }
+        }
+        .task(id: cacheKey) {
+            if let hit = model.cachedImage(for: cacheKey) { image = hit; return }
+            if let loaded = await model.loadImage(file: file, thumb: thumb) { image = loaded } else { failed = true }
+        }
+    }
+}
+
+struct ImageLightboxView: View {
+    let file: String
+    let model: Model
+    let close: () -> Void
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var saved = false
+    @GestureState(resetTransaction: Transaction(animation: Motion.spring))
+    private var dismissOffset: CGFloat = 0
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(max(0.25, 1.0 - Double(abs(dismissOffset)) / 360.0)).ignoresSafeArea()
+            Group {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFit().scaleEffect(scale)
+                        .gesture(MagnifyGesture().onChanged { scale = min(5, max(1, lastScale * $0.magnification)) }.onEnded { _ in lastScale = scale })
+                        .onTapGesture(count: 2) { withAnimation(Motion.spring) { scale = scale > 1.1 ? 1 : 2.5; lastScale = scale } }
+                } else { ProgressView().tint(.white) }
+            }
+            .offset(y: dismissOffset)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .updating($dismissOffset) { value, state, _ in
+                        guard scale <= 1.01, value.translation.height > 0, abs(value.translation.height) > abs(value.translation.width) else { return }
+                        state = value.translation.height
+                    }
+                    .onEnded { value in
+                        guard scale <= 1.01, value.translation.height > 0, abs(value.translation.height) > abs(value.translation.width) else { return }
+                        if value.translation.height > 90 || value.predictedEndTranslation.height > 160 { close() }
+                    },
+                including: scale <= 1.01 ? .all : .subviews
+            )
+            VStack {
+                HStack {
+                    Button(action: close) {
+                        Image(systemName: "xmark").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 44, height: 44).background(.ultraThinMaterial, in: Circle()).contentShape(Circle())
+                    }.buttonStyle(.plain).accessibilityLabel("Close")
+                    Spacer()
+                    if let image {
+                        Button {
+                            UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                            withAnimation(Motion.snappy) { saved = true }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
+                                Text(saved ? "Saved" : "Save")
+                            }
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 14).frame(height: 42).background(.ultraThinMaterial, in: Capsule()).contentShape(Capsule())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 12)
+                Spacer()
+            }
+        }
+        .task(id: file) { image = await model.loadImage(file: file, thumb: false) }
+    }
+}
+
+// MARK: - Bottom-Pinned Scroll Tracking
+
+@MainActor
+final class BottomPinTracker {
+    var state: BottomPinState
+    init(pinned: Bool = true) { self.state = BottomPinState(pinned: pinned) }
+    func beginPin(now: Double, settleFor: Double = 0.9) { state.beginPin(now: now, settleFor: settleFor) }
+    func setPinned(_ pinned: Bool) { state.pinned = pinned }
+
+    func unpin(onPinnedChange: ((Bool) -> Void)? = nil) {
+        let was = state.pinned; state.unpin(); if state.pinned != was { onPinnedChange?(state.pinned) }
+    }
+
+    func setUserInteracting(_ active: Bool, onPinnedChange: ((Bool) -> Void)? = nil) {
+        let was = state.pinned; state.setUserInteracting(active); if state.pinned != was { onPinnedChange?(state.pinned) }
+    }
+
+    func updateGeometry(
+        oldContentHeight: Double, newContentHeight: Double, oldViewportHeight: Double, newViewportHeight: Double,
+        distanceFromBottom: Double, loadingOlder: Bool, now: Double, onPinnedChange: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        let was = state.pinned
+        let needs = state.updateGeometry(
+            oldContentHeight: oldContentHeight, newContentHeight: newContentHeight,
+            oldViewportHeight: oldViewportHeight, newViewportHeight: newViewportHeight,
+            distanceFromBottom: distanceFromBottom, loadingOlder: loadingOlder, now: now
+        )
+        if state.pinned != was { onPinnedChange?(state.pinned) }
+        return needs
+    }
+}
+
+private struct ScrollBottomMetrics: Equatable { let contentHeight, viewportHeight, distanceFromBottom: Double }
+
+@MainActor
+func runBottomSettle(
+    proxy: ScrollViewProxy,
+    isPinned: @escaping @MainActor () -> Bool,
+    isInteracting: @escaping @MainActor () -> Bool,
+    isLoadingOlder: @escaping @MainActor () -> Bool = { false },
+    needsTick: @escaping @MainActor () -> Bool
+) -> Task<Void, Never> {
+    Task { @MainActor in
+        for delayMs in [30 as UInt64, 90, 220, 450] {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, isPinned(), !isInteracting(), !isLoadingOlder() else { return }
+            if needsTick() { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func trackBottomScroll(
+        tracker: BottomPinTracker, loadingOlder: Bool = false,
+        onPinnedChange: ((Bool) -> Void)? = nil, onUserScrollStart: @escaping () -> Void, onRepin: @escaping () -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            self
+                .onScrollPhaseChange { _, newPhase in
+                    let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
+                    if active { onUserScrollStart() }
+                    tracker.setUserInteracting(active, onPinnedChange: onPinnedChange)
+                }
+                .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                    ScrollBottomMetrics(
+                        contentHeight: Double(geo.contentSize.height).rounded(),
+                        viewportHeight: BottomPinState.visibleViewportHeight(containerHeight: Double(geo.containerSize.height), contentInsetTop: Double(geo.contentInsets.top), contentInsetBottom: Double(geo.contentInsets.bottom)),
+                        distanceFromBottom: BottomPinState.distanceFromBottom(contentHeight: Double(geo.contentSize.height), contentInsetTop: Double(geo.contentInsets.top), contentInsetBottom: Double(geo.contentInsets.bottom), containerHeight: Double(geo.containerSize.height), contentOffsetY: Double(geo.contentOffset.y))
+                    )
+                } action: { old, new in
+                    if tracker.updateGeometry(oldContentHeight: old.contentHeight, newContentHeight: new.contentHeight, oldViewportHeight: old.viewportHeight, newViewportHeight: new.viewportHeight, distanceFromBottom: new.distanceFromBottom, loadingOlder: loadingOlder, now: Date().timeIntervalSinceReferenceDate, onPinnedChange: onPinnedChange) {
+                        DispatchQueue.main.async { onRepin() }
+                    }
+                }
+        } else {
+            self.simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        if !tracker.state.userInteracting { onUserScrollStart(); tracker.setUserInteracting(true, onPinnedChange: onPinnedChange) }
+                        if value.translation.height > 12 { tracker.unpin(onPinnedChange: onPinnedChange) }
+                    }
+                    .onEnded { _ in tracker.setUserInteracting(false, onPinnedChange: onPinnedChange) }
+            )
+        }
+    }
+}
