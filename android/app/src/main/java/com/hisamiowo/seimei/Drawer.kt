@@ -155,7 +155,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
           pick { vm.openThread(id) }
         }
       }
-      DrawerItem("Agents", { Ico(Icons.pulse) },
+      DrawerItem("Agents", { Ico(Icons.agents) },
         selected = tab == "agents" || ((pageKind == "worker" || pageKind == "session") && openKey !in topAgentKeys),
         trail =
           when {
@@ -167,7 +167,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
         pick { vm.show("agents") }
       }
       for (a in topAgents) {
-        DrawerSubItem(a.name, if (a.state == "ask") Icons.question else if (a.kind == "session") Icons.bash else Icons.pulse,
+        DrawerSubItem(a.name, if (a.state == "ask") Icons.question else if (a.kind == "session") Icons.bash else Icons.agents,
           if (a.state == "ask") t.warn else Colors.primary,
           selected = openKey == "${a.kind}:${a.id}"
         ) {

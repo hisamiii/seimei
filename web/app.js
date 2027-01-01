@@ -829,7 +829,7 @@ function renderDrawer() {
         unread: Number(t.unread || t.attn || 0) > 0,
       },
     )),
-    tabItem(svg(ICON.bot, 24), 'Agents', 'agents', {
+    tabItem(svg(ICON.agents, 24), 'Agents', 'agents', {
       on: (S.tab === 'agents' && !open)
         || ((open?.kind === 'worker' || open?.kind === 'session') && !topAgentKeys.has(openKey)),
       badge: agentsAsking,
@@ -837,7 +837,7 @@ function renderDrawer() {
       trail: !agentsAsking && agentsActive > 0 && h('time', String(agentsActive)),
     }),
     ...topAgents.map((a) => subItem(
-      svg(a.ask ? ICON.ask : ICON.pulse, 15, a.ask ? 'ask' : 'work'),
+      svg(a.ask ? ICON.ask : ICON.agents, 15, a.ask ? 'ask' : 'work'),
       a.name,
       { on: openKey === `${a.kind}:${a.id}`, run: a.run },
     )),

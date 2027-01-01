@@ -363,7 +363,8 @@ const [viewer, vImg, vSave, vClose] = ['viewer', 'viewer-img', 'viewer-save', 'v
 setKids(vSave, svg(ICON.save, 20));
 setKids(vClose, svg(ICON.close, 20));
 const vst = { s: 1, x: 0, y: 0, drag: null, pinch: null };
-const viewOv = overlay({ wrap: viewer, stateKey: 'viewer', onClosed: () => vImg.removeAttribute('src') });
+const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+const viewOv = overlay({ wrap: viewer, stateKey: 'viewer', onClosed: () => { vImg.src = BLANK_IMG; } });
 const zoom = () => {
   if (vst.s <= 1.02) Object.assign(vst, { s: 1, x: 0, y: 0 });
   vImg.style.transform = `translate(${vst.x}px,${vst.y}px) scale(${vst.s})`;
@@ -598,7 +599,7 @@ function createRun(compact = false) {
         body.append(h('div.col.run-worker',
           button(`call sl${ev.event === 'failed' ? ' err' : ''}`, {
             onClick: () => ev.worker && openWorker(ev.worker),
-          }, svg(ICON.bot, 15), h('b', n), h('span', stLbl(ev.event) || ev.event || '')),
+          }, svg(ICON.agents, 15), h('b', n), h('span', stLbl(ev.event) || ev.event || '')),
           ev.text && ev.event !== 'summoned' && h('div.run-note.md', { html: md(ev.text) })));
       } else if (t === 'peer_message' || t === 'channel_message') {
         s.hops++;
@@ -740,7 +741,7 @@ function renderEvent(ev, { approvals, onReply, onQuoteClick, showTrajReply = fal
   }
   if (t === 'worker' && ev.event === 'cohort_settled' && ev.text) {
     return wcard('done', { ...ds, cohort: ev.cohort || '' },
-      h('span.badge', svg(ICON.bot, 20)),
+      h('span.badge', svg(ICON.agents, 20)),
       h('b', `Cohort ${ev.cohort || ''}`),
       `${ev.done || 0}/${ev.total || 0} done${ev.failed ? `, ${ev.failed} failed` : ''}`,
       null, mdEl(ev.text));
@@ -1319,7 +1320,7 @@ export function renderAgents() {
     parts.push(archRow(`${archN} ${archN === 1 ? 'agent' : 'agents'}`, () => (archAgents.open(), renderAgents())));
   }
   setKids(agEl, ...(parts.length ? parts
-    : [emptyCard(ICON.bot, 'No agents or sessions yet', 'Spawn an agent from a project to get started.')]));
+    : [emptyCard(ICON.agents, 'No agents or sessions yet', 'Spawn an agent from a project to get started.')]));
 }
 
 async function forkWorkspace(title = '') {
@@ -1498,7 +1499,7 @@ async function mountSub({ kind, id, quoteId = null, focus = false, targetEvent =
     if (kids.length > 0) {
       setKids(wsBar, h('div.cbg',
         ...kids.map((cw) => button('btn tonal sm sl', { onClick: () => openWorker(cw.id) },
-          svg(ICON.bot, 14), h('span', `${cw.name} (${stLbl(cw.state)})`),
+          svg(ICON.agents, 14), h('span', `${cw.name} (${stLbl(cw.state)})`),
           cw.cohort && h('span.tag.ws-cohort', cw.cohort))),
         button('btn filled sm sl', {
           onClick: () => openPromoteSheet(id, m, (t) => {
@@ -1586,7 +1587,7 @@ function openInfoSheet(kind, id, m, onUpdate) {
   const pct = m.context || Math.round((m.ctx || 0) * 100);
   const hero = h('div.info-hero',
     h('span.info-shape', { style: { '--me': wearShape(name) }, 'aria-hidden': 'true' },
-      svg(isW ? ICON.bot : isS ? ICON.bash : ICON.thread, 22)),
+      svg(isW ? ICON.agents : isS ? ICON.bash : ICON.thread, 22)),
     h('div.col.grow.info-id', h('h2.sheet-title', name), h('div.info-pills', ...pills)),
     pct > 0 && h('div.ctx-ring', {
       style: { '--pct': `${Math.max(0, Math.min(100, pct))}%` }, role: 'img', 'aria-label': `Context ${pct}%`,

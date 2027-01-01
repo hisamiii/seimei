@@ -95,7 +95,10 @@ impl Files {
 
     pub fn path(&self, name: &str) -> Option<PathBuf> {
         let (stem, ext) = name.split_once('.')?;
-        let ok = crate::uploads::is_id(stem) && matches!(ext, "jpg" | "png" | "webp" | "gif");
+        let safe_stem = !stem.is_empty()
+            && stem.len() <= 96
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let ok = (crate::uploads::is_id(stem) || safe_stem) && matches!(ext, "jpg" | "png" | "webp" | "gif");
         let p = self.dir.join(name);
         (ok && p.is_file()).then_some(p)
     }
@@ -356,4 +359,25 @@ pub fn gif_to_mp4_with(bin: &str, src: &Path, out: &Path, timeout: Duration) -> 
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_accepts_hashed_and_plain_safe_image_names() {
+        let dir =
+            std::env::temp_dir().join(format!("seimei-files-test-{}", crate::util::hex(&crate::util::random_bytes(8))));
+        let files = Files::new(&dir);
+        std::fs::write(files.dir.join("thermal-plot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(files.dir.join("0123456789abcdef0123456789abcdef.jpg"), b"\xff\xd8\xff").unwrap();
+        assert!(files.path("thermal-plot.png").is_some());
+        assert!(files.path("0123456789abcdef0123456789abcdef.jpg").is_some());
+        assert!(files.path("../thermal-plot.png").is_none());
+        assert!(files.path("thermal plot.png").is_none());
+        assert!(files.path("thermal-plot.exe").is_none());
+        assert!(files.path(".png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

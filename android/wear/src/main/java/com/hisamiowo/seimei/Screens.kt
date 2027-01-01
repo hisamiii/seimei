@@ -130,7 +130,7 @@ fun Drawer(vm: Model) {
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         transformation = SurfaceTransformation(spec)
       ) {
-        Ico(Icons.pulse, 18.dp, if (asking > 0) t.warn else t.text2)
+        Ico(Icons.agents, 18.dp, if (asking > 0) t.warn else t.text2)
         Spacer(Modifier.width(8.dp))
         T("Agents", Modifier.weight(1f), BODY, t.text, FontWeight.Medium, 1)
         when {
